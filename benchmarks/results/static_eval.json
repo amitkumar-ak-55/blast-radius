@@ -30,14 +30,14 @@
   "runs_per_task": 3,
   "summary": {
     "cold_query_ms": {
-      "min": 90.005,
-      "median": 269.2634,
-      "max": 787.1769
+      "min": 238.0471,
+      "median": 454.2571,
+      "max": 1317.3891
     },
     "warm_query_ms": {
-      "min": 49.9512,
-      "median": 105.7098,
-      "max": 223.725
+      "min": 184.1381,
+      "median": 238.7521,
+      "max": 419.284
     },
     "caller_file_recall": {
       "min": 1.0,
@@ -55,9 +55,9 @@
       "max": 1.0
     },
     "payload_to_naive_ratio": {
-      "min": 0.0537,
-      "median": 0.2645,
-      "max": 0.6678
+      "min": 0.0522,
+      "median": 0.2558,
+      "max": 0.6492
     }
   },
   "tasks": [
@@ -66,8 +66,16 @@
       "repo": "itsdangerous",
       "symbol": "want_bytes",
       "runs": 3,
-      "cold_ms": {"min": 89.1954, "median": 90.1241, "max": 172.3302},
-      "warm_ms": {"min": 48.3001, "median": 49.9512, "max": 50.132},
+      "cold_ms": {
+        "min": 267.0341,
+        "median": 313.1723,
+        "max": 355.5538
+      },
+      "warm_ms": {
+        "min": 190.5353,
+        "median": 212.648,
+        "max": 329.6784
+      },
       "total_callers": 21,
       "total_affected": 69,
       "name_match_only_callers": 0,
@@ -76,9 +84,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 18446,
+      "tool_payload_bytes": 18196,
       "naive_full_files_bytes": 36699,
-      "payload_to_naive_ratio": 0.5026,
+      "payload_to_naive_ratio": 0.4958,
       "truncated_callers": false,
       "truncated_blast": true,
       "typedef_found": true
@@ -88,8 +96,16 @@
       "repo": "itsdangerous",
       "symbol": "base64_encode",
       "runs": 3,
-      "cold_ms": {"min": 87.349, "median": 91.5012, "max": 94.7482},
-      "warm_ms": {"min": 50.1884, "median": 51.529, "max": 51.9191},
+      "cold_ms": {
+        "min": 235.2808,
+        "median": 238.0471,
+        "max": 253.5998
+      },
+      "warm_ms": {
+        "min": 182.0282,
+        "median": 184.1381,
+        "max": 193.3489
+      },
       "total_callers": 4,
       "total_affected": 20,
       "name_match_only_callers": 0,
@@ -98,9 +114,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 5918,
+      "tool_payload_bytes": 5668,
       "naive_full_files_bytes": 23320,
-      "payload_to_naive_ratio": 0.2538,
+      "payload_to_naive_ratio": 0.2431,
       "truncated_callers": false,
       "truncated_blast": false,
       "typedef_found": true
@@ -110,8 +126,16 @@
       "repo": "itsdangerous",
       "symbol": "base64_decode",
       "runs": 3,
-      "cold_ms": {"min": 89.1346, "median": 90.005, "max": 91.1913},
-      "warm_ms": {"min": 49.3648, "median": 50.2667, "max": 51.4178},
+      "cold_ms": {
+        "min": 238.4769,
+        "median": 242.3414,
+        "max": 247.8951
+      },
+      "warm_ms": {
+        "min": 186.0218,
+        "median": 186.6522,
+        "max": 186.7737
+      },
       "total_callers": 5,
       "total_affected": 47,
       "name_match_only_callers": 0,
@@ -120,9 +144,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 10523,
+      "tool_payload_bytes": 10273,
       "naive_full_files_bytes": 23320,
-      "payload_to_naive_ratio": 0.4512,
+      "payload_to_naive_ratio": 0.4405,
       "truncated_callers": false,
       "truncated_blast": false,
       "typedef_found": true
@@ -132,8 +156,16 @@
       "repo": "itsdangerous",
       "symbol": "_make_keys_list",
       "runs": 3,
-      "cold_ms": {"min": 95.0197, "median": 121.6029, "max": 182.1056},
-      "warm_ms": {"min": 51.1666, "median": 64.4303, "max": 74.9392},
+      "cold_ms": {
+        "min": 248.3517,
+        "median": 248.8757,
+        "max": 311.1274
+      },
+      "warm_ms": {
+        "min": 194.6387,
+        "median": 200.2643,
+        "max": 200.5381
+      },
       "total_callers": 2,
       "total_affected": 55,
       "name_match_only_callers": 0,
@@ -142,9 +174,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 9250,
+      "tool_payload_bytes": 9000,
       "naive_full_files_bytes": 25880,
-      "payload_to_naive_ratio": 0.3574,
+      "payload_to_naive_ratio": 0.3478,
       "truncated_callers": false,
       "truncated_blast": true,
       "typedef_found": true
@@ -154,8 +186,16 @@
       "repo": "itsdangerous",
       "symbol": "HMACAlgorithm",
       "runs": 3,
-      "cold_ms": {"min": 92.4668, "median": 108.1031, "max": 126.9657},
-      "warm_ms": {"min": 52.3087, "median": 54.0384, "max": 83.0909},
+      "cold_ms": {
+        "min": 244.3182,
+        "median": 245.8505,
+        "max": 248.3775
+      },
+      "warm_ms": {
+        "min": 185.488,
+        "median": 189.9519,
+        "max": 190.8732
+      },
       "total_callers": 1,
       "total_affected": 54,
       "name_match_only_callers": 0,
@@ -164,9 +204,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 8986,
+      "tool_payload_bytes": 8736,
       "naive_full_files_bytes": 13457,
-      "payload_to_naive_ratio": 0.6678,
+      "payload_to_naive_ratio": 0.6492,
       "truncated_callers": false,
       "truncated_blast": true,
       "typedef_found": true
@@ -176,8 +216,16 @@
       "repo": "itsdangerous",
       "symbol": "Serializer.dump_payload",
       "runs": 3,
-      "cold_ms": {"min": 116.295, "median": 132.8092, "max": 138.3707},
-      "warm_ms": {"min": 65.3059, "median": 67.4724, "max": 72.7997},
+      "cold_ms": {
+        "min": 242.1275,
+        "median": 246.1137,
+        "max": 253.1223
+      },
+      "warm_ms": {
+        "min": 190.9795,
+        "median": 200.4132,
+        "max": 222.3355
+      },
       "total_callers": 2,
       "total_affected": 59,
       "name_match_only_callers": 1,
@@ -186,9 +234,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 9271,
+      "tool_payload_bytes": 9021,
       "naive_full_files_bytes": 18555,
-      "payload_to_naive_ratio": 0.4996,
+      "payload_to_naive_ratio": 0.4862,
       "truncated_callers": false,
       "truncated_blast": true,
       "typedef_found": true
@@ -198,8 +246,16 @@
       "repo": "pluggy",
       "symbol": "normalize_hookimpl_opts",
       "runs": 3,
-      "cold_ms": {"min": 258.0751, "median": 270.5372, "max": 634.5994},
-      "warm_ms": {"min": 102.9283, "median": 117.9488, "max": 160.9836},
+      "cold_ms": {
+        "min": 427.2005,
+        "median": 454.8187,
+        "max": 460.5538
+      },
+      "warm_ms": {
+        "min": 235.2132,
+        "median": 236.5058,
+        "max": 240.7152
+      },
       "total_callers": 1,
       "total_affected": 100,
       "name_match_only_callers": 0,
@@ -208,9 +264,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 8724,
+      "tool_payload_bytes": 8486,
       "naive_full_files_bytes": 30449,
-      "payload_to_naive_ratio": 0.2865,
+      "payload_to_naive_ratio": 0.2787,
       "truncated_callers": false,
       "truncated_blast": true,
       "typedef_found": true
@@ -220,8 +276,16 @@
       "repo": "pluggy",
       "symbol": "Result.get_result",
       "runs": 3,
-      "cold_ms": {"min": 281.441, "median": 282.0381, "max": 335.4625},
-      "warm_ms": {"min": 104.6685, "median": 106.2876, "max": 107.0499},
+      "cold_ms": {
+        "min": 434.6177,
+        "median": 443.9924,
+        "max": 485.3373
+      },
+      "warm_ms": {
+        "min": 231.8892,
+        "median": 233.9353,
+        "max": 234.0611
+      },
       "total_callers": 11,
       "total_affected": 42,
       "name_match_only_callers": 10,
@@ -230,9 +294,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 13734,
+      "tool_payload_bytes": 13496,
       "naive_full_files_bytes": 66106,
-      "payload_to_naive_ratio": 0.2078,
+      "payload_to_naive_ratio": 0.2042,
       "truncated_callers": false,
       "truncated_blast": false,
       "typedef_found": true
@@ -242,8 +306,16 @@
       "repo": "pluggy",
       "symbol": "Result.from_call",
       "runs": 3,
-      "cold_ms": {"min": 260.5496, "median": 267.8785, "max": 307.2373},
-      "warm_ms": {"min": 102.7999, "median": 103.7338, "max": 116.9845},
+      "cold_ms": {
+        "min": 451.4461,
+        "median": 495.4252,
+        "max": 504.8707
+      },
+      "warm_ms": {
+        "min": 240.7368,
+        "median": 240.9983,
+        "max": 282.2525
+      },
       "total_callers": 2,
       "total_affected": 2,
       "name_match_only_callers": 0,
@@ -252,9 +324,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 2344,
+      "tool_payload_bytes": 2106,
       "naive_full_files_bytes": 31346,
-      "payload_to_naive_ratio": 0.0748,
+      "payload_to_naive_ratio": 0.0672,
       "truncated_callers": false,
       "truncated_blast": false,
       "typedef_found": true
@@ -264,8 +336,16 @@
       "repo": "pluggy",
       "symbol": "HookCaller._remove_plugin",
       "runs": 3,
-      "cold_ms": {"min": 258.6759, "median": 267.9897, "max": 275.9642},
-      "warm_ms": {"min": 103.55, "median": 105.132, "max": 105.5609},
+      "cold_ms": {
+        "min": 410.5149,
+        "median": 420.2402,
+        "max": 449.9957
+      },
+      "warm_ms": {
+        "min": 222.3706,
+        "median": 226.4595,
+        "max": 265.5618
+      },
       "total_callers": 2,
       "total_affected": 15,
       "name_match_only_callers": 1,
@@ -274,9 +354,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 4088,
+      "tool_payload_bytes": 3850,
       "naive_full_files_bytes": 53008,
-      "payload_to_naive_ratio": 0.0771,
+      "payload_to_naive_ratio": 0.0726,
       "truncated_callers": false,
       "truncated_blast": false,
       "typedef_found": true
@@ -286,8 +366,16 @@
       "repo": "pluggy",
       "symbol": "PluginManager.parse_hookimpl_opts",
       "runs": 3,
-      "cold_ms": {"min": 260.7046, "median": 262.7138, "max": 322.2412},
-      "warm_ms": {"min": 103.4142, "median": 103.5769, "max": 104.8486},
+      "cold_ms": {
+        "min": 440.4141,
+        "median": 453.6954,
+        "max": 508.5132
+      },
+      "warm_ms": {
+        "min": 240.3529,
+        "median": 251.0507,
+        "max": 270.823
+      },
       "total_callers": 5,
       "total_affected": 101,
       "name_match_only_callers": 0,
@@ -296,9 +384,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 11732,
+      "tool_payload_bytes": 11494,
       "naive_full_files_bytes": 78608,
-      "payload_to_naive_ratio": 0.1492,
+      "payload_to_naive_ratio": 0.1462,
       "truncated_callers": false,
       "truncated_blast": true,
       "typedef_found": true
@@ -308,8 +396,16 @@
       "repo": "pluggy",
       "symbol": "_raise_wrapfail",
       "runs": 3,
-      "cold_ms": {"min": 275.1376, "median": 291.9825, "max": 416.4213},
-      "warm_ms": {"min": 106.2351, "median": 109.1167, "max": 115.1388},
+      "cold_ms": {
+        "min": 500.8824,
+        "median": 507.0447,
+        "max": 508.0557
+      },
+      "warm_ms": {
+        "min": 244.7365,
+        "median": 251.0504,
+        "max": 259.5975
+      },
       "total_callers": 4,
       "total_affected": 6,
       "name_match_only_callers": 0,
@@ -317,10 +413,12 @@
       "test_file_recall": 0.5,
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
-      "missed_expected_tests": ["testing/test_invocations.py"],
-      "tool_payload_bytes": 3690,
+      "missed_expected_tests": [
+        "testing/test_invocations.py"
+      ],
+      "tool_payload_bytes": 3452,
       "naive_full_files_bytes": 6835,
-      "payload_to_naive_ratio": 0.5399,
+      "payload_to_naive_ratio": 0.505,
       "truncated_callers": false,
       "truncated_blast": false,
       "typedef_found": true
@@ -330,8 +428,16 @@
       "repo": "click",
       "symbol": "make_str",
       "runs": 3,
-      "cold_ms": {"min": 735.1958, "median": 781.5081, "max": 1359.7575},
-      "warm_ms": {"min": 192.8235, "median": 196.3788, "max": 203.6634},
+      "cold_ms": {
+        "min": 1196.3522,
+        "median": 1224.4455,
+        "max": 1671.4927
+      },
+      "warm_ms": {
+        "min": 377.1982,
+        "median": 397.5123,
+        "max": 556.5207
+      },
       "total_callers": 1,
       "total_affected": 416,
       "name_match_only_callers": 0,
@@ -340,9 +446,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 9868,
+      "tool_payload_bytes": 9632,
       "naive_full_files_bytes": 182341,
-      "payload_to_naive_ratio": 0.0541,
+      "payload_to_naive_ratio": 0.0528,
       "truncated_callers": false,
       "truncated_blast": true,
       "typedef_found": true
@@ -352,8 +458,16 @@
       "repo": "click",
       "symbol": "_make_default_short_help",
       "runs": 3,
-      "cold_ms": {"min": 696.6497, "median": 704.785, "max": 773.3385},
-      "warm_ms": {"min": 194.0938, "median": 195.2735, "max": 195.3445},
+      "cold_ms": {
+        "min": 1072.7034,
+        "median": 1092.1459,
+        "max": 1323.0286
+      },
+      "warm_ms": {
+        "min": 386.8051,
+        "median": 387.719,
+        "max": 457.2452
+      },
       "total_callers": 2,
       "total_affected": 417,
       "name_match_only_callers": 0,
@@ -362,9 +476,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 10640,
+      "tool_payload_bytes": 10404,
       "naive_full_files_bytes": 184766,
-      "payload_to_naive_ratio": 0.0576,
+      "payload_to_naive_ratio": 0.0563,
       "truncated_callers": false,
       "truncated_blast": true,
       "typedef_found": true
@@ -374,8 +488,16 @@
       "repo": "click",
       "symbol": "wrap_text",
       "runs": 3,
-      "cold_ms": {"min": 693.3188, "median": 698.1491, "max": 784.006},
-      "warm_ms": {"min": 186.8885, "median": 188.6017, "max": 215.5605},
+      "cold_ms": {
+        "min": 1037.1516,
+        "median": 1317.3891,
+        "max": 1386.2123
+      },
+      "warm_ms": {
+        "min": 373.9007,
+        "median": 385.7064,
+        "max": 511.4568
+      },
       "total_callers": 8,
       "total_affected": 31,
       "name_match_only_callers": 0,
@@ -384,9 +506,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 9693,
+      "tool_payload_bytes": 9457,
       "naive_full_files_bytes": 35216,
-      "payload_to_naive_ratio": 0.2752,
+      "payload_to_naive_ratio": 0.2685,
       "truncated_callers": false,
       "truncated_blast": false,
       "typedef_found": true
@@ -396,8 +518,16 @@
       "repo": "click",
       "symbol": "format_filename",
       "runs": 3,
-      "cold_ms": {"min": 720.9643, "median": 787.1769, "max": 828.595},
-      "warm_ms": {"min": 223.2795, "median": 223.725, "max": 240.1782},
+      "cold_ms": {
+        "min": 1112.0504,
+        "median": 1124.7516,
+        "max": 1138.6901
+      },
+      "warm_ms": {
+        "min": 403.1057,
+        "median": 404.7731,
+        "max": 405.5216
+      },
       "total_callers": 15,
       "total_affected": 1456,
       "name_match_only_callers": 0,
@@ -406,9 +536,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 23470,
+      "tool_payload_bytes": 23234,
       "naive_full_files_bytes": 83126,
-      "payload_to_naive_ratio": 0.2823,
+      "payload_to_naive_ratio": 0.2795,
       "truncated_callers": false,
       "truncated_blast": true,
       "typedef_found": true
@@ -418,8 +548,16 @@
       "repo": "click",
       "symbol": "echo_via_pager",
       "runs": 3,
-      "cold_ms": {"min": 686.6692, "median": 729.3836, "max": 735.9073},
-      "warm_ms": {"min": 186.3529, "median": 187.6766, "max": 188.5608},
+      "cold_ms": {
+        "min": 1001.3118,
+        "median": 1045.7688,
+        "max": 1123.0161
+      },
+      "warm_ms": {
+        "min": 363.9252,
+        "median": 376.2222,
+        "max": 379.733
+      },
       "total_callers": 11,
       "total_affected": 12,
       "name_match_only_callers": 0,
@@ -428,9 +566,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 8129,
+      "tool_payload_bytes": 7893,
       "naive_full_files_bytes": 151314,
-      "payload_to_naive_ratio": 0.0537,
+      "payload_to_naive_ratio": 0.0522,
       "truncated_callers": false,
       "truncated_blast": false,
       "typedef_found": true
@@ -440,8 +578,16 @@
       "repo": "click",
       "symbol": "UsageError.__init__",
       "runs": 3,
-      "cold_ms": {"min": 725.9203, "median": 732.6802, "max": 771.9762},
-      "warm_ms": {"min": 216.4404, "median": 217.1722, "max": 222.3274},
+      "cold_ms": {
+        "min": 1082.5281,
+        "median": 1109.8463,
+        "max": 1172.8663
+      },
+      "warm_ms": {
+        "min": 413.3596,
+        "median": 419.284,
+        "max": 419.8136
+      },
       "total_callers": 14,
       "total_affected": 1273,
       "name_match_only_callers": 7,
@@ -450,9 +596,9 @@
       "confirmed_caller_precision": 1.0,
       "missed_expected_callers": [],
       "missed_expected_tests": [],
-      "tool_payload_bytes": 22191,
+      "tool_payload_bytes": 21955,
       "naive_full_files_bytes": 192145,
-      "payload_to_naive_ratio": 0.1155,
+      "payload_to_naive_ratio": 0.1143,
       "truncated_callers": false,
       "truncated_blast": true,
       "typedef_found": true

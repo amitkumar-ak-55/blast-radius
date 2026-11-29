@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
+import logging
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -82,7 +86,8 @@ def test_windows_backslash_and_absolute_filepath_normalization(tmp_path: Path) -
 
     res_abs = run_get_blast_radius(str(mod), 1, repo_path=str(tmp_path))
     assert res_abs["source_definitions"][0]["file"] == "pkg/helper.py"
-    assert res_abs["repo_root"] == tmp_path.resolve().as_posix()
+    assert "repo_root" not in res_abs
+    assert tmp_path.resolve().as_posix() not in json.dumps(res_abs)
 
 
 def test_modified_lines_formats_and_innermost_method(tmp_path: Path) -> None:
@@ -241,3 +246,156 @@ def test_zero_stdout_and_mcp_tool_registration(tmp_path: Path) -> None:
 
     tool_names = {t.name for t in mcp._tool_manager.list_tools()}
     assert {"get_symbol_callers", "get_blast_radius", "get_type_definition"}.issubset(tool_names)
+
+
+def test_structured_errors_and_path_containment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing repo_root, invalid inputs, and out-of-repo paths return structured errors."""
+    isolated = tmp_path / "no_markers"
+    isolated.mkdir()
+    monkeypatch.delenv("BLASTRADIUS_REPO_ROOT", raising=False)
+    monkeypatch.chdir(isolated)
+
+    # No repo_path / env / markers -> structured error (never guess cwd)
+    for res in (
+        run_get_symbol_callers("foo"),
+        run_get_blast_radius("a.py", 1),
+        run_get_type_definition("foo"),
+    ):
+        assert res["truncated"] is False
+        assert "error" in res and res["error"]
+
+    # Non-existent repo_path -> structured error
+    missing_repo = run_get_symbol_callers("foo", repo_path=str(tmp_path / "does_not_exist"))
+    assert missing_repo["truncated"] is False
+    assert "error" in missing_repo
+
+    # Path containment rejects traversal, external absolute paths, and invalid ranges
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "mod.py").write_text("def ok() -> None:\n    pass\n", encoding="utf-8")
+    outside = tmp_path / "outside.py"
+    outside.write_text("def secret() -> None:\n    pass\n", encoding="utf-8")
+
+    for bad_path in ("../outside.py", str(outside), ""):
+        bad = run_get_blast_radius(bad_path, 1, repo_path=str(repo))
+        assert bad["truncated"] is False
+        assert bad["affected"] == []
+        assert "error" in bad
+
+    bad_scope = run_get_symbol_callers("ok", scope="../outside", repo_path=str(repo))
+    assert bad_scope["truncated"] is False
+    assert bad_scope["callers"] == []
+    assert "error" in bad_scope
+
+    bad_lines = run_get_blast_radius("mod.py", "10-5", repo_path=str(repo))
+    assert bad_lines["truncated"] is False
+    assert "error" in bad_lines
+
+
+def test_symlink_escape_rejected_by_tools(tmp_path: Path) -> None:
+    """File symlinks resolving outside repo_root are rejected with a structured error."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "secret.py"
+    outside.write_text("def secret() -> None:\n    pass\n", encoding="utf-8")
+    link = repo / "escape.py"
+    try:
+        os.symlink(outside, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not permitted in this Windows environment")
+
+    res = run_get_blast_radius("escape.py", 1, repo_path=str(repo))
+    assert res["truncated"] is False
+    assert "outside" in res.get("error", "")
+
+
+def test_byte_identical_deterministic_output_and_crlf_vs_lf(tmp_path: Path) -> None:
+    """Identical repos in different dirs with LF vs CRLF+BOM emit byte-identical JSON."""
+    repo_lf = tmp_path / "copy_alpha"
+    repo_crlf = tmp_path / "copy_beta"
+    repo_lf.mkdir()
+    repo_crlf.mkdir()
+
+    files = {
+        "core.py": "def greet(name: str, count: int = 1) -> str:\n    return name * count\n",
+        "use.py": "from core import greet\n\ndef run() -> str:\n    return greet('hi')\n",
+        "test_use.py": (
+            "from use import run\n\ndef test_run() -> None:\n    assert run() == 'hi'\n"
+        ),
+    }
+    for rel, content in files.items():
+        (repo_lf / rel).write_bytes(content.encode("utf-8"))
+        crlf_bytes = b"\xef\xbb\xbf" + content.replace("\n", "\r\n").encode("utf-8")
+        (repo_crlf / rel).write_bytes(crlf_bytes)
+
+    alpha_callers = json.dumps(run_get_symbol_callers("greet", repo_path=str(repo_lf)))
+    beta_callers = json.dumps(run_get_symbol_callers("greet", repo_path=str(repo_crlf)))
+    assert alpha_callers == beta_callers
+
+    alpha_blast = json.dumps(run_get_blast_radius("core.py", "1-2", repo_path=str(repo_lf)))
+    beta_blast = json.dumps(run_get_blast_radius("core.py", "1-2", repo_path=str(repo_crlf)))
+    assert alpha_blast == beta_blast
+
+    alpha_typedef = run_get_type_definition("greet", repo_path=str(repo_lf))
+    beta_typedef = run_get_type_definition("greet", repo_path=str(repo_crlf))
+    assert json.dumps(alpha_typedef) == json.dumps(beta_typedef)
+    assert list(alpha_typedef.keys()) == sorted(alpha_typedef.keys())
+    params = alpha_typedef["definitions"][0]["parameter_annotations"]
+    assert list(params.keys()) == ["count", "name"]
+    assert tmp_path.resolve().as_posix() not in alpha_blast
+
+
+def test_atomic_cache_write_and_stderr_logging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cache uses os.replace atomically, writes '*', and main() logs only to stderr."""
+    (tmp_path / "a.py").write_text("def ping() -> None:\n    pass\n", encoding="utf-8")
+    replace_calls: list[tuple[str, str]] = []
+    real_replace = os.replace
+
+    def tracked_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        replace_calls.append((str(src), str(dst)))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", tracked_replace)
+    run_get_symbol_callers("ping", repo_path=str(tmp_path))
+
+    assert any(dst.endswith("cache.json") for _, dst in replace_calls)
+    assert (tmp_path / ".blastradius" / ".gitignore").read_text(encoding="utf-8") == "*\n"
+    assert list((tmp_path / ".blastradius").glob("*.tmp")) == []
+
+    import blastradius.server as srv
+
+    monkeypatch.setattr(srv.mcp, "run", lambda: None)
+    buf_out = io.StringIO()
+    with contextlib.redirect_stdout(buf_out):
+        srv.main()
+    assert buf_out.getvalue() == ""
+    stream_handlers = [
+        h for h in logging.getLogger().handlers if isinstance(h, logging.StreamHandler)
+    ]
+    assert stream_handlers
+    assert all(h.stream is sys.stderr for h in stream_handlers)
+
+
+def test_symlink_escape_rejected_without_os_privilege(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Symlink containment check rejects resolved escape targets even without OS symlinks."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "mod.py").write_text("def ok() -> None:\n    pass\n", encoding="utf-8")
+    escape = (repo / "escape.py").resolve()
+    outside = (tmp_path / "outside.py").resolve()
+    real_resolve = Path.resolve
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        resolved = real_resolve(self, strict=strict)
+        return outside if resolved == escape else resolved
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    res = run_get_blast_radius("escape.py", 1, repo_path=str(repo))
+    assert res["truncated"] is False
+    assert "outside" in res.get("error", "")

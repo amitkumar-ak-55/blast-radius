@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import networkx as nx
 
@@ -12,7 +12,7 @@ from blastradius.indexer import module_path_for_file
 
 if TYPE_CHECKING:
     from blastradius.indexer import FileFacts
-    from blastradius.resolver import ResolutionResult
+    from blastradius.resolver import ResolutionResult, ResolvedEdge
 
 CONFIDENCE_ORDER: dict[str, int] = {
     "direct": 0,
@@ -153,7 +153,7 @@ class BlastGraph:
                 self._bare_name_index.setdefault(defn.name, []).append(qn)
                 self._file_to_symbols.setdefault(defn.file, []).append(qn)
 
-    def _populate_edges(self, edges: list) -> None:
+    def _populate_edges(self, edges: list[ResolvedEdge]) -> None:
         """Add all resolved edges to the MultiDiGraph."""
         for edge in edges:
             self._graph.add_edge(
@@ -167,9 +167,9 @@ class BlastGraph:
                 snippet=edge.snippet,
             )
 
-    def _iter_incoming_edges(self, symbol: str) -> list[tuple[str, dict]]:
+    def _iter_incoming_edges(self, symbol: str) -> list[tuple[str, dict[str, Any]]]:
         """Return (predecessor, edge_attrs) pairs for all multi-edges targeting symbol."""
-        results: list[tuple[str, dict]] = []
+        results: list[tuple[str, dict[str, Any]]] = []
         for pred in self._graph.predecessors(symbol):
             edge_dict = self._graph.get_edge_data(pred, symbol) or {}
             for attrs in edge_dict.values():
@@ -229,6 +229,8 @@ class BlastGraph:
                 CONFIDENCE_ORDER.get(c.confidence, 99),
                 c.file,
                 c.line,
+                c.enclosing_function or "",
+                c.target,
             )
         )
         return deduped
@@ -258,7 +260,11 @@ class BlastGraph:
                 next_depth = depth + 1
 
                 if next_depth == 1:
-                    eff_conf = "via-import" if etype == "import" and edge_conf == "direct" else edge_conf
+                    eff_conf = (
+                        "via-import"
+                        if etype == "import" and edge_conf == "direct"
+                        else edge_conf
+                    )
                 else:
                     combined = _worst_confidence(cur_conf, edge_conf)
                     eff_conf = "via-import" if combined == "direct" else combined
@@ -269,7 +275,10 @@ class BlastGraph:
                     if CONFIDENCE_ORDER.get(eff_conf, 99) >= CONFIDENCE_ORDER.get(prev_conf, 99):
                         if next_depth >= prev_depth:
                             continue
-                    best_seen[pred] = (min(prev_depth, next_depth), _best_confidence(prev_conf, eff_conf))
+                    best_seen[pred] = (
+                        min(prev_depth, next_depth),
+                        _best_confidence(prev_conf, eff_conf),
+                    )
                 else:
                     best_seen[pred] = (next_depth, eff_conf)
 
@@ -292,7 +301,7 @@ class BlastGraph:
             file_path = node_data.get("file", "")
             if not file_path:
                 continue
-            # Suppress redundant pure-import module entries when functions in that file are already listed.
+            # Suppress redundant pure-import module entries when file defs are listed.
             if kind == "module" and file_path in affected_by_file_has_defs:
                 continue
             display_fn = _display_name_in_file(node, file_path, kind)
@@ -313,6 +322,7 @@ class BlastGraph:
                 a.file,
                 a.line,
                 a.function or "",
+                a.qualified_name,
             )
         )
         return result
@@ -368,7 +378,7 @@ class BlastGraph:
                 )
             )
 
-        result.sort(key=lambda n: (n.file, n.line_start))
+        result.sort(key=lambda n: (n.file, n.line_start, n.name))
         return result
 
     def find_test_files(
@@ -433,7 +443,7 @@ class BlastGraph:
         """Return qualified names of all non-module definitions in posix_file."""
         return list(self._file_to_symbols.get(posix_file, []))
 
-    def get_node_data(self, symbol: str) -> dict | None:
+    def get_node_data(self, symbol: str) -> dict[str, Any] | None:
         """Return raw node attributes, or None if not found."""
         if symbol in self._graph:
             return dict(self._graph.nodes[symbol])
@@ -446,11 +456,11 @@ class BlastGraph:
 
     @property
     def node_count(self) -> int:
-        return self._graph.number_of_nodes()
+        return int(self._graph.number_of_nodes())
 
     @property
     def edge_count(self) -> int:
-        return self._graph.number_of_edges()
+        return int(self._graph.number_of_edges())
 
 
 def build_graph(

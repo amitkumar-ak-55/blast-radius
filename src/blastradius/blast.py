@@ -2,28 +2,73 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-from blastradius.graph import BlastGraph, CONFIDENCE_ORDER
+from blastradius.graph import CONFIDENCE_ORDER, BlastGraph
 from blastradius.indexer import module_path_for_file
 
 DEFAULT_CAP = 50
 
 
+def canonicalize_output(value: Any) -> Any:
+    """Recursively sort dict keys so serialized JSON output is identical on every OS."""
+    if isinstance(value, dict):
+        return {str(k): canonicalize_output(v) for k, v in sorted(value.items())}
+    if isinstance(value, list):
+        return [canonicalize_output(item) for item in value]
+    return value
+
+
+def canonicalize_dict(value: dict[str, Any]) -> dict[str, Any]:
+    """Return a top-level dict whose nested keys are sorted recursively."""
+    return {str(k): canonicalize_output(v) for k, v in sorted(value.items())}
+
+
+def resolve_contained_path(raw_path: str, repo_root: Path) -> Path:
+    """Resolve raw_path within repo_root after symlink resolution or raise ValueError."""
+    cleaned = raw_path.strip().replace("\\", "/")
+    if not cleaned:
+        raise ValueError("Path must not be empty")
+    root_resolved = repo_root.resolve()
+    candidate = Path(cleaned)
+    if not candidate.is_absolute():
+        candidate = root_resolved / candidate
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"Path resolves outside repo_root: {raw_path}")
+    return resolved
+
+
 def normalize_rel_filepath(filepath: str, repo_root: Path | None = None) -> str:
-    """Normalize a user-supplied file path into a POSIX path relative to repo_root."""
-    raw = filepath.strip().replace("\\", "/")
+    """Normalize and validate filepath as a POSIX path inside repo_root."""
     if repo_root is not None:
-        p = Path(filepath)
-        if p.is_absolute():
-            try:
-                return p.resolve().relative_to(repo_root.resolve()).as_posix()
-            except ValueError:
-                pass
+        root_resolved = repo_root.resolve()
+        resolved = resolve_contained_path(filepath, root_resolved)
+        rel = resolved.relative_to(root_resolved).as_posix()
+        if rel in ("", "."):
+            raise ValueError(f"Expected a file path inside repo_root, got {filepath!r}")
+        return rel
+
+    raw = filepath.strip().replace("\\", "/")
     while raw.startswith("./"):
         raw = raw[2:]
+    if not raw or Path(raw).is_absolute() or ".." in PurePosixPath(raw).parts:
+        raise ValueError(f"Path must be relative to repo_root: {filepath!r}")
     return raw
+
+
+def normalize_scope(scope: str, repo_root: Path | None = None) -> str:
+    """Validate and normalize query scope ('repo' or relative POSIX directory/file path)."""
+    cleaned = scope.strip() if scope else "repo"
+    if not cleaned or cleaned == "repo":
+        return "repo"
+    if repo_root is not None:
+        root_resolved = repo_root.resolve()
+        resolved = resolve_contained_path(cleaned, root_resolved)
+        rel = resolved.relative_to(root_resolved).as_posix()
+        return "repo" if rel == "." else rel
+    return normalize_rel_filepath(cleaned, None)
 
 
 def parse_modified_lines(modified_lines: int | list[int] | str) -> list[int]:
@@ -87,7 +132,7 @@ def find_definitions_at_lines(
         if enclosing:
             # Pick innermost definition(s) with smallest span for this line
             min_span = min(span for span, _ in enclosing)
-            for span, sym in enclosing:
+            for span, sym in sorted(enclosing, key=lambda item: (item[0], item[1])):
                 if span == min_span and sym not in seen:
                     seen.add(sym)
                     matched.append(sym)
@@ -107,6 +152,8 @@ def compute_blast_radius(
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Compute the transitive blast radius for modified lines in a file."""
+    if cap < 1:
+        raise ValueError(f"cap must be >= 1, got {cap}")
     posix_file = normalize_rel_filepath(file_path, repo_root)
     source_defs = find_definitions_at_lines(posix_file, modified_lines, graph, repo_root)
 
@@ -167,17 +214,18 @@ def compute_blast_radius(
         for tf in test_files[:cap]
     ]
 
-    return {
-        "source_definitions": source_definitions,
+    result: dict[str, Any] = {
         "affected": capped_affected,
+        "source_definitions": source_definitions,
         "test_files": test_file_dicts,
         "total_affected": total_affected,
         "truncated": truncated,
     }
+    return canonicalize_dict(result)
 
 
 def _scope_matches(caller_file: str, scope: str) -> bool:
-    """Filter callers by scope ('repo' or a POSIX file/directory prefix)."""
+    """Filter callers by normalized scope ('repo' or relative POSIX path)."""
     if not scope or scope == "repo":
         return True
     norm = scope.strip().replace("\\", "/").lstrip("./")
@@ -189,16 +237,23 @@ def get_symbol_callers_result(
     graph: BlastGraph,
     scope: str = "repo",
     cap: int = DEFAULT_CAP,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Return callers of a symbol, grouped by definition when ambiguous."""
+    if not symbol_name or not symbol_name.strip():
+        raise ValueError("symbol_name must not be empty")
+    if cap < 1:
+        raise ValueError(f"cap must be >= 1, got {cap}")
+    norm_scope = normalize_scope(scope, repo_root)
+
     definitions = graph.find_definitions(symbol_name)
 
     def_dicts = [
         {
-            "name": defn.name,
             "file": defn.file,
-            "line": defn.line_start,
             "kind": defn.kind,
+            "line": defn.line_start,
+            "name": defn.name,
         }
         for defn in definitions
     ]
@@ -208,19 +263,19 @@ def get_symbol_callers_result(
 
     for defn in definitions:
         for caller in graph.get_callers(defn.name):
-            if not _scope_matches(caller.file, scope):
+            if not _scope_matches(caller.file, norm_scope):
                 continue
             site_key = (defn.name, caller.file, caller.enclosing_function, caller.line)
             if site_key in seen_sites:
                 continue
             seen_sites.add(site_key)
             all_callers.append({
+                "confidence": caller.confidence,
                 "definition": defn.name,
+                "enclosing_function": caller.enclosing_function,
                 "file": caller.file,
                 "line": caller.line,
-                "enclosing_function": caller.enclosing_function,
                 "snippet": caller.snippet,
-                "confidence": caller.confidence,
             })
 
     # Sort by confidence -> file -> line BEFORE truncating.
@@ -229,6 +284,8 @@ def get_symbol_callers_result(
             CONFIDENCE_ORDER.get(c["confidence"], 99),
             c["file"],
             c["line"],
+            c["definition"],
+            c["enclosing_function"] or "",
         )
     )
 
@@ -240,15 +297,16 @@ def get_symbol_callers_result(
     for c in capped:
         grouped.setdefault(c["definition"], []).append(c)
 
-    return {
-        "symbol": symbol_name,
+    result: dict[str, Any] = {
         "ambiguous": len(definitions) > 1,
-        "definitions": def_dicts,
         "callers": capped,
-        "grouped_callers": grouped,
+        "definitions": def_dicts,
+        "grouped_callers": dict(sorted(grouped.items())),
+        "symbol": symbol_name,
         "total_callers": total,
         "truncated": truncated,
     }
+    return canonicalize_dict(result)
 
 
 def get_type_definition_result(
@@ -257,28 +315,33 @@ def get_type_definition_result(
     cap: int = DEFAULT_CAP,
 ) -> dict[str, Any]:
     """Return signature, first docstring line, decorators, and annotations without body."""
+    if not symbol_name or not symbol_name.strip():
+        raise ValueError("symbol must not be empty")
+    if cap < 1:
+        raise ValueError(f"cap must be >= 1, got {cap}")
     definitions = graph.find_definitions(symbol_name)
     truncated = len(definitions) > cap
 
     def_dicts = [
         {
-            "name": defn.short_name,
-            "qualified_name": defn.name,
-            "file": defn.file,
-            "line": defn.line_start,
-            "kind": defn.kind,
-            "signature": defn.signature,
-            "docstring": defn.docstring,
-            "decorators": [f"@{d}" for d in defn.decorators],
-            "parameter_annotations": defn.parameter_annotations,
-            "return_annotation": defn.return_annotation,
             "base_classes": defn.base_classes,
+            "decorators": [f"@{d}" for d in defn.decorators],
+            "docstring": defn.docstring,
+            "file": defn.file,
+            "kind": defn.kind,
+            "line": defn.line_start,
+            "name": defn.short_name,
+            "parameter_annotations": dict(sorted(defn.parameter_annotations.items())),
+            "qualified_name": defn.name,
+            "return_annotation": defn.return_annotation,
+            "signature": defn.signature,
         }
         for defn in definitions[:cap]
     ]
 
-    return {
-        "symbol": symbol_name,
+    result: dict[str, Any] = {
         "definitions": def_dicts,
+        "symbol": symbol_name,
         "truncated": truncated,
     }
+    return canonicalize_dict(result)

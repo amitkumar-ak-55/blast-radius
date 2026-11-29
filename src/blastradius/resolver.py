@@ -12,7 +12,7 @@ from blastradius.indexer import module_path_for_file
 _BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins))
 
 if TYPE_CHECKING:
-    from blastradius.indexer import FileFacts
+    from blastradius.indexer import CallSite, FileFacts
 
 
 @dataclass
@@ -75,7 +75,7 @@ def _build_indexes(
 
     has_src_pkg = "src/__init__.py" in file_facts
 
-    for posix_file, facts in file_facts.items():
+    for posix_file, facts in sorted(file_facts.items()):
         mod_path = module_path_for_file(posix_file)
         module_index[mod_path] = posix_file
         strip_src = not has_src_pkg and posix_file.startswith("src/")
@@ -133,12 +133,16 @@ def _build_import_map(
     # Iteratively resolve so chained __init__.py and star re-exports converge cleanly.
     for _ in range(5):
         changed = False
-        for posix_file, facts in file_facts.items():
+        for posix_file, facts in sorted(file_facts.items()):
             file_map = import_map[posix_file]
             mod_prefix = module_path_for_file(posix_file)
             alt_mod_prefix = (
                 mod_prefix[4:]
-                if not has_src_pkg and posix_file.startswith("src/") and mod_prefix.startswith("src.")
+                if (
+                    not has_src_pkg
+                    and posix_file.startswith("src/")
+                    and mod_prefix.startswith("src.")
+                )
                 else mod_prefix
             )
 
@@ -146,7 +150,9 @@ def _build_import_map(
                 if not imp.is_from:
                     for mod_name, alias in imp.names:
                         local_name = alias or mod_name.split(".")[0]
-                        target_mod = mod_name if mod_name in module_index else mod_name.split(".")[0]
+                        target_mod = (
+                            mod_name if mod_name in module_index else mod_name.split(".")[0]
+                        )
                         if target_mod in module_index and local_name not in file_map:
                             file_map[local_name] = (target_mod, module_index[target_mod])
                             changed = True
@@ -351,7 +357,8 @@ def _enclosing_class_qname(
     class_names = {d.name: d.qualified_name for d in facts.definitions if d.kind == "class"}
     for part in reversed(parts):
         if part in class_names:
-            return f"{module_prefix}.{part}" if f"{module_prefix}.{part}" == class_names[part] else class_names[part]
+            prefixed = f"{module_prefix}.{part}"
+            return prefixed if prefixed == class_names[part] else class_names[part]
     return None
 
 
@@ -368,27 +375,34 @@ def resolve_references(
     # Pre-compute class metadata for inheritance and method lookup.
     class_bases: dict[str, list[str]] = {}
     class_files: dict[str, str] = {}
-    for facts in file_facts.values():
+    for facts in (file_facts[k] for k in sorted(file_facts)):
         for defn in facts.definitions:
             if defn.kind == "class":
                 class_bases[defn.qualified_name] = defn.base_classes
                 class_files[defn.qualified_name] = defn.file
 
-    for posix_file, facts in file_facts.items():
+    for posix_file, facts in sorted(file_facts.items()):
         module_prefix = module_path_for_file(posix_file)
         file_imports = import_map.get(posix_file, {})
 
-        def emit_call(resolved: tuple[str, str, str] | None, fallback_name: str, call_obj) -> None:
+        def emit_call(
+            resolved: tuple[str, str, str] | None,
+            fallback_name: str,
+            call_obj: CallSite,
+            *,
+            _posix_file: str = posix_file,
+            _module_prefix: str = module_prefix,
+        ) -> None:
             src_qn = (
-                f"{module_prefix}.{call_obj.enclosing_function}"
+                f"{_module_prefix}.{call_obj.enclosing_function}"
                 if call_obj.enclosing_function
-                else module_prefix
+                else _module_prefix
             )
             if resolved is None:
                 for match_qn, match_file in bare_index.get(fallback_name, []):
                     edges.append(
                         ResolvedEdge(
-                            source_file=posix_file,
+                            source_file=_posix_file,
                             source_name=src_qn,
                             source_line=call_obj.line,
                             target_file=match_file,
@@ -402,7 +416,7 @@ def resolve_references(
 
             edges.append(
                 ResolvedEdge(
-                    source_file=posix_file,
+                    source_file=_posix_file,
                     source_name=src_qn,
                     source_line=call_obj.line,
                     target_file=resolved[1],
@@ -424,15 +438,16 @@ def resolve_references(
                     module_index,
                 )
                 if init_target is not None:
+                    init_conf = resolved[2] if init_target[2] == "direct" else init_target[2]
                     edges.append(
                         ResolvedEdge(
-                            source_file=posix_file,
+                            source_file=_posix_file,
                             source_name=src_qn,
                             source_line=call_obj.line,
                             target_file=init_target[1],
                             target_name=init_target[0],
                             edge_type="call",
-                            confidence=resolved[2] if init_target[2] == "direct" else init_target[2],
+                            confidence=init_conf,
                             snippet=call_obj.snippet,
                         )
                     )
@@ -440,7 +455,8 @@ def resolve_references(
         # 1. Import edges (from module node to imported symbol/module)
         for imp in facts.imports:
             for imported_name, alias in imp.names:
-                local_name = alias or (imported_name if imp.is_from else imported_name.split(".")[0])
+                fallback_mod = imported_name if imp.is_from else imported_name.split(".")[0]
+                local_name = alias or fallback_mod
                 if local_name in file_imports:
                     tgt_qn, tgt_file = file_imports[local_name]
                     edges.append(
@@ -460,7 +476,12 @@ def resolve_references(
             if defn.kind == "class":
                 for base in defn.base_classes:
                     target = _resolve_symbol_ref(
-                        base, file_imports, qualified_index, reexport_aliases, module_index, module_prefix
+                        base,
+                        file_imports,
+                        qualified_index,
+                        reexport_aliases,
+                        module_index,
+                        module_prefix,
                     )
                     if target is not None:
                         edges.append(
@@ -476,7 +497,12 @@ def resolve_references(
                         )
             for dec_name in defn.decorators:
                 target = _resolve_symbol_ref(
-                    dec_name, file_imports, qualified_index, reexport_aliases, module_index, module_prefix
+                    dec_name,
+                    file_imports,
+                    qualified_index,
+                    reexport_aliases,
+                    module_index,
+                    module_prefix,
                 )
                 if target is not None:
                     edges.append(

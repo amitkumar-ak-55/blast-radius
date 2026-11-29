@@ -12,7 +12,7 @@ def test_repos_and_tasks_config_valid() -> None:
     """Verify benchmarks/repos.json and 18-task benchmarks/tasks/tasks.json structure."""
     repos = json.loads((BENCHMARKS_DIR / "repos.json").read_text(encoding="utf-8"))
     assert len(repos) == 3
-    for name, info in repos.items():
+    for _name, info in repos.items():
         assert len(info["commit"]) == 40
         assert info["url"].startswith("https://")
         assert info["test_command"]

@@ -116,7 +116,7 @@ Returns the signature, first docstring line, decorators, parameter annotations, 
 
 ### Confidence Tags & Output Contract
 
-Every tool returns JSON containing `truncated: bool` and `repo_root: str`. Matches are sorted deterministically before applying the default 50-item cap:
+Every tool returns deterministic JSON containing `truncated: bool` and relative POSIX paths only (never absolute paths or timestamps). If `repo_root` resolution, path containment, or input validation fails, the response includes an `error: str` field with `truncated: false`. Matches are sorted deterministically before applying the default 50-item cap:
 
 1. `direct` — confirmed through static import, local type binding, or module-level definition.
 2. `via-import` — reachable transitively through downstream calls, inheritance, or `__init__.py` re-exports.
@@ -158,13 +158,32 @@ When planning a signature change on `create_user` (lines 5–11 of `auth.py` in 
 
 ## Caching & Repository Hygiene
 
-Parsed per-file AST facts are cached under `<repo_root>/.blastradius/cache.json` keyed by SHA-256 content hash, with an auto-created `.blastradius/.gitignore`. On subsequent queries, only changed files are re-parsed and cross-file edges are re-resolved. If the repository is read-only, BlastRadius falls back to in-memory indexing and includes a warning. Standard virtual environments, build directories, and `.gitignore` patterns are skipped automatically.
+Parsed per-file AST facts are cached atomically (temporary file + `os.replace`) under `<repo_root>/.blastradius/cache.json` keyed by SHA-256 content hash, with an auto-created `.blastradius/.gitignore` containing `*`. On subsequent queries, only changed files are re-parsed and cross-file edges are re-resolved. If the repository is read-only, BlastRadius falls back to in-memory indexing and includes a warning.
+
+File discovery skips `.git`, `.hg`, `.svn`, `.venv`, `venv`, `env`, `node_modules`, `__pycache__`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.blastradius`, `dist`, `build`, `*.egg-info`, directory symlinks, symlinks resolving outside `repo_root`, files with NUL bytes in the first 8 KB, and Python files larger than 1 MB. Files are decoded with `utf-8-sig` and normalized across CRLF and LF endings.
+
+When the target is a git repository and `git` is installed, BlastRadius prefers `git ls-files --cached --others --exclude-standard` for `.gitignore` handling. Otherwise, it falls back to a subset of root `.gitignore` rules supporting:
+
+- Blank lines and `#` comments
+- Directory rules ending in `/`
+- Relative path globs containing `/` (`fnmatchcase`)
+- Filename or path-segment globs without `/` (`fnmatchcase`)
+- Negated patterns prefixed with `!`
+
+(Nested `.gitignore` files, arbitrary-depth `**` globs, and `.git/info/exclude` require `git`.)
 
 ## Development & Testing
 
 ```bash
+# Install editable package with dev tools
+pip install -e ".[dev]"
+
 # Run unit and fixture exact-match tests
 python -m pytest -v
+
+# Run linter and type checker
+ruff check src tests scripts evals benchmarks
+mypy src
 
 # Run SKILL.md task eval graders and trigger checks
 python evals/run_evals.py
@@ -172,6 +191,8 @@ python evals/run_evals.py
 # Run installation and stdio MCP smoke checks
 python scripts/install_check.py --stdio
 ```
+
+Continuous integration is configured in [.github/workflows/ci.yml](.github/workflows/ci.yml) across Linux, macOS, and Windows.
 
 ## Benchmarks
 
@@ -186,9 +207,9 @@ Evaluated across `pallets/itsdangerous` (`672971d`, 15 files), `pytest-dev/plugg
 | Caller-file recall | 1.000 | 1.000 | 1.000 | Static graph (`n = 3` runs/task) |
 | Confirmed caller precision (`direct` / `via-import`) | 1.000 | 1.000 | 1.000 | Static graph (`n = 3` runs/task) |
 | Test-file recall | 0.500 | 1.000 | 1.000 | Static graph (`n = 3` runs/task; 17/18 at 1.000) |
-| Cold query latency (index + 3 tools) | 90.0 ms | 269.3 ms | 787.2 ms | Cleared `.blastradius/` per run |
-| Warm query latency (cached + 3 tools) | 50.0 ms | 105.7 ms | 223.7 ms | Cached `.blastradius/` + in-memory graph |
-| Tool payload / full caller files ratio | 0.054 | 0.265 | 0.668 | Bounded JSON vs. reading caller files in full |
+| Cold query latency (index + 3 tools) | 238.0 ms | 454.3 ms | 1317.4 ms | Cleared `.blastradius/` per run (includes `git ls-files`) |
+| Warm query latency (cached + 3 tools) | 184.1 ms | 238.8 ms | 419.3 ms | Cached `.blastradius/` + in-memory graph |
+| Tool payload / full caller files ratio | 0.052 | 0.256 | 0.649 | Bounded JSON vs. reading caller files in full |
 
 The one partial test-recall case (`pluggy-06-raise-wrapfail`) missed `testing/test_invocations.py` because that test invokes the target indirectly through `pluggy`'s dynamic `PluginManager.hook()` dispatch rather than a direct static call.
 

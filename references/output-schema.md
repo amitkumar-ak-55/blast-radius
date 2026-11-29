@@ -1,52 +1,51 @@
 # Output Schema
 
-All tools return JSON with a stable schema. Every response includes a `truncated` field (`bool`) and `repo_root` (`string`, POSIX path).
+All tools return deterministic JSON with sorted keys, sorted lists, and POSIX paths relative to `repo_root` (never absolute paths, timestamps, or machine-specific values). Every response includes `truncated` (`bool`).
 
 ## Common fields
 
 - `truncated` (`bool`): `true` if results were capped at the limit (default 50).
-- `repo_root` (`string`): Absolute POSIX path to the resolved repository root.
-- `warnings` (`list[str]`, optional): Present only when files were skipped (e.g., syntax error, non-UTF-8, binary) or the cache fell back to in-memory mode.
+- `warnings` (`list[str]`, optional): Present only when files were skipped (e.g., syntax error, non-UTF-8, binary, >1 MB, symlink escape) or the cache fell back to in-memory mode.
+- `error` (`string`, optional): Present when `repo_root` resolution, path containment (`filepath`, `repo_path`, `scope`), or input validation fails. Empty tool schema fields and `truncated: false` are still preserved.
 
 ## `get_symbol_callers`
 
 ```json
 {
-  "symbol": "auth.create_user",
   "ambiguous": false,
-  "definitions": [
-    {
-      "name": "auth.create_user",
-      "file": "auth.py",
-      "line": 5,
-      "kind": "function"
-    }
-  ],
   "callers": [
     {
+      "confidence": "direct",
       "definition": "auth.create_user",
+      "enclosing_function": "handle_register",
       "file": "routes.py",
       "line": 20,
-      "enclosing_function": "handle_register",
-      "snippet": "    user = create_user(name, email, password)\n    return {",
-      "confidence": "direct"
+      "snippet": "    user = create_user(name, email, password)\n    return {"
+    }
+  ],
+  "definitions": [
+    {
+      "file": "auth.py",
+      "kind": "function",
+      "line": 5,
+      "name": "auth.create_user"
     }
   ],
   "grouped_callers": {
     "auth.create_user": [
       {
+        "confidence": "direct",
         "definition": "auth.create_user",
+        "enclosing_function": "handle_register",
         "file": "routes.py",
         "line": 20,
-        "enclosing_function": "handle_register",
-        "snippet": "    user = create_user(name, email, password)\n    return {",
-        "confidence": "direct"
+        "snippet": "    user = create_user(name, email, password)\n    return {"
       }
     ]
   },
+  "symbol": "auth.create_user",
   "total_callers": 4,
-  "truncated": false,
-  "repo_root": "/path/to/repo"
+  "truncated": false
 }
 ```
 
@@ -56,33 +55,32 @@ Note: `enclosing_function` is `null` for module-level references (such as decora
 
 ```json
 {
-  "source_definitions": [
-    {
-      "name": "create_user",
-      "qualified_name": "auth.create_user",
-      "file": "auth.py",
-      "line_start": 5,
-      "line_end": 11
-    }
-  ],
   "affected": [
     {
+      "confidence": "direct",
       "file": "routes.py",
       "function": "handle_register",
-      "line": 18,
-      "confidence": "direct"
+      "line": 18
+    }
+  ],
+  "source_definitions": [
+    {
+      "file": "auth.py",
+      "line_end": 11,
+      "line_start": 5,
+      "name": "create_user",
+      "qualified_name": "auth.create_user"
     }
   ],
   "test_files": [
     {
+      "confidence": "direct",
       "file": "tests/test_auth.py",
-      "references": ["create_user"],
-      "confidence": "direct"
+      "references": ["create_user"]
     }
   ],
   "total_affected": 6,
-  "truncated": false,
-  "repo_root": "/path/to/repo"
+  "truncated": false
 }
 ```
 
@@ -90,28 +88,27 @@ Note: `enclosing_function` is `null` for module-level references (such as decora
 
 ```json
 {
-  "symbol": "create_user",
   "definitions": [
     {
-      "name": "create_user",
-      "qualified_name": "auth.create_user",
-      "file": "auth.py",
-      "line": 5,
-      "kind": "function",
-      "signature": "def create_user(name: str, email: str, password: str) -> User",
-      "docstring": "Create and save a new user.",
+      "base_classes": [],
       "decorators": [],
+      "docstring": "Create and save a new user.",
+      "file": "auth.py",
+      "kind": "function",
+      "line": 5,
+      "name": "create_user",
       "parameter_annotations": {
-        "name": "str",
         "email": "str",
+        "name": "str",
         "password": "str"
       },
+      "qualified_name": "auth.create_user",
       "return_annotation": "User",
-      "base_classes": []
+      "signature": "def create_user(name: str, email: str, password: str) -> User"
     }
   ],
-  "truncated": false,
-  "repo_root": "/path/to/repo"
+  "symbol": "create_user",
+  "truncated": false
 }
 ```
 

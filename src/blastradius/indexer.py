@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import fnmatch
 import os
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,7 +19,8 @@ SKIP_DIRS: frozenset[str] = frozenset({
 })
 
 _SKIP_SUFFIXES: tuple[str, ...] = (".egg-info",)
-MAX_FILE_BYTES: int = 2 * 1024 * 1024  # 2 MiB safety cap for generated files
+MAX_FILE_BYTES: int = 1024 * 1024  # 1 MB cap for generated files
+_BINARY_CHECK_BYTES: int = 8192  # Inspect first 8 KB for NUL bytes
 
 
 @dataclass
@@ -123,8 +126,9 @@ def _load_gitignore_rules(repo_root: Path) -> list[tuple[str, bool, bool]]:
     if not gitignore.is_file():
         return []
     try:
-        lines = gitignore.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except OSError:
+        lines = gitignore.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"[blastradius] warning: cannot read .gitignore: {exc}", file=sys.stderr)
         return []
 
     rules: list[tuple[str, bool, bool]] = []
@@ -152,7 +156,7 @@ def _is_gitignored(
     """Check whether a relative POSIX path matches .gitignore rules."""
     if not rules:
         return False
-    name = PureName(rel_posix)
+    name = _pure_name(rel_posix)
     ignored = False
     for pattern, negated, dir_only in rules:
         if dir_only and not is_dir:
@@ -170,15 +174,94 @@ def _is_gitignored(
     return ignored
 
 
-def PureName(rel_posix: str) -> str:
+def _pure_name(rel_posix: str) -> str:
     """Return basename of a POSIX relative path."""
     idx = rel_posix.rfind("/")
     return rel_posix if idx == -1 else rel_posix[idx + 1 :]
 
 
-def iter_python_files(repo_root: Path) -> list[Path]:
-    """Walk repo_root safely and yield non-ignored .py files in sorted order."""
-    repo_root = repo_root.resolve()
+def _iter_python_files_git(repo_root: Path) -> list[Path] | None:
+    """List non-ignored Python files via ``git ls-files`` when in a git repository."""
+    dot_git = repo_root / ".git"
+    if not (dot_git.is_file() or (dot_git / "HEAD").is_file()):
+        return None
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                git_bin,
+                "-C",
+                str(repo_root),
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(
+            f"[blastradius] warning: git ls-files failed; falling back to directory walk: {exc}",
+            file=sys.stderr,
+        )
+        return None
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        print(
+            f"[blastradius] warning: git ls-files exited {proc.returncode}; "
+            f"falling back to walk: {err}",
+            file=sys.stderr,
+        )
+        return None
+
+    files: list[Path] = []
+    seen_files: set[str] = set()
+    for raw_entry in proc.stdout.split(b"\x00"):
+        if not raw_entry:
+            continue
+        try:
+            rel_posix = raw_entry.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            print(
+                f"[blastradius] warning: skipping non-UTF-8 path from git ls-files: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        if not rel_posix.endswith(".py"):
+            continue
+        parts = rel_posix.split("/")
+        if any(should_skip_dir(seg) for seg in parts[:-1]):
+            continue
+        fpath = repo_root.joinpath(*parts)
+        try:
+            resolved = fpath.resolve()
+        except OSError as exc:
+            print(f"[blastradius] warning: cannot resolve {rel_posix}: {exc}", file=sys.stderr)
+            continue
+        if not resolved.is_relative_to(repo_root):
+            print(
+                f"[blastradius] warning: skipping symlink outside repo_root: {rel_posix}",
+                file=sys.stderr,
+            )
+            continue
+        if not fpath.is_file():
+            continue
+        real_key = str(resolved)
+        if real_key in seen_files:
+            continue
+        seen_files.add(real_key)
+        files.append(fpath)
+
+    return sorted(files, key=lambda p: posix_rel(p, repo_root))
+
+
+def _iter_python_files_walk(repo_root: Path) -> list[Path]:
+    """Walk repo_root directly with a documented fallback subset of .gitignore rules."""
     rules = _load_gitignore_rules(repo_root)
     files: list[Path] = []
     seen_dirs: set[str] = set()
@@ -188,7 +271,8 @@ def iter_python_files(repo_root: Path) -> list[Path]:
         dp = Path(dirpath)
         try:
             real_dir = str(dp.resolve())
-        except OSError:
+        except OSError as exc:
+            print(f"[blastradius] warning: cannot resolve directory {dp}: {exc}", file=sys.stderr)
             dirnames.clear()
             continue
         if real_dir in seen_dirs:
@@ -202,11 +286,8 @@ def iter_python_files(repo_root: Path) -> list[Path]:
                 continue
             sub_path = dp / d
             if sub_path.is_symlink():
-                try:
-                    if str(sub_path.resolve()) in seen_dirs:
-                        continue
-                except OSError:
-                    continue
+                # Never follow directory symlinks during the fallback walk.
+                continue
             rel = posix_rel(sub_path, repo_root)
             if _is_gitignored(rel, is_dir=True, rules=rules):
                 continue
@@ -217,20 +298,40 @@ def iter_python_files(repo_root: Path) -> list[Path]:
             if not fname.endswith(".py"):
                 continue
             fpath = dp / fname
-            if fpath.is_symlink():
-                try:
-                    real_file = str(fpath.resolve())
-                except OSError:
-                    continue
-                if real_file in seen_files:
-                    continue
-                seen_files.add(real_file)
             rel = posix_rel(fpath, repo_root)
             if _is_gitignored(rel, is_dir=False, rules=rules):
                 continue
+            if fpath.is_symlink():
+                try:
+                    resolved = fpath.resolve()
+                except OSError as exc:
+                    print(
+                        f"[blastradius] warning: cannot resolve symlink {rel}: {exc}",
+                        file=sys.stderr,
+                    )
+                    continue
+                if not resolved.is_relative_to(repo_root):
+                    print(
+                        f"[blastradius] warning: skipping symlink outside repo_root: {rel}",
+                        file=sys.stderr,
+                    )
+                    continue
+                real_file = str(resolved)
+                if real_file in seen_files:
+                    continue
+                seen_files.add(real_file)
             files.append(fpath)
 
     return files
+
+
+def iter_python_files(repo_root: Path) -> list[Path]:
+    """Walk repo_root safely and yield non-ignored .py files in sorted order."""
+    repo_root = repo_root.resolve()
+    git_files = _iter_python_files_git(repo_root)
+    if git_files is not None:
+        return git_files
+    return _iter_python_files_walk(repo_root)
 
 
 def _expr_name(node: ast.expr) -> str | None:
@@ -483,7 +584,11 @@ class _FactExtractor(ast.NodeVisitor):
         for base in node.bases:
             try:
                 bases.append(ast.unparse(base))
-            except Exception:
+            except (ValueError, SyntaxError, RecursionError, TypeError) as exc:
+                print(
+                    f"[blastradius] warning: cannot unparse base class in {self.file}: {exc}",
+                    file=sys.stderr,
+                )
                 bases.append("<complex>")
 
         self.facts.definitions.append(
@@ -558,7 +663,11 @@ class _FactExtractor(ast.NodeVisitor):
                 if isinstance(target, ast.Name):
                     try:
                         value_src = ast.unparse(node.value)
-                    except Exception:
+                    except (ValueError, SyntaxError, RecursionError, TypeError) as exc:
+                        print(
+                            f"[blastradius] warning: cannot unparse assign in {self.file}: {exc}",
+                            file=sys.stderr,
+                        )
                         value_src = "<complex>"
                     self.facts.assignments.append(
                         Assignment(
@@ -598,8 +707,31 @@ class _FactExtractor(ast.NodeVisitor):
 
 def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
     """Parse a single Python file and return FileFacts (recording warnings on failure)."""
+    repo_root_resolved = repo_root.resolve()
+    try:
+        posix = posix_rel(filepath, repo_root)
+    except ValueError:
+        posix = filepath.name
+
+    try:
+        resolved_path = filepath.resolve()
+    except OSError as exc:
+        msg = f"cannot resolve {posix}: {exc}"
+        print(f"[blastradius] warning: {msg}", file=sys.stderr)
+        return FileFacts(file=posix, warnings=[msg])
+
+    if not resolved_path.is_relative_to(repo_root_resolved):
+        msg = f"skipping file outside repo_root: {posix}"
+        print(f"[blastradius] warning: {msg}", file=sys.stderr)
+        return FileFacts(file=posix, warnings=[msg])
+
     posix = posix_rel(filepath, repo_root)
     try:
+        size = filepath.stat().st_size
+        if size > MAX_FILE_BYTES:
+            msg = f"skipping oversized file {posix} ({size} bytes)"
+            print(f"[blastradius] warning: {msg}", file=sys.stderr)
+            return FileFacts(file=posix, warnings=[msg])
         raw = filepath.read_bytes()
     except OSError as exc:
         msg = f"cannot read {posix}: {exc}"
@@ -611,17 +743,19 @@ def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
         return FileFacts(file=posix, warnings=[msg])
 
-    if b"\x00" in raw:
+    if b"\x00" in raw[:_BINARY_CHECK_BYTES]:
         msg = f"skipping binary file {posix}"
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
         return FileFacts(file=posix, warnings=[msg])
 
     try:
-        source = raw.decode("utf-8")
+        decoded = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         msg = f"non-UTF-8 file {posix}: {exc}"
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
         return FileFacts(file=posix, warnings=[msg])
+
+    source = decoded.replace("\r\n", "\n").replace("\r", "\n")
 
     try:
         tree = ast.parse(source, filename=posix)
@@ -630,7 +764,14 @@ def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
         return FileFacts(file=posix, warnings=[msg])
 
-    lines = source.splitlines()
+    lines: list[str]
+    if not source:
+        lines = []
+    elif source.endswith("\n"):
+        lines = source[:-1].split("\n")
+    else:
+        lines = source.split("\n")
+
     extractor = _FactExtractor(posix, lines)
     extractor.visit(tree)
 

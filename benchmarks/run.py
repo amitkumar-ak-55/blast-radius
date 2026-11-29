@@ -108,7 +108,7 @@ def run_static_benchmark(
         last_blast: dict[str, Any] = {}
         last_typedef: dict[str, Any] = {}
 
-        for idx in range(runs):
+        for _idx in range(runs):
             _clear_blastradius_cache(repo_path)
             t0 = time.perf_counter()
             last_callers = run_get_symbol_callers(task["symbol"], repo_path=str(repo_path))
@@ -356,7 +356,11 @@ def _verify_task_edit(
             if fpath.is_file() and pattern.search(fpath.read_text(encoding="utf-8")):
                 stale_files.append(rel)
 
-    allowed_files = {task["filepath"], *task["expected_caller_files"], *task["expected_test_files"]}
+    allowed_files = {
+        task["filepath"],
+        *task["expected_caller_files"],
+        *task["expected_test_files"],
+    }
     # __init__.py re-exports are expected targets too
     unexpected_edits = [
         f for f in changed_files
@@ -553,8 +557,12 @@ def main() -> int:
     )
     parser.add_argument("--runs", type=int, default=3, help="Runs per task/condition.")
     parser.add_argument("--task-ids", nargs="*", default=None, help="Optional subset of task IDs.")
-    parser.add_argument("--timeout", type=int, default=180, help="Per-run agent timeout in seconds.")
-    parser.add_argument("--workers", type=int, default=1, help="Parallel worker threads for agent mode.")
+    parser.add_argument(
+        "--timeout", type=int, default=180, help="Per-run agent timeout in seconds."
+    )
+    parser.add_argument(
+        "--workers", type=int, default=1, help="Parallel worker threads for agent mode."
+    )
     parser.add_argument("--out", type=Path, default=None, help="Output JSON path.")
     args = parser.parse_args()
 

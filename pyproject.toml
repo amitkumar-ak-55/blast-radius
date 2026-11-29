@@ -29,6 +29,13 @@ dependencies = [
     "mcp>=1.0",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+    "mypy>=1.11",
+]
+
 [project.scripts]
 blastradius-skill = "blastradius.server:main"
 blastradius = "blastradius.server:main"
@@ -49,3 +56,19 @@ norecursedirs = ["fixtures", ".git", ".venv"]
 [tool.ruff]
 target-version = "py310"
 line-length = 99
+extend-exclude = ["tests/fixtures"]
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "UP"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["src/blastradius"]
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["networkx"]
+ignore_missing_imports = true

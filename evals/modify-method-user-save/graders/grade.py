@@ -17,7 +17,10 @@ def grade(repo_root: Path) -> bool:
         callers = run_get_symbol_callers("User.save", repo_path=str(copy_root))
         blast = run_get_blast_radius("models/user.py", "14-20", repo_path=str(copy_root))
 
-    caller_pairs = {(c["file"], c["enclosing_function"], c["confidence"]) for c in callers["callers"]}
+    caller_pairs = {
+        (c["file"], c["enclosing_function"], c["confidence"])
+        for c in callers["callers"]
+    }
     affected = {(a["file"], a["function"]) for a in blast["affected"]}
     tests = {t["file"] for t in blast["test_files"]}
     return (

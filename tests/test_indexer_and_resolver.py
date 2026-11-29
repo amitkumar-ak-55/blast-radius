@@ -3,23 +3,37 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from blastradius.graph import build_graph
-from blastradius.indexer import index_repo, iter_python_files, parse_file
+from blastradius.indexer import MAX_FILE_BYTES, index_repo, iter_python_files, parse_file
 from blastradius.resolver import resolve_references
 
 
 def test_skips_ignored_dirs_and_respects_gitignore(tmp_path: Path) -> None:
     """Indexer skips standard junk dirs and .gitignore rules."""
-    (tmp_path / ".gitignore").write_text("ignored_dir/\n*_gen.py\n!keep_gen.py\n", encoding="utf-8")
+    (tmp_path / ".gitignore").write_text(
+        "ignored_dir/\n*_gen.py\n!keep_gen.py\n", encoding="utf-8"
+    )
     (tmp_path / "main.py").write_text("def ok() -> None:\n    pass\n", encoding="utf-8")
     (tmp_path / "foo_gen.py").write_text("def skip() -> None:\n    pass\n", encoding="utf-8")
     (tmp_path / "keep_gen.py").write_text("def keep() -> None:\n    pass\n", encoding="utf-8")
 
-    for skip in [".venv", "venv", "node_modules", "__pycache__", ".git", ".blastradius", "pkg.egg-info", "ignored_dir"]:
+    skip_dirs = [
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".git",
+        ".blastradius",
+        "pkg.egg-info",
+        "ignored_dir",
+    ]
+    for skip in skip_dirs:
         d = tmp_path / skip
         d.mkdir(parents=True)
         (d / "noise.py").write_text("def bad() -> None:\n    pass\n", encoding="utf-8")
@@ -36,7 +50,12 @@ def test_handles_syntax_error_and_non_utf8_without_crashing(tmp_path: Path) -> N
     (tmp_path / "binary_like.py").write_bytes(b"def f(): pass\x00\x01\x02")
 
     facts = index_repo(tmp_path)
-    assert set(facts.keys()) == {"bad_encoding.py", "binary_like.py", "broken_syntax.py", "good.py"}
+    assert set(facts.keys()) == {
+        "bad_encoding.py",
+        "binary_like.py",
+        "broken_syntax.py",
+        "good.py",
+    }
     assert len(facts["good.py"].definitions) == 1
     assert any("syntax error" in w for w in facts["broken_syntax.py"].warnings)
     assert any("non-UTF-8" in w for w in facts["bad_encoding.py"].warnings)
@@ -114,7 +133,9 @@ def test_init_reexport_chain_and_string_patch_ref(tmp_path: Path) -> None:
     sub.mkdir(parents=True)
     (pkg / "__init__.py").write_text("from .sub import compute\n", encoding="utf-8")
     (sub / "__init__.py").write_text("from .impl import compute\n", encoding="utf-8")
-    (sub / "impl.py").write_text("def compute(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+    (sub / "impl.py").write_text(
+        "def compute(x: int) -> int:\n    return x + 1\n", encoding="utf-8"
+    )
     (tmp_path / "app.py").write_text(
         "from pkg import compute\n\ndef run() -> int:\n    return compute(2)\n",
         encoding="utf-8",
@@ -233,3 +254,131 @@ def test_super_method_call_resolution(tmp_path: Path) -> None:
     assert [(c.file, c.enclosing_function, c.confidence) for c in proc_callers] == [
         ("child.py", "Child.process", "direct")
     ]
+
+
+def test_utf8_bom_and_crlf_line_numbers(tmp_path: Path) -> None:
+    """UTF-8 BOM and CRLF files parse identically without BOM leakage or line shift."""
+    text = (
+        "def dec(fn):\n"
+        "    return fn\n\n"
+        "@dec\n"
+        "def target(x: int) -> int:\n"
+        '    """First doc line."""\n'
+        "    return x + 1\n"
+    )
+    lf_file = tmp_path / "lf_mod.py"
+    crlf_bom_file = tmp_path / "crlf_bom_mod.py"
+    lf_file.write_bytes(text.encode("utf-8"))
+    crlf_bom_file.write_bytes(b"\xef\xbb\xbf" + text.replace("\n", "\r\n").encode("utf-8"))
+
+    lf_facts = parse_file(lf_file, tmp_path)
+    bom_facts = parse_file(crlf_bom_file, tmp_path)
+
+    assert lf_facts.warnings == []
+    assert bom_facts.warnings == []
+    assert [
+        (d.name, d.line_start, d.line_end, d.docstring, d.decorators)
+        for d in lf_facts.definitions
+    ] == [
+        (d.name, d.line_start, d.line_end, d.docstring, d.decorators)
+        for d in bom_facts.definitions
+    ]
+    assert lf_facts.calls[0].line == bom_facts.calls[0].line == 4
+
+
+def test_skips_oversized_over_1mb_and_8kb_binary_check(tmp_path: Path) -> None:
+    """Files over 1 MB or with NUL bytes in the first 8 KB are skipped with warnings."""
+    assert MAX_FILE_BYTES == 1024 * 1024
+    huge = tmp_path / "huge.py"
+    huge.write_text("#" * (MAX_FILE_BYTES + 1) + "\n", encoding="utf-8")
+    huge_facts = parse_file(huge, tmp_path)
+    assert huge_facts.definitions == []
+    assert any("oversized" in w for w in huge_facts.warnings)
+
+    bin_file = tmp_path / "bin_head.py"
+    bin_file.write_bytes(b"def f(): pass\n" + b"\x00" + b"x" * 100)
+    bin_facts = parse_file(bin_file, tmp_path)
+    assert bin_facts.definitions == []
+    assert any("binary" in w for w in bin_facts.warnings)
+
+
+def test_git_ls_files_and_walk_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prefer git ls-files (including nested .gitignore), falling back to walk when git absent."""
+    if shutil.which("git") is None:
+        pytest.skip("git executable not installed")
+
+    repo = tmp_path / "git_repo"
+    sub = repo / "sub"
+    venv_dir = repo / ".venv"
+    sub.mkdir(parents=True)
+    venv_dir.mkdir(parents=True)
+
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    (repo / ".gitignore").write_text("root_ignored.py\n", encoding="utf-8")
+    (sub / ".gitignore").write_text("nested_ignored.py\n", encoding="utf-8")
+    (repo / "keep.py").write_text("def a() -> None:\n    pass\n", encoding="utf-8")
+    (repo / "root_ignored.py").write_text("def b() -> None:\n    pass\n", encoding="utf-8")
+    (sub / "untracked.py").write_text("def c() -> None:\n    pass\n", encoding="utf-8")
+    (sub / "nested_ignored.py").write_text("def d() -> None:\n    pass\n", encoding="utf-8")
+    (venv_dir / "noise.py").write_text("def e() -> None:\n    pass\n", encoding="utf-8")
+
+    # git ls-files handles both root and nested .gitignore
+    git_found = [p.relative_to(repo).as_posix() for p in iter_python_files(repo)]
+    assert git_found == ["keep.py", "sub/untracked.py"]
+
+    # When git is unavailable, walk fallback skips root_ignored.py and .venv cleanly
+    monkeypatch.setattr("blastradius.indexer.shutil.which", lambda _cmd: None)
+    walk_found = [p.relative_to(repo).as_posix() for p in iter_python_files(repo)]
+    assert "keep.py" in walk_found
+    assert "root_ignored.py" not in walk_found
+    assert ".venv/noise.py" not in walk_found
+
+
+def test_symlink_escape_file_skipped_during_indexing(tmp_path: Path) -> None:
+    """Symlinked .py files pointing outside repo_root are skipped cleanly."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "ok.py").write_text("def ok() -> None:\n    pass\n", encoding="utf-8")
+    outside = tmp_path / "outside.py"
+    outside.write_text("def secret() -> None:\n    pass\n", encoding="utf-8")
+    link = repo / "evil.py"
+    try:
+        os.symlink(outside, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not permitted in this Windows environment")
+
+    files = [p.relative_to(repo).as_posix() for p in iter_python_files(repo)]
+    assert files == ["ok.py"]
+    facts = parse_file(link, repo)
+    assert facts.definitions == []
+    assert any("outside repo_root" in w for w in facts.warnings)
+
+
+def test_symlink_escape_guard_without_os_privilege(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Symlink containment guard skips and warns even where OS symlink creation is restricted."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "ok.py").write_text("def ok() -> None:\n    pass\n", encoding="utf-8")
+    evil = repo / "evil.py"
+    evil.write_text("def decoy() -> None:\n    pass\n", encoding="utf-8")
+    outside = (tmp_path / "outside.py").resolve()
+
+    real_is_symlink = Path.is_symlink
+    real_resolve = Path.resolve
+
+    def fake_is_symlink(self: Path) -> bool:
+        return True if self == evil else real_is_symlink(self)
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        return outside if self == evil else real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    files = [p.relative_to(repo).as_posix() for p in iter_python_files(repo)]
+    assert files == ["ok.py"]
+    facts = parse_file(evil, repo)
+    assert facts.definitions == []
+    assert any("outside repo_root" in w for w in facts.warnings)

@@ -19,7 +19,10 @@ def main() -> int:
     trigger_file = repo_root / "evals" / "trigger-evals" / "cases.json"
     triggers = json.loads(trigger_file.read_text(encoding="utf-8"))
     if len(triggers["positive"]) < 10 or len(triggers["negative"]) < 10:
-        print("ERROR: expected at least 10 positive and 10 negative trigger prompts", file=sys.stderr)
+        print(
+            "ERROR: expected at least 10 positive and 10 negative trigger prompts",
+            file=sys.stderr,
+        )
         return 1
 
     graders = sorted((repo_root / "evals").glob("*/graders/grade.py"))
