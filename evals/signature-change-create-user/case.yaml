@@ -1,0 +1,19 @@
+name: signature-change-create-user
+type: task
+fixture: tests/fixtures/mini_repo
+expected_tools:
+  - get_blast_radius
+  - get_symbol_callers
+assert_affected:
+  - file: routes.py
+    function: handle_register
+    confidence: direct
+  - file: workers.py
+    function: send_welcome_email
+    confidence: direct
+  - file: cli.py
+    function: main
+    confidence: via-import
+assert_test_files:
+  - tests/test_auth.py
+  - tests/test_routes.py

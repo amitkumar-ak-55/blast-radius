@@ -1,0 +1,461 @@
+"""NetworkX directed graph wrapping resolved edges for blast-radius queries."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import networkx as nx
+
+from blastradius.indexer import module_path_for_file
+
+if TYPE_CHECKING:
+    from blastradius.indexer import FileFacts
+    from blastradius.resolver import ResolutionResult
+
+CONFIDENCE_ORDER: dict[str, int] = {
+    "direct": 0,
+    "via-import": 1,
+    "name-match-only": 2,
+}
+
+
+@dataclass
+class CallerInfo:
+    """A single caller/reference site of a symbol."""
+
+    file: str
+    line: int
+    enclosing_function: str | None
+    confidence: str
+    snippet: str = ""
+    target: str = ""
+
+
+@dataclass
+class AffectedInfo:
+    """A symbol affected by a change, found via reverse BFS."""
+
+    file: str
+    function: str | None
+    qualified_name: str
+    line: int
+    depth: int
+    confidence: str
+
+
+@dataclass
+class NodeInfo:
+    """Metadata about a definition node in the graph."""
+
+    name: str  # qualified name
+    short_name: str  # bare name
+    file: str
+    line_start: int
+    line_end: int
+    kind: str
+    signature: str
+    docstring: str
+    decorators: list[str]
+    parameter_annotations: dict[str, str]
+    return_annotation: str
+    base_classes: list[str]
+
+
+@dataclass
+class TestFileInfo:
+    """A test file referencing one or more affected symbols."""
+
+    file: str
+    references: list[str]
+    confidence: str
+
+
+def is_test_file(posix_path: str) -> bool:
+    """Return True if a POSIX relative path follows Python test file conventions."""
+    parts = posix_path.split("/")
+    filename = parts[-1]
+    if "tests" in parts[:-1] or "test" in parts[:-1]:
+        return True
+    return filename.startswith("test_") or filename.endswith("_test.py")
+
+
+def _worst_confidence(a: str, b: str) -> str:
+    return a if CONFIDENCE_ORDER.get(a, 99) >= CONFIDENCE_ORDER.get(b, 99) else b
+
+
+def _best_confidence(a: str, b: str) -> str:
+    return a if CONFIDENCE_ORDER.get(a, 99) <= CONFIDENCE_ORDER.get(b, 99) else b
+
+
+def _display_name_in_file(qname: str, posix_file: str, kind: str) -> str | None:
+    """Convert a qualified name to its module-relative display name (None for modules)."""
+    if kind == "module":
+        return None
+    mod_prefix = module_path_for_file(posix_file)
+    prefix_dot = f"{mod_prefix}."
+    if qname.startswith(prefix_dot):
+        return qname[len(prefix_dot) :]
+    return qname.rsplit(".", 1)[-1]
+
+
+class BlastGraph:
+    """Wraps a NetworkX MultiDiGraph built from resolved edges and file facts."""
+
+    def __init__(
+        self,
+        resolution: ResolutionResult,
+        file_facts: dict[str, FileFacts],
+    ) -> None:
+        self._graph: nx.MultiDiGraph = nx.MultiDiGraph()
+        self._file_facts = file_facts
+        self._reexport_aliases = resolution.reexport_aliases
+        self._bare_name_index: dict[str, list[str]] = {}
+        self._file_to_symbols: dict[str, list[str]] = {}
+
+        self._populate_nodes(file_facts)
+        self._populate_edges(resolution.edges)
+
+    def _populate_nodes(self, file_facts: dict[str, FileFacts]) -> None:
+        """Add module nodes and definition nodes."""
+        for posix_file, facts in file_facts.items():
+            mod_qn = module_path_for_file(posix_file)
+            self._graph.add_node(
+                mod_qn,
+                file=posix_file,
+                line_start=1,
+                line_end=max(1, facts.line_count),
+                kind="module",
+                signature=f"module {mod_qn}",
+                docstring="",
+                decorators=[],
+                parameter_annotations={},
+                return_annotation="",
+                base_classes=[],
+            )
+
+            for defn in facts.definitions:
+                qn = defn.qualified_name
+                self._graph.add_node(
+                    qn,
+                    file=defn.file,
+                    line_start=defn.line_start,
+                    line_end=defn.line_end,
+                    kind=defn.kind,
+                    signature=defn.signature,
+                    docstring=defn.docstring,
+                    decorators=defn.decorators,
+                    parameter_annotations=defn.parameter_annotations,
+                    return_annotation=defn.return_annotation,
+                    base_classes=defn.base_classes,
+                )
+                self._bare_name_index.setdefault(defn.name, []).append(qn)
+                self._file_to_symbols.setdefault(defn.file, []).append(qn)
+
+    def _populate_edges(self, edges: list) -> None:
+        """Add all resolved edges to the MultiDiGraph."""
+        for edge in edges:
+            self._graph.add_edge(
+                edge.source_name,
+                edge.target_name,
+                edge_type=edge.edge_type,
+                confidence=edge.confidence,
+                source_line=edge.source_line,
+                source_file=edge.source_file,
+                target_file=edge.target_file,
+                snippet=edge.snippet,
+            )
+
+    def _iter_incoming_edges(self, symbol: str) -> list[tuple[str, dict]]:
+        """Return (predecessor, edge_attrs) pairs for all multi-edges targeting symbol."""
+        results: list[tuple[str, dict]] = []
+        for pred in self._graph.predecessors(symbol):
+            edge_dict = self._graph.get_edge_data(pred, symbol) or {}
+            for attrs in edge_dict.values():
+                results.append((pred, attrs))
+        return results
+
+    def get_callers(self, symbol: str) -> list[CallerInfo]:
+        """Return all callers/references of a definition symbol."""
+        if symbol not in self._graph:
+            return []
+
+        node_kind = self._graph.nodes[symbol].get("kind", "")
+        allowed_types = {"call", "type_ref", "inheritance"} if node_kind == "class" else {"call"}
+
+        raw_callers: list[tuple[str, CallerInfo]] = []
+        for pred, attrs in self._iter_incoming_edges(symbol):
+            etype = attrs.get("edge_type", "")
+            if etype not in allowed_types:
+                continue
+            pred_data = self._graph.nodes.get(pred, {})
+            pred_kind = pred_data.get("kind", "")
+            pred_file = attrs.get("source_file", pred_data.get("file", ""))
+            display_fn = _display_name_in_file(pred, pred_file, pred_kind)
+            raw_callers.append(
+                (
+                    etype,
+                    CallerInfo(
+                        file=pred_file,
+                        line=attrs.get("source_line", pred_data.get("line_start", 0)),
+                        enclosing_function=display_fn,
+                        confidence=attrs.get("confidence", "name-match-only"),
+                        snippet=attrs.get("snippet", ""),
+                        target=symbol,
+                    ),
+                )
+            )
+
+        # For classes, prefer explicit call/inheritance over duplicate type_ref in same function.
+        call_keys = {
+            (c.file, c.enclosing_function)
+            for etype, c in raw_callers
+            if etype in ("call", "inheritance")
+        }
+        deduped: list[CallerInfo] = []
+        seen_site: set[tuple[str, str | None, int]] = set()
+        for etype, c in raw_callers:
+            if etype == "type_ref" and (c.file, c.enclosing_function) in call_keys:
+                continue
+            site_key = (c.file, c.enclosing_function, c.line)
+            if site_key in seen_site:
+                continue
+            seen_site.add(site_key)
+            deduped.append(c)
+
+        deduped.sort(
+            key=lambda c: (
+                CONFIDENCE_ORDER.get(c.confidence, 99),
+                c.file,
+                c.line,
+            )
+        )
+        return deduped
+
+    def get_reverse_dependencies(
+        self, symbol: str, max_depth: int = 10
+    ) -> list[AffectedInfo]:
+        """Run reverse BFS over call/import/type_ref/inheritance edges."""
+        if symbol not in self._graph:
+            return []
+
+        best_seen: dict[str, tuple[int, str]] = {}
+        queue: deque[tuple[str, int, str]] = deque([(symbol, 0, "direct")])
+        visited_states: set[str] = {symbol}
+
+        while queue:
+            current, depth, cur_conf = queue.popleft()
+            if depth >= max_depth:
+                continue
+
+            for pred, attrs in self._iter_incoming_edges(current):
+                etype = attrs.get("edge_type", "")
+                if etype not in ("call", "import", "inheritance", "type_ref"):
+                    continue
+
+                edge_conf = attrs.get("confidence", "name-match-only")
+                next_depth = depth + 1
+
+                if next_depth == 1:
+                    eff_conf = "via-import" if etype == "import" and edge_conf == "direct" else edge_conf
+                else:
+                    combined = _worst_confidence(cur_conf, edge_conf)
+                    eff_conf = "via-import" if combined == "direct" else combined
+
+                prev = best_seen.get(pred)
+                if prev is not None:
+                    prev_depth, prev_conf = prev
+                    if CONFIDENCE_ORDER.get(eff_conf, 99) >= CONFIDENCE_ORDER.get(prev_conf, 99):
+                        if next_depth >= prev_depth:
+                            continue
+                    best_seen[pred] = (min(prev_depth, next_depth), _best_confidence(prev_conf, eff_conf))
+                else:
+                    best_seen[pred] = (next_depth, eff_conf)
+
+                if pred not in visited_states:
+                    visited_states.add(pred)
+                    queue.append((pred, next_depth, eff_conf))
+
+        best_seen.pop(symbol, None)
+
+        affected_by_file_has_defs = {
+            self._graph.nodes[node].get("file", "")
+            for node in best_seen
+            if self._graph.nodes.get(node, {}).get("kind", "") != "module"
+        }
+
+        result: list[AffectedInfo] = []
+        for node, (depth, conf) in best_seen.items():
+            node_data = self._graph.nodes.get(node, {})
+            kind = node_data.get("kind", "")
+            file_path = node_data.get("file", "")
+            if not file_path:
+                continue
+            # Suppress redundant pure-import module entries when functions in that file are already listed.
+            if kind == "module" and file_path in affected_by_file_has_defs:
+                continue
+            display_fn = _display_name_in_file(node, file_path, kind)
+            result.append(
+                AffectedInfo(
+                    file=file_path,
+                    function=display_fn,
+                    qualified_name=node,
+                    line=node_data.get("line_start", 0),
+                    depth=depth,
+                    confidence=conf,
+                )
+            )
+
+        result.sort(
+            key=lambda a: (
+                CONFIDENCE_ORDER.get(a.confidence, 99),
+                a.file,
+                a.line,
+                a.function or "",
+            )
+        )
+        return result
+
+    def find_definitions(self, name: str) -> list[NodeInfo]:
+        """Look up definition nodes by qualified name, re-export alias, suffix, or bare name."""
+        candidates: list[str] = []
+
+        canonical = self._reexport_aliases.get(name, name)
+        if canonical in self._graph and self._graph.nodes[canonical].get("kind") != "module":
+            candidates.append(canonical)
+        elif "." in name:
+            # Handle re-exported Class.method (e.g. models.User.save -> models.user.User.save)
+            parts = name.split(".")
+            for i in range(len(parts) - 1, 0, -1):
+                prefix = ".".join(parts[:i])
+                if prefix in self._reexport_aliases:
+                    remapped = f"{self._reexport_aliases[prefix]}.{'.'.join(parts[i:])}"
+                    if remapped in self._graph:
+                        candidates.append(remapped)
+
+            if not candidates:
+                suffix = f".{name}"
+                for qn, data in self._graph.nodes(data=True):
+                    if data.get("kind") != "module" and qn.endswith(suffix):
+                        candidates.append(qn)
+        else:
+            candidates.extend(self._bare_name_index.get(name, []))
+
+        result: list[NodeInfo] = []
+        seen: set[str] = set()
+        for qn in candidates:
+            if qn in seen or qn not in self._graph:
+                continue
+            seen.add(qn)
+            data = self._graph.nodes[qn]
+            if data.get("kind") == "module":
+                continue
+            result.append(
+                NodeInfo(
+                    name=qn,
+                    short_name=qn.rsplit(".", 1)[-1],
+                    file=data.get("file", ""),
+                    line_start=data.get("line_start", 0),
+                    line_end=data.get("line_end", 0),
+                    kind=data.get("kind", ""),
+                    signature=data.get("signature", ""),
+                    docstring=data.get("docstring", ""),
+                    decorators=list(data.get("decorators", [])),
+                    parameter_annotations=dict(data.get("parameter_annotations", {})),
+                    return_annotation=data.get("return_annotation", ""),
+                    base_classes=list(data.get("base_classes", [])),
+                )
+            )
+
+        result.sort(key=lambda n: (n.file, n.line_start))
+        return result
+
+    def find_test_files(
+        self,
+        source_symbols: list[str],
+        affected_entries: list[AffectedInfo],
+    ) -> list[TestFileInfo]:
+        """Find test files connected via graph edges to source or affected symbols."""
+        source_set = set(source_symbols)
+        affected_map = {a.qualified_name: a.confidence for a in affected_entries}
+        target_set = source_set | set(affected_map.keys())
+
+        file_refs: dict[str, set[str]] = {}
+        file_conf: dict[str, str] = {}
+
+        for target in target_set:
+            if target not in self._graph:
+                continue
+            is_source = target in source_set
+            target_short = target.rsplit(".", 1)[-1]
+
+            for pred, attrs in self._iter_incoming_edges(target):
+                pred_data = self._graph.nodes.get(pred, {})
+                pred_file = attrs.get("source_file", pred_data.get("file", ""))
+                if not pred_file or not is_test_file(pred_file):
+                    continue
+
+                edge_conf = attrs.get("confidence", "name-match-only")
+                if is_source:
+                    conf = edge_conf
+                else:
+                    combined = _worst_confidence(affected_map[target], edge_conf)
+                    conf = "via-import" if combined == "direct" else combined
+
+                file_refs.setdefault(pred_file, set()).add(target_short)
+                prev = file_conf.get(pred_file)
+                file_conf[pred_file] = _best_confidence(prev, conf) if prev else conf
+
+        # Also catch test entries directly in affected_entries (e.g. transitive test callers)
+        for a in affected_entries:
+            if is_test_file(a.file):
+                # Reference the source symbol or called target recorded above
+                if a.file not in file_refs:
+                    file_refs[a.file] = set()
+                if source_symbols and not file_refs[a.file]:
+                    file_refs[a.file].add(source_symbols[0].rsplit(".", 1)[-1])
+                prev = file_conf.get(a.file)
+                file_conf[a.file] = _best_confidence(prev, a.confidence) if prev else a.confidence
+
+        results = [
+            TestFileInfo(
+                file=fpath,
+                references=sorted(refs),
+                confidence=file_conf[fpath],
+            )
+            for fpath, refs in file_refs.items()
+        ]
+        results.sort(key=lambda t: (CONFIDENCE_ORDER.get(t.confidence, 99), t.file))
+        return results
+
+    def file_symbols(self, posix_file: str) -> list[str]:
+        """Return qualified names of all non-module definitions in posix_file."""
+        return list(self._file_to_symbols.get(posix_file, []))
+
+    def get_node_data(self, symbol: str) -> dict | None:
+        """Return raw node attributes, or None if not found."""
+        if symbol in self._graph:
+            return dict(self._graph.nodes[symbol])
+        return None
+
+    def has_module(self, posix_file: str) -> bool:
+        """Return True if a module node exists for posix_file."""
+        mod_qn = module_path_for_file(posix_file)
+        return mod_qn in self._graph
+
+    @property
+    def node_count(self) -> int:
+        return self._graph.number_of_nodes()
+
+    @property
+    def edge_count(self) -> int:
+        return self._graph.number_of_edges()
+
+
+def build_graph(
+    resolution: ResolutionResult,
+    file_facts: dict[str, FileFacts],
+) -> BlastGraph:
+    """Build a BlastGraph from resolution output and file facts."""
+    return BlastGraph(resolution, file_facts)

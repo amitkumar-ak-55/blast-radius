@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "blastradius": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/amitkumar-ak-55/blast-radius.git",
+        "blastradius-skill"
+      ]
+    }
+  }
+}

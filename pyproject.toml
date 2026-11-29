@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "blastradius-skill"
+version = "0.1.0"
+description = "Call-graph and blast-radius analysis skill for coding agents"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+    {name = "amitkumar-ak-55", email = "sahooamitkumar2004@gmail.com"},
+]
+keywords = ["mcp", "agent", "blast-radius", "call-graph", "static-analysis"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = [
+    "networkx>=3.0",
+    "mcp>=1.0",
+]
+
+[project.scripts]
+blastradius-skill = "blastradius.server:main"
+blastradius = "blastradius.server:main"
+
+[project.urls]
+Homepage = "https://github.com/amitkumar-ak-55/blast-radius"
+Repository = "https://github.com/amitkumar-ak-55/blast-radius"
+Issues = "https://github.com/amitkumar-ak-55/blast-radius/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/blastradius"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+norecursedirs = ["fixtures", ".git", ".venv"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 99

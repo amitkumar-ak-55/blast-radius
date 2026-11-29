@@ -1,0 +1,27 @@
+{
+  "description": "Trigger evaluation set for BlastRadius SKILL.md (10 positive, 10 negative near-misses)",
+  "positive": [
+    "I'm changing the signature of create_user in auth.py, what do I need to check?",
+    "Add a required tenant_id parameter to hash_password in utils.py and update all callers.",
+    "Change the return type of validate_token from bool to TokenResult across the codebase.",
+    "If I modify lines 40-55 of src/billing/invoice.py, what will break and which tests should I run?",
+    "Rename User.save() to User.persist() across the repository.",
+    "I want to deprecate format_email in utils.py—find every file and test that depends on it.",
+    "Before I refactor the @require_auth decorator, show me its blast radius.",
+    "What is the exact signature and return annotation of models.User.save without reading the whole module?",
+    "We are changing create_user to be async; list all call sites and downstream workers/routes affected.",
+    "Which tests reference anything downstream of auth.validate_token?"
+  ],
+  "negative": [
+    "Rename the local variable tmp_idx to index inside parse_header.",
+    "Fix a typo in a comment on line 12 of README.md.",
+    "Format utils.py using Black style spacing without changing any function behavior.",
+    "Explain how Python's asyncio event loop works internally.",
+    "Rename a private local helper variable inside handle_login without changing its logic.",
+    "Add a debug log message inside the if-branch of validate_token without altering parameters or return values.",
+    "Write a brand-new standalone script scripts/cleanup.py with no shared callers.",
+    "Explain what the entire auth.py module does line by line for onboarding documentation.",
+    "Sort the imports alphabetically at the top of cli.py.",
+    "Update the version string in pyproject.toml from 0.1.0 to 0.1.1."
+  ]
+}

@@ -1,0 +1,340 @@
+"""MCP server exposing BlastRadius tools over stdio."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+try:
+    from mcp.server.mcpserver import Context, MCPServer
+except ImportError:  # pragma: no cover — compatibility with mcp v1.x
+    from mcp.server.fastmcp import Context, FastMCP as MCPServer  # type: ignore[no-redef]
+
+from blastradius.blast import (
+    DEFAULT_CAP,
+    compute_blast_radius,
+    get_symbol_callers_result,
+    get_type_definition_result,
+)
+from blastradius.cache import (
+    build_cache_entry,
+    compute_file_hash,
+    deserialize_file_facts,
+    get_stale_files,
+    load_cache,
+    save_cache,
+)
+from blastradius.graph import BlastGraph, build_graph
+from blastradius.indexer import FileFacts, iter_python_files, parse_file, posix_rel
+from blastradius.resolver import resolve_references
+
+mcp = MCPServer("BlastRadius")
+
+# In-memory cache keyed by resolved repo_root string.
+_graph_cache: dict[str, tuple[BlastGraph, dict[str, FileFacts], dict[str, str]]] = {}
+
+
+def _file_uri_to_path(uri: str) -> Path | None:
+    """Convert a file:// URI to a local Path across Windows and POSIX."""
+    parsed = urlparse(str(uri))
+    if parsed.scheme != "file":
+        return None
+    raw_path = unquote(parsed.path)
+    # Strip leading slash before Windows drive letters like /D:/repo
+    if len(raw_path) >= 3 and raw_path[0] == "/" and raw_path[2] == ":":
+        raw_path = raw_path[1:]
+    if parsed.netloc and parsed.netloc not in ("", "localhost"):
+        raw_path = f"//{parsed.netloc}{raw_path}"
+    return Path(raw_path)
+
+
+def _find_repo_marker(start: Path) -> Path | None:
+    """Walk upward from start looking for .git or pyproject.toml."""
+    cur = start.resolve()
+    if cur.is_file():
+        cur = cur.parent
+    while True:
+        if (cur / ".git").exists() or (cur / "pyproject.toml").exists():
+            return cur
+        parent = cur.parent
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def resolve_repo_root(
+    repo_path: str | None = None,
+    *,
+    mcp_roots: list[Path] | None = None,
+    hint_filepath: str | None = None,
+) -> Path:
+    """Resolve repository root in strict priority order.
+
+    1. Explicit ``repo_path`` argument
+    2. MCP client roots or ``BLASTRADIUS_REPO_ROOT`` environment variable
+    3. Nearest parent containing ``.git`` or ``pyproject.toml`` (from hint or cwd)
+    """
+    if repo_path:
+        p = Path(repo_path).expanduser().resolve()
+        if p.is_dir():
+            return p
+        raise ValueError(f"repo_path is not a directory: {repo_path}")
+
+    if mcp_roots:
+        for root in mcp_roots:
+            resolved = root.resolve()
+            if resolved.is_dir():
+                return resolved
+
+    env_root = os.environ.get("BLASTRADIUS_REPO_ROOT")
+    if env_root:
+        p = Path(env_root).expanduser().resolve()
+        if p.is_dir():
+            return p
+        print(
+            f"[blastradius] warning: BLASTRADIUS_REPO_ROOT={env_root} is not a directory",
+            file=sys.stderr,
+        )
+
+    if hint_filepath:
+        hint = Path(hint_filepath)
+        if hint.is_absolute():
+            found = _find_repo_marker(hint)
+            if found is not None:
+                return found
+
+    found = _find_repo_marker(Path.cwd())
+    if found is not None:
+        return found
+
+    raise ValueError(
+        "Cannot determine repo root. Pass repo_path, set BLASTRADIUS_REPO_ROOT, "
+        "or run from within a repository."
+    )
+
+
+async def _extract_mcp_roots(ctx: Context | None) -> list[Path]:
+    """Query MCP client roots if a session context is available."""
+    if ctx is None:
+        return []
+    try:
+        session = ctx.session
+        result = await session.list_roots()
+    except Exception:
+        return []
+
+    paths: list[Path] = []
+    for root in getattr(result, "roots", []) or []:
+        p = _file_uri_to_path(str(getattr(root, "uri", "")))
+        if p is not None and p.is_dir():
+            paths.append(p)
+    return paths
+
+
+def _collect_current_hashes(repo_root: Path) -> tuple[dict[str, str], dict[str, Path]]:
+    """Return ({posix_rel: sha256}, {posix_rel: Path}) for all indexable .py files."""
+    hashes: dict[str, str] = {}
+    paths: dict[str, Path] = {}
+    for fpath in iter_python_files(repo_root):
+        rel = posix_rel(fpath, repo_root)
+        try:
+            hashes[rel] = compute_file_hash(fpath)
+            paths[rel] = fpath
+        except OSError as exc:
+            print(f"[blastradius] warning: cannot hash {rel}: {exc}", file=sys.stderr)
+    return hashes, paths
+
+
+def ensure_graph(repo_root: Path) -> tuple[BlastGraph, str, list[str]]:
+    """Return a fresh BlastGraph, POSIX repo_root, and any indexing warnings."""
+    repo_root = repo_root.resolve()
+    root_key = str(repo_root)
+    repo_root_posix = repo_root.as_posix()
+
+    current_hashes, path_map = _collect_current_hashes(repo_root)
+
+    if root_key in _graph_cache:
+        mem_graph, mem_facts, mem_hashes = _graph_cache[root_key]
+        changed, deleted = get_stale_files(mem_hashes, current_hashes)
+        if not changed and not deleted:
+            return mem_graph, repo_root_posix, _collect_warnings(mem_facts)
+        base_facts = dict(mem_facts)
+        disk_entries: dict[str, Any] = {
+            p: build_cache_entry(mem_hashes[p], f) for p, f in mem_facts.items() if p in mem_hashes
+        }
+    else:
+        disk_entries = load_cache(repo_root)
+        cached_hashes = {
+            p: entry["hash"]
+            for p, entry in disk_entries.items()
+            if isinstance(entry, dict) and isinstance(entry.get("hash"), str)
+        }
+        changed, deleted = get_stale_files(cached_hashes, current_hashes)
+        base_facts = {}
+
+    file_facts: dict[str, FileFacts] = {}
+    new_cache_entries: dict[str, Any] = {}
+
+    for posix_path, file_hash in current_hashes.items():
+        if posix_path in changed:
+            continue
+        if posix_path in base_facts:
+            file_facts[posix_path] = base_facts[posix_path]
+            new_cache_entries[posix_path] = disk_entries.get(
+                posix_path, build_cache_entry(file_hash, base_facts[posix_path])
+            )
+            continue
+        entry = disk_entries.get(posix_path)
+        if isinstance(entry, dict) and "facts" in entry:
+            try:
+                facts = deserialize_file_facts(entry["facts"])
+                file_facts[posix_path] = facts
+                new_cache_entries[posix_path] = entry
+                continue
+            except (KeyError, TypeError, ValueError):
+                pass
+        changed.add(posix_path)
+
+    if changed:
+        print(f"[blastradius] indexing {len(changed)} file(s)...", file=sys.stderr)
+        for posix_path in sorted(changed):
+            fpath = path_map.get(posix_path)
+            if fpath is None:
+                continue
+            facts = parse_file(fpath, repo_root)
+            file_facts[posix_path] = facts
+            new_cache_entries[posix_path] = build_cache_entry(
+                current_hashes[posix_path], facts
+            )
+
+    warnings = _collect_warnings(file_facts)
+    if not save_cache(repo_root, new_cache_entries):
+        warnings.append("cache write failed; running with in-memory index")
+
+    resolution = resolve_references(file_facts, repo_root)
+    graph = build_graph(resolution, file_facts)
+    _graph_cache[root_key] = (graph, file_facts, current_hashes)
+    return graph, repo_root_posix, warnings
+
+
+def _collect_warnings(file_facts: dict[str, FileFacts]) -> list[str]:
+    """Collect all file-level indexing warnings deterministically."""
+    warnings: list[str] = []
+    for posix_path in sorted(file_facts):
+        warnings.extend(file_facts[posix_path].warnings)
+    return warnings
+
+
+def run_get_symbol_callers(
+    symbol_name: str,
+    scope: str = "repo",
+    repo_path: str | None = None,
+    cap: int = DEFAULT_CAP,
+    mcp_roots: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Synchronous implementation of ``get_symbol_callers``."""
+    repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
+    graph, repo_root_posix, warnings = ensure_graph(repo_root)
+    result = get_symbol_callers_result(symbol_name, graph, scope=scope, cap=cap)
+    result["repo_root"] = repo_root_posix
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
+
+def run_get_blast_radius(
+    filepath: str,
+    modified_lines: int | list[int] | str,
+    repo_path: str | None = None,
+    cap: int = DEFAULT_CAP,
+    mcp_roots: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Synchronous implementation of ``get_blast_radius``."""
+    repo_root = resolve_repo_root(
+        repo_path, mcp_roots=mcp_roots, hint_filepath=filepath
+    )
+    graph, repo_root_posix, warnings = ensure_graph(repo_root)
+    result = compute_blast_radius(
+        filepath, modified_lines, graph, cap=cap, repo_root=repo_root
+    )
+    result["repo_root"] = repo_root_posix
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
+
+def run_get_type_definition(
+    symbol: str,
+    repo_path: str | None = None,
+    cap: int = DEFAULT_CAP,
+    mcp_roots: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Synchronous implementation of ``get_type_definition``."""
+    repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
+    graph, repo_root_posix, warnings = ensure_graph(repo_root)
+    result = get_type_definition_result(symbol, graph, cap=cap)
+    result["repo_root"] = repo_root_posix
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
+
+@mcp.tool()
+async def get_symbol_callers(
+    symbol_name: str,
+    scope: str = "repo",
+    repo_path: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Return every static call site for a Python symbol across the repository."""
+    roots = await _extract_mcp_roots(ctx) if not repo_path else []
+    return run_get_symbol_callers(
+        symbol_name=symbol_name,
+        scope=scope,
+        repo_path=repo_path,
+        mcp_roots=roots,
+    )
+
+
+@mcp.tool()
+async def get_blast_radius(
+    filepath: str,
+    modified_lines: int | list[int] | str,
+    repo_path: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Map planned or modified lines to downstream files, affected functions, and tests."""
+    roots = await _extract_mcp_roots(ctx) if not repo_path else []
+    return run_get_blast_radius(
+        filepath=filepath,
+        modified_lines=modified_lines,
+        repo_path=repo_path,
+        mcp_roots=roots,
+    )
+
+
+@mcp.tool()
+async def get_type_definition(
+    symbol: str,
+    repo_path: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Return signature, first docstring line, decorators, and annotations without the body."""
+    roots = await _extract_mcp_roots(ctx) if not repo_path else []
+    return run_get_type_definition(
+        symbol=symbol,
+        repo_path=repo_path,
+        mcp_roots=roots,
+    )
+
+
+def main() -> None:
+    """Console entry point for the BlastRadius MCP server over stdio."""
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

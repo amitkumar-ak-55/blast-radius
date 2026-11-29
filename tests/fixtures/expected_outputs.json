@@ -1,0 +1,106 @@
+{
+  "callers_of_create_user": [
+    {"file": "routes.py", "function": "handle_register", "confidence": "direct"},
+    {"file": "tests/test_auth.py", "function": "test_create_user", "confidence": "direct"},
+    {"file": "tests/test_auth.py", "function": "test_create_user_invalid_email", "confidence": "direct"},
+    {"file": "workers.py", "function": "send_welcome_email", "confidence": "direct"}
+  ],
+  "callers_of_hash_password": [
+    {"file": "auth.py", "function": "create_user", "confidence": "direct"},
+    {"file": "auth.py", "function": "validate_token", "confidence": "direct"}
+  ],
+  "callers_of_format_email": [
+    {"file": "auth.py", "function": "create_user", "confidence": "direct"}
+  ],
+  "callers_of_validate_token": [
+    {"file": "routes.py", "function": "handle_login", "confidence": "direct"},
+    {"file": "tests/test_auth.py", "function": "test_validate_token", "confidence": "direct"},
+    {"file": "tests/test_auth.py", "function": "test_validate_token_empty", "confidence": "direct"}
+  ],
+  "callers_of_handle_login": [
+    {"file": "cli.py", "function": "main", "confidence": "direct"},
+    {"file": "tests/test_routes.py", "function": "test_handle_login", "confidence": "direct"},
+    {"file": "tests/test_routes.py", "function": "test_handle_login_missing_token", "confidence": "direct"}
+  ],
+  "callers_of_handle_register": [
+    {"file": "cli.py", "function": "main", "confidence": "direct"},
+    {"file": "tests/test_routes.py", "function": "test_handle_register", "confidence": "direct"}
+  ],
+  "callers_of_User": [
+    {"file": "auth.py", "function": "create_user", "confidence": "direct"},
+    {"file": "workers.py", "function": "send_welcome_email", "confidence": "direct"}
+  ],
+  "callers_of_save": [
+    {"file": "auth.py", "function": "create_user", "confidence": "direct"}
+  ],
+  "callers_of_require_auth": [
+    {"file": "routes.py", "function": null, "confidence": "direct"}
+  ],
+  "blast_radius_of_create_user": {
+    "affected": [
+      {"file": "cli.py", "function": "main", "confidence": "via-import"},
+      {"file": "routes.py", "function": "handle_register", "confidence": "direct"},
+      {"file": "tests/test_auth.py", "function": "test_create_user", "confidence": "direct"},
+      {"file": "tests/test_auth.py", "function": "test_create_user_invalid_email", "confidence": "direct"},
+      {"file": "tests/test_routes.py", "function": "test_handle_register", "confidence": "via-import"},
+      {"file": "workers.py", "function": "send_welcome_email", "confidence": "direct"}
+    ],
+    "test_files": ["tests/test_auth.py", "tests/test_routes.py"]
+  },
+  "blast_radius_of_hash_password": {
+    "affected": [
+      {"file": "auth.py", "function": "create_user", "confidence": "direct"},
+      {"file": "auth.py", "function": "validate_token", "confidence": "direct"},
+      {"file": "cli.py", "function": "main", "confidence": "via-import"},
+      {"file": "routes.py", "function": "handle_login", "confidence": "via-import"},
+      {"file": "routes.py", "function": "handle_register", "confidence": "via-import"},
+      {"file": "tests/test_auth.py", "function": "test_create_user", "confidence": "via-import"},
+      {"file": "tests/test_auth.py", "function": "test_create_user_invalid_email", "confidence": "via-import"},
+      {"file": "tests/test_auth.py", "function": "test_validate_token", "confidence": "via-import"},
+      {"file": "tests/test_auth.py", "function": "test_validate_token_empty", "confidence": "via-import"},
+      {"file": "tests/test_routes.py", "function": "test_handle_login", "confidence": "via-import"},
+      {"file": "tests/test_routes.py", "function": "test_handle_login_missing_token", "confidence": "via-import"},
+      {"file": "tests/test_routes.py", "function": "test_handle_register", "confidence": "via-import"},
+      {"file": "workers.py", "function": "send_welcome_email", "confidence": "via-import"}
+    ],
+    "test_files": ["tests/test_auth.py", "tests/test_routes.py"]
+  },
+  "type_definition_of_create_user": {
+    "name": "create_user",
+    "file": "auth.py",
+    "kind": "function",
+    "line": 5,
+    "signature": "def create_user(name: str, email: str, password: str) -> User",
+    "docstring": "Create and save a new user."
+  },
+  "type_definition_of_User": {
+    "name": "User",
+    "file": "models/user.py",
+    "kind": "class",
+    "line": 4,
+    "signature": "class User",
+    "docstring": "Represents an application user."
+  },
+  "type_definition_of_hash_password": {
+    "name": "hash_password",
+    "file": "utils.py",
+    "kind": "function",
+    "line": 5,
+    "signature": "def hash_password(password: str) -> str",
+    "docstring": "Hash a plaintext password using SHA-256."
+  },
+  "imports": {
+    "auth.py": ["models.User", "utils.hash_password", "utils.format_email"],
+    "routes.py": ["auth.create_user", "auth.validate_token", "decorators.require_auth"],
+    "workers.py": ["auth.create_user", "models.User"],
+    "cli.py": ["routes.handle_login", "routes.handle_register"],
+    "models/__init__.py": ["models.user.User"],
+    "tests/test_auth.py": ["auth.create_user", "auth.validate_token"],
+    "tests/test_routes.py": ["routes.handle_login", "routes.handle_register"]
+  },
+  "ambiguous_names": {
+    "save": {
+      "note": "User.save() is a method; only one definition exists but callers use instance.save() pattern"
+    }
+  }
+}

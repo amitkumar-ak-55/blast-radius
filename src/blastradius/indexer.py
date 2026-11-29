@@ -1,0 +1,640 @@
+"""AST-based file walker and parser for Python repositories."""
+
+from __future__ import annotations
+
+import ast
+import fnmatch
+import os
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# Directories to always skip during indexing.
+SKIP_DIRS: frozenset[str] = frozenset({
+    ".git", ".hg", ".svn", ".venv", "venv", "env",
+    "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache",
+    ".ruff_cache", ".blastradius", "dist", "build",
+})
+
+_SKIP_SUFFIXES: tuple[str, ...] = (".egg-info",)
+MAX_FILE_BYTES: int = 2 * 1024 * 1024  # 2 MiB safety cap for generated files
+
+
+@dataclass
+class Definition:
+    """A function, class, or method definition extracted from AST."""
+
+    name: str
+    qualified_name: str
+    file: str
+    line_start: int
+    line_end: int
+    kind: str  # "function" | "class" | "method"
+    signature: str
+    docstring: str
+    decorators: list[str] = field(default_factory=list)
+    base_classes: list[str] = field(default_factory=list)
+    parameter_annotations: dict[str, str] = field(default_factory=dict)
+    return_annotation: str = ""
+
+
+@dataclass
+class ImportInfo:
+    """An import statement extracted from AST."""
+
+    module: str
+    names: list[tuple[str, str | None]]
+    file: str
+    line: int
+    is_from: bool
+
+
+@dataclass
+class CallSite:
+    """A function/method call or decorator usage extracted from AST."""
+
+    raw_name: str
+    file: str
+    line: int
+    enclosing_function: str  # scope stack joined with '.', or "" for module-level
+    snippet: str = ""
+    receiver_type: str = ""  # statically known local type for receiver if any
+
+
+@dataclass
+class TypeRef:
+    """A type-annotation or class reference extracted from AST."""
+
+    raw_name: str
+    file: str
+    line: int
+    enclosing_function: str
+    snippet: str = ""
+
+
+@dataclass
+class Assignment:
+    """A module-level assignment for re-export detection."""
+
+    name: str
+    file: str
+    line: int
+    value_source: str
+
+
+@dataclass
+class FileFacts:
+    """All facts extracted from a single Python file."""
+
+    file: str
+    line_count: int = 0
+    definitions: list[Definition] = field(default_factory=list)
+    imports: list[ImportInfo] = field(default_factory=list)
+    calls: list[CallSite] = field(default_factory=list)
+    type_refs: list[TypeRef] = field(default_factory=list)
+    assignments: list[Assignment] = field(default_factory=list)
+    string_refs: list[tuple[str, int, str]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def posix_rel(path: Path, root: Path) -> str:
+    """Return a POSIX-style relative path string."""
+    return path.relative_to(root).as_posix()
+
+
+def module_path_for_file(posix_file: str) -> str:
+    """Convert a POSIX relative file path to a dotted module path."""
+    p = posix_file.removesuffix(".py")
+    if p.endswith("/__init__"):
+        p = p[: -len("/__init__")]
+    elif p == "__init__":
+        return "__init__"
+    return p.replace("/", ".")
+
+
+def should_skip_dir(name: str) -> bool:
+    """Return True if a directory name should always be ignored."""
+    return name in SKIP_DIRS or any(name.endswith(s) for s in _SKIP_SUFFIXES)
+
+
+def _load_gitignore_rules(repo_root: Path) -> list[tuple[str, bool, bool]]:
+    """Parse root .gitignore into (pattern, negated, dir_only) tuples."""
+    gitignore = repo_root / ".gitignore"
+    if not gitignore.is_file():
+        return []
+    try:
+        lines = gitignore.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
+
+    rules: list[tuple[str, bool, bool]] = []
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        if negated:
+            line = line[1:].strip()
+        if not line:
+            continue
+        dir_only = line.endswith("/")
+        line = line.strip("/")
+        if line:
+            rules.append((line, negated, dir_only))
+    return rules
+
+
+def _is_gitignored(
+    rel_posix: str,
+    is_dir: bool,
+    rules: list[tuple[str, bool, bool]],
+) -> bool:
+    """Check whether a relative POSIX path matches .gitignore rules."""
+    if not rules:
+        return False
+    name = PureName(rel_posix)
+    ignored = False
+    for pattern, negated, dir_only in rules:
+        if dir_only and not is_dir:
+            # Also match paths inside an ignored directory
+            parts = rel_posix.split("/")[:-1]
+            matched = any(fnmatch.fnmatchcase(part, pattern) for part in parts)
+        elif "/" in pattern:
+            matched = fnmatch.fnmatchcase(rel_posix, pattern)
+        else:
+            matched = fnmatch.fnmatchcase(name, pattern) or any(
+                fnmatch.fnmatchcase(part, pattern) for part in rel_posix.split("/")
+            )
+        if matched:
+            ignored = not negated
+    return ignored
+
+
+def PureName(rel_posix: str) -> str:
+    """Return basename of a POSIX relative path."""
+    idx = rel_posix.rfind("/")
+    return rel_posix if idx == -1 else rel_posix[idx + 1 :]
+
+
+def iter_python_files(repo_root: Path) -> list[Path]:
+    """Walk repo_root safely and yield non-ignored .py files in sorted order."""
+    repo_root = repo_root.resolve()
+    rules = _load_gitignore_rules(repo_root)
+    files: list[Path] = []
+    seen_dirs: set[str] = set()
+    seen_files: set[str] = set()
+
+    for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
+        dp = Path(dirpath)
+        try:
+            real_dir = str(dp.resolve())
+        except OSError:
+            dirnames.clear()
+            continue
+        if real_dir in seen_dirs:
+            dirnames.clear()
+            continue
+        seen_dirs.add(real_dir)
+
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if should_skip_dir(d):
+                continue
+            sub_path = dp / d
+            if sub_path.is_symlink():
+                try:
+                    if str(sub_path.resolve()) in seen_dirs:
+                        continue
+                except OSError:
+                    continue
+            rel = posix_rel(sub_path, repo_root)
+            if _is_gitignored(rel, is_dir=True, rules=rules):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            if not fname.endswith(".py"):
+                continue
+            fpath = dp / fname
+            if fpath.is_symlink():
+                try:
+                    real_file = str(fpath.resolve())
+                except OSError:
+                    continue
+                if real_file in seen_files:
+                    continue
+                seen_files.add(real_file)
+            rel = posix_rel(fpath, repo_root)
+            if _is_gitignored(rel, is_dir=False, rules=rules):
+                continue
+            files.append(fpath)
+
+    return files
+
+
+def _expr_name(node: ast.expr) -> str | None:
+    """Extract dotted name from Name or Attribute expression."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        parts: list[str] = []
+        cur: ast.expr = node
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            parts.append(cur.id)
+            return ".".join(reversed(parts))
+    return None
+
+
+def _decorator_name(node: ast.expr) -> str:
+    """Extract a human-readable decorator name from an AST node."""
+    if isinstance(node, ast.Call):
+        return _decorator_name(node.func)
+    name = _expr_name(node)
+    return name if name is not None else "<complex>"
+
+
+def _annotated_arg(arg: ast.arg) -> str:
+    """Format a single argument with its type annotation if present."""
+    if arg.annotation:
+        return f"{arg.arg}: {ast.unparse(arg.annotation)}"
+    return arg.arg
+
+
+def _signature_str(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    """Build a signature string from a function AST node."""
+    prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+    args = node.args
+    parts: list[str] = [_annotated_arg(a) for a in args.posonlyargs]
+    if args.posonlyargs:
+        parts.append("/")
+
+    no_default_count = len(args.args) - len(args.defaults)
+    for i, a in enumerate(args.args):
+        s = _annotated_arg(a)
+        if i >= no_default_count:
+            s += "=..."
+        parts.append(s)
+
+    if args.vararg:
+        parts.append("*" + _annotated_arg(args.vararg))
+    elif args.kwonlyargs:
+        parts.append("*")
+
+    for i, a in enumerate(args.kwonlyargs):
+        s = _annotated_arg(a)
+        if args.kw_defaults[i] is not None:
+            s += "=..."
+        parts.append(s)
+
+    if args.kwarg:
+        parts.append("**" + _annotated_arg(args.kwarg))
+
+    ret = f" -> {ast.unparse(node.returns)}" if node.returns else ""
+    return f"{prefix} {node.name}({', '.join(parts)}){ret}"
+
+
+def _param_annotations(node: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, str]:
+    """Extract parameter name -> annotation string mappings."""
+    result: dict[str, str] = {}
+    all_args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+    if node.args.vararg:
+        all_args.append(node.args.vararg)
+    if node.args.kwarg:
+        all_args.append(node.args.kwarg)
+    for a in all_args:
+        if a.annotation:
+            result[a.arg] = ast.unparse(a.annotation)
+    return result
+
+
+def _first_docstring_line(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> str:
+    """Extract the first line of the docstring, if present."""
+    if (
+        node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+        and isinstance(node.body[0].value.value, str)
+    ):
+        return node.body[0].value.value.strip().split("\n")[0].strip()
+    return ""
+
+
+def _decorator_start_line(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> int:
+    """Return the earliest line number, including decorators."""
+    if node.decorator_list:
+        return min(d.lineno for d in node.decorator_list)
+    return node.lineno
+
+
+def _snippet_at(lines: list[str], line_num: int) -> str:
+    """Return a 2-line code snippet starting at 1-based line_num."""
+    if not lines or line_num < 1 or line_num > len(lines):
+        return ""
+    end = min(len(lines), line_num + 1)
+    return "\n".join(lines[line_num - 1 : end])
+
+
+def _extract_type_names(annotation: ast.expr | None) -> list[str]:
+    """Extract referenced symbol names from a type annotation AST."""
+    if annotation is None:
+        return []
+    names: list[str] = []
+    for sub in ast.walk(annotation):
+        if isinstance(sub, ast.Name):
+            names.append(sub.id)
+        elif isinstance(sub, ast.Attribute):
+            dotted = _expr_name(sub)
+            if dotted:
+                names.append(dotted)
+    return names
+
+
+class _FactExtractor(ast.NodeVisitor):
+    """AST visitor extracting definitions, imports, calls, and local type hints."""
+
+    def __init__(self, file_posix: str, lines: list[str]) -> None:
+        self.file = file_posix
+        self._lines = lines
+        self.facts = FileFacts(file=file_posix, line_count=len(lines))
+        self._scope_stack: list[str] = []
+        self._kind_stack: list[str] = []
+        self._local_types_stack: list[dict[str, str]] = [{}]
+
+    @property
+    def _current_scope(self) -> str:
+        return ".".join(self._scope_stack)
+
+    @property
+    def _current_locals(self) -> dict[str, str]:
+        return self._local_types_stack[-1]
+
+    def _make_qualified(self, name: str) -> str:
+        module_prefix = module_path_for_file(self.file)
+        if self._scope_stack:
+            return f"{module_prefix}.{'.'.join(self._scope_stack)}.{name}"
+        return f"{module_prefix}.{name}"
+
+    def _record_type_refs(self, expr: ast.expr | None, line: int) -> None:
+        snippet = _snippet_at(self._lines, line)
+        for name in _extract_type_names(expr):
+            self.facts.type_refs.append(
+                TypeRef(
+                    raw_name=name,
+                    file=self.file,
+                    line=line,
+                    enclosing_function=self._current_scope,
+                    snippet=snippet,
+                )
+            )
+
+    def _record_decorators(
+        self, decorators: list[ast.expr], scope_for_call: str
+    ) -> None:
+        for dec in decorators:
+            if isinstance(dec, ast.Call):
+                # visit_Call handles the Call expression when generic_visit isn't skipped,
+                # but decorators are outside node.body so visit explicitly at enclosing scope.
+                name = _expr_name(dec.func)
+            else:
+                name = _expr_name(dec)
+            if name:
+                self.facts.calls.append(
+                    CallSite(
+                        raw_name=name,
+                        file=self.file,
+                        line=dec.lineno,
+                        enclosing_function=scope_for_call,
+                        snippet=_snippet_at(self._lines, dec.lineno),
+                    )
+                )
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_func(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_func(node)
+
+    def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        enclosing_kind = self._kind_stack[-1] if self._kind_stack else None
+        kind = "method" if enclosing_kind == "class" else "function"
+        qname = self._make_qualified(node.name)
+        ret_str = ast.unparse(node.returns) if node.returns else ""
+
+        # Decorators execute in the enclosing scope when the function is defined.
+        self._record_decorators(node.decorator_list, self._current_scope)
+
+        self.facts.definitions.append(
+            Definition(
+                name=node.name,
+                qualified_name=qname,
+                file=self.file,
+                line_start=_decorator_start_line(node),
+                line_end=getattr(node, "end_lineno", None) or node.lineno,
+                kind=kind,
+                signature=_signature_str(node),
+                docstring=_first_docstring_line(node),
+                decorators=[_decorator_name(d) for d in node.decorator_list],
+                parameter_annotations=_param_annotations(node),
+                return_annotation=ret_str,
+            )
+        )
+
+        # Enter function scope with parameter type annotations recorded locally
+        local_types: dict[str, str] = {}
+        all_args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+        for a in all_args:
+            if a.annotation:
+                ann_name = _expr_name(a.annotation)
+                if ann_name:
+                    local_types[a.arg] = ann_name
+
+        self._scope_stack.append(node.name)
+        self._kind_stack.append(kind)
+        self._local_types_stack.append(local_types)
+
+        for a in all_args:
+            if a.annotation:
+                self._record_type_refs(a.annotation, a.lineno)
+        if node.returns:
+            self._record_type_refs(node.returns, node.lineno)
+
+        for stmt in node.body:
+            self.visit(stmt)
+
+        self._local_types_stack.pop()
+        self._kind_stack.pop()
+        self._scope_stack.pop()
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        qname = self._make_qualified(node.name)
+        self._record_decorators(node.decorator_list, self._current_scope)
+
+        bases: list[str] = []
+        for base in node.bases:
+            try:
+                bases.append(ast.unparse(base))
+            except Exception:
+                bases.append("<complex>")
+
+        self.facts.definitions.append(
+            Definition(
+                name=node.name,
+                qualified_name=qname,
+                file=self.file,
+                line_start=_decorator_start_line(node),
+                line_end=getattr(node, "end_lineno", None) or node.lineno,
+                kind="class",
+                signature=f"class {node.name}",
+                docstring=_first_docstring_line(node),
+                decorators=[_decorator_name(d) for d in node.decorator_list],
+                base_classes=bases,
+            )
+        )
+
+        self._scope_stack.append(node.name)
+        self._kind_stack.append("class")
+        self._local_types_stack.append({})
+        for stmt in node.body:
+            self.visit(stmt)
+        self._local_types_stack.pop()
+        self._kind_stack.pop()
+        self._scope_stack.pop()
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            self.facts.imports.append(
+                ImportInfo(
+                    module=alias.name,
+                    names=[(alias.name, alias.asname)],
+                    file=self.file,
+                    line=node.lineno,
+                    is_from=False,
+                )
+            )
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        module = node.module or ""
+        full_module = ("." * (node.level or 0)) + module
+        names = [(alias.name, alias.asname) for alias in node.names]
+        self.facts.imports.append(
+            ImportInfo(
+                module=full_module,
+                names=names,
+                file=self.file,
+                line=node.lineno,
+                is_from=True,
+            )
+        )
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if isinstance(node.target, ast.Name):
+            ann_name = _expr_name(node.annotation)
+            if ann_name:
+                self._current_locals[node.target.id] = ann_name
+        self._record_type_refs(node.annotation, node.lineno)
+        self.generic_visit(node)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        # Track local constructor assignments: var = ClassName(...)
+        if isinstance(node.value, ast.Call):
+            callee = _expr_name(node.value.func)
+            if callee:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        self._current_locals[target.id] = callee
+
+        if not self._scope_stack:
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    try:
+                        value_src = ast.unparse(node.value)
+                    except Exception:
+                        value_src = "<complex>"
+                    self.facts.assignments.append(
+                        Assignment(
+                            name=target.id,
+                            file=self.file,
+                            line=node.lineno,
+                            value_source=value_src,
+                        )
+                    )
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        raw = _expr_name(node.func)
+        if raw is not None:
+            receiver_type = ""
+            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                receiver_type = self._current_locals.get(node.func.value.id, "")
+            self.facts.calls.append(
+                CallSite(
+                    raw_name=raw,
+                    file=self.file,
+                    line=node.lineno,
+                    enclosing_function=self._current_scope,
+                    snippet=_snippet_at(self._lines, node.lineno),
+                    receiver_type=receiver_type,
+                )
+            )
+        self.generic_visit(node)
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        # Capture dotted string literals (e.g. mock.patch("pkg.mod.fn")) for low-confidence refs.
+        if isinstance(node.value, str) and "." in node.value and " " not in node.value:
+            val = node.value.strip()
+            if all(part.isidentifier() for part in val.split(".")):
+                self.facts.string_refs.append((val, node.lineno, self._current_scope))
+
+
+def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
+    """Parse a single Python file and return FileFacts (recording warnings on failure)."""
+    posix = posix_rel(filepath, repo_root)
+    try:
+        raw = filepath.read_bytes()
+    except OSError as exc:
+        msg = f"cannot read {posix}: {exc}"
+        print(f"[blastradius] warning: {msg}", file=sys.stderr)
+        return FileFacts(file=posix, warnings=[msg])
+
+    if len(raw) > MAX_FILE_BYTES:
+        msg = f"skipping oversized file {posix} ({len(raw)} bytes)"
+        print(f"[blastradius] warning: {msg}", file=sys.stderr)
+        return FileFacts(file=posix, warnings=[msg])
+
+    if b"\x00" in raw:
+        msg = f"skipping binary file {posix}"
+        print(f"[blastradius] warning: {msg}", file=sys.stderr)
+        return FileFacts(file=posix, warnings=[msg])
+
+    try:
+        source = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        msg = f"non-UTF-8 file {posix}: {exc}"
+        print(f"[blastradius] warning: {msg}", file=sys.stderr)
+        return FileFacts(file=posix, warnings=[msg])
+
+    try:
+        tree = ast.parse(source, filename=posix)
+    except SyntaxError as exc:
+        msg = f"syntax error in {posix}: {exc}"
+        print(f"[blastradius] warning: {msg}", file=sys.stderr)
+        return FileFacts(file=posix, warnings=[msg])
+
+    lines = source.splitlines()
+    extractor = _FactExtractor(posix, lines)
+    extractor.visit(tree)
+    return extractor.facts
+
+
+def index_repo(repo_root: Path) -> dict[str, FileFacts]:
+    """Walk a repository and extract per-file AST facts for all Python files."""
+    repo_root = repo_root.resolve()
+    return {
+        facts.file: facts
+        for fpath in iter_python_files(repo_root)
+        for facts in (parse_file(fpath, repo_root),)
+    }
