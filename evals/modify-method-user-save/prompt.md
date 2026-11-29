@@ -1,0 +1,1 @@
+I plan to change the return type of `User.save` in `models/user.py` (lines 14-20) from `bool` to a `SaveResult` dataclass. Check who calls `User.save` and what downstream callers and tests are affected.

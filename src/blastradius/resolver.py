@@ -455,13 +455,28 @@ def resolve_references(
                         )
                     )
 
-        # 2. Inheritance edges
+        # 2. Inheritance edges & decorator dependency edges
         for defn in facts.definitions:
-            if defn.kind != "class":
-                continue
-            for base in defn.base_classes:
+            if defn.kind == "class":
+                for base in defn.base_classes:
+                    target = _resolve_symbol_ref(
+                        base, file_imports, qualified_index, reexport_aliases, module_index, module_prefix
+                    )
+                    if target is not None:
+                        edges.append(
+                            ResolvedEdge(
+                                source_file=posix_file,
+                                source_name=defn.qualified_name,
+                                source_line=defn.line_start,
+                                target_file=target[1],
+                                target_name=target[0],
+                                edge_type="inheritance",
+                                confidence=target[2],
+                            )
+                        )
+            for dec_name in defn.decorators:
                 target = _resolve_symbol_ref(
-                    base, file_imports, qualified_index, reexport_aliases, module_index, module_prefix
+                    dec_name, file_imports, qualified_index, reexport_aliases, module_index, module_prefix
                 )
                 if target is not None:
                     edges.append(
@@ -471,7 +486,7 @@ def resolve_references(
                             source_line=defn.line_start,
                             target_file=target[1],
                             target_name=target[0],
-                            edge_type="inheritance",
+                            edge_type="type_ref",
                             confidence=target[2],
                         )
                     )

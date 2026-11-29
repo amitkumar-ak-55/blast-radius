@@ -1,0 +1,17 @@
+name: type-contract-user-init
+type: task
+fixture: tests/fixtures/mini_repo
+expected_tools:
+  - get_type_definition
+  - get_blast_radius
+assert_signature: "def __init__(self, name: str, email: str, password_hash: str) -> None"
+assert_affected:
+  - file: auth.py
+    function: create_user
+    confidence: direct
+  - file: routes.py
+    function: handle_register
+    confidence: via-import
+  - file: workers.py
+    function: send_welcome_email
+    confidence: via-import

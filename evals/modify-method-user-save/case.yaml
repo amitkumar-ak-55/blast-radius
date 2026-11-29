@@ -1,0 +1,13 @@
+name: modify-method-user-save
+type: task
+fixture: tests/fixtures/mini_repo
+expected_tools:
+  - get_blast_radius
+  - get_symbol_callers
+assert_callers:
+  - file: auth.py
+    function: create_user
+    confidence: direct
+assert_test_files:
+  - tests/test_auth.py
+  - tests/test_routes.py

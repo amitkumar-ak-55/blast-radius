@@ -95,6 +95,7 @@ cp -r references .claude/skills/blastradius/
 
 ```bash
 python scripts/install_check.py
+python scripts/install_check.py --stdio
 ```
 
 ## MCP Tools
@@ -165,8 +166,11 @@ Parsed per-file AST facts are cached under `<repo_root>/.blastradius/cache.json`
 # Run unit and fixture exact-match tests
 python -m pytest -v
 
-# Run installation and stdio-safety smoke check
-python scripts/install_check.py
+# Run SKILL.md task eval graders and trigger checks
+python evals/run_evals.py
+
+# Run installation and stdio MCP smoke checks
+python scripts/install_check.py --stdio
 ```
 
 ## Benchmarks
@@ -182,8 +186,8 @@ Evaluated across `pallets/itsdangerous` (`672971d`, 15 files), `pytest-dev/plugg
 | Caller-file recall | 1.000 | 1.000 | 1.000 | Static graph (`n = 3` runs/task) |
 | Confirmed caller precision (`direct` / `via-import`) | 1.000 | 1.000 | 1.000 | Static graph (`n = 3` runs/task) |
 | Test-file recall | 0.500 | 1.000 | 1.000 | Static graph (`n = 3` runs/task; 17/18 at 1.000) |
-| Cold query latency (index + 3 tools) | 108.2 ms | 337.8 ms | 1112.1 ms | Cleared `.blastradius/` per run |
-| Warm query latency (cached + 3 tools) | 59.1 ms | 124.6 ms | 268.2 ms | Cached `.blastradius/` + in-memory graph |
+| Cold query latency (index + 3 tools) | 90.0 ms | 269.3 ms | 787.2 ms | Cleared `.blastradius/` per run |
+| Warm query latency (cached + 3 tools) | 50.0 ms | 105.7 ms | 223.7 ms | Cached `.blastradius/` + in-memory graph |
 | Tool payload / full caller files ratio | 0.054 | 0.265 | 0.668 | Bounded JSON vs. reading caller files in full |
 
 The one partial test-recall case (`pluggy-06-raise-wrapfail`) missed `testing/test_invocations.py` because that test invokes the target indirectly through `pluggy`'s dynamic `PluginManager.hook()` dispatch rather than a direct static call.

@@ -1,0 +1,12 @@
+name: decorator-edit-require-auth
+type: task
+fixture: tests/fixtures/mini_repo
+expected_tools:
+  - get_symbol_callers
+  - get_blast_radius
+assert_callers:
+  - file: routes.py
+    function: null
+    confidence: direct
+assert_test_files:
+  - tests/test_routes.py
