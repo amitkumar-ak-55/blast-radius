@@ -1,0 +1,26 @@
+{
+  "itsdangerous": {
+    "url": "https://github.com/pallets/itsdangerous.git",
+    "commit": "672971d66a2ef9f85151e53283113f33d642dabd",
+    "python_files": 15,
+    "pythonpath": "src",
+    "test_command": "python -m pytest tests/test_itsdangerous/test_encoding.py tests/test_itsdangerous/test_signer.py tests/test_itsdangerous/test_serializer.py -q -p no:cacheprovider",
+    "notes": "Timed tests requiring optional freezegun dependency excluded from baseline test_command when running without extras."
+  },
+  "pluggy": {
+    "url": "https://github.com/pytest-dev/pluggy.git",
+    "commit": "baa68a21ffe26127eefd4a30b45c42c3707c4a53",
+    "python_files": 36,
+    "pythonpath": "src",
+    "test_command": "python -m pytest -q -p no:cacheprovider",
+    "notes": "Full test suite passes with zero external test dependencies."
+  },
+  "click": {
+    "url": "https://github.com/pallets/click.git",
+    "commit": "08b803cf32ceb2ae6a772c62d5da42757a897d44",
+    "python_files": 91,
+    "pythonpath": "src",
+    "test_command": "python -m pytest -q -p no:cacheprovider",
+    "notes": "Full test suite passes from repository root with zero external test dependencies."
+  }
+}

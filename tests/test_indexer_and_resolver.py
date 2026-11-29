@@ -151,3 +151,85 @@ def test_symlink_loop_does_not_hang(tmp_path: Path) -> None:
 
     files = iter_python_files(tmp_path)
     assert [p.relative_to(tmp_path).as_posix() for p in files] == ["sub/a.py"]
+
+
+def test_src_layout_star_reexport_overload_init_and_builtins(tmp_path: Path) -> None:
+    """Verify src/ layout, * re-exports, @overload dedup, __init__ calls, and builtin filtering."""
+    pkg = tmp_path / "src" / "mylib"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("from .core import *\n", encoding="utf-8")
+    (pkg / "core.py").write_text(
+        "from typing import overload\n\n"
+        "@overload\n"
+        "def open(path: str) -> str: ...\n"
+        "@overload\n"
+        "def open(path: bytes) -> bytes: ...\n"
+        "def open(path: str | bytes) -> str | bytes:\n"
+        "    return path\n\n"
+        "class Client:\n"
+        "    def __init__(self, host: str) -> None:\n"
+        "        self.host = host\n",
+        encoding="utf-8",
+    )
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_mylib.py").write_text(
+        "import mylib\n"
+        "from mylib.core import Client\n\n"
+        "def test_client() -> None:\n"
+        "    c = Client('localhost')\n"
+        "    mylib.open('x')\n"
+        "    with open('file.txt'):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+
+    facts = index_repo(tmp_path)
+    # @overload stubs deduplicated when concrete implementation exists
+    open_defs = [d for d in facts["src/mylib/core.py"].definitions if d.name == "open"]
+    assert len(open_defs) == 1
+
+    graph = build_graph(resolve_references(facts, tmp_path), facts)
+    # mylib.open resolves directly; bare builtin open() does NOT produce false name-match-only
+    open_callers = graph.get_callers("src.mylib.core.open")
+    assert len(open_callers) == 1
+    assert open_callers[0].confidence == "direct"
+    assert open_callers[0].line == 6
+
+    # Client(...) instantiation resolves directly to Client.__init__
+    init_callers = graph.get_callers("src.mylib.core.Client.__init__")
+    assert len(init_callers) == 1
+    assert init_callers[0].file == "tests/test_mylib.py"
+    assert init_callers[0].confidence == "direct"
+
+
+def test_super_method_call_resolution(tmp_path: Path) -> None:
+    """super().method() resolves directly to the parent class implementation."""
+    (tmp_path / "base.py").write_text(
+        "class Base:\n"
+        "    def __init__(self, x: int) -> None:\n"
+        "        self.x = x\n"
+        "    def process(self) -> int:\n"
+        "        return self.x\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "child.py").write_text(
+        "from base import Base\n\n"
+        "class Child(Base):\n"
+        "    def __init__(self, x: int) -> None:\n"
+        "        super().__init__(x)\n"
+        "    def process(self) -> int:\n"
+        "        return super().process() + 1\n",
+        encoding="utf-8",
+    )
+    facts = index_repo(tmp_path)
+    graph = build_graph(resolve_references(facts, tmp_path), facts)
+
+    init_callers = graph.get_callers("base.Base.__init__")
+    assert [(c.file, c.enclosing_function, c.confidence) for c in init_callers] == [
+        ("child.py", "Child.__init__", "direct")
+    ]
+    proc_callers = graph.get_callers("base.Base.process")
+    assert [(c.file, c.enclosing_function, c.confidence) for c in proc_callers] == [
+        ("child.py", "Child.process", "direct")
+    ]

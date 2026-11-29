@@ -234,10 +234,16 @@ def iter_python_files(repo_root: Path) -> list[Path]:
 
 
 def _expr_name(node: ast.expr) -> str | None:
-    """Extract dotted name from Name or Attribute expression."""
+    """Extract dotted name from Name, Attribute, or super().attr expression."""
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
+        if (
+            isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "super"
+        ):
+            return f"super().{node.attr}"
         parts: list[str] = []
         cur: ast.expr = node
         while isinstance(cur, ast.Attribute):
@@ -627,6 +633,19 @@ def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
     lines = source.splitlines()
     extractor = _FactExtractor(posix, lines)
     extractor.visit(tree)
+
+    # Filter out @overload stubs when a concrete implementation exists in the same file.
+    concrete_qnames = {
+        d.qualified_name
+        for d in extractor.facts.definitions
+        if not any(dec == "overload" or dec.endswith(".overload") for dec in d.decorators)
+    }
+    extractor.facts.definitions = [
+        d
+        for d in extractor.facts.definitions
+        if d.qualified_name not in concrete_qnames
+        or not any(dec == "overload" or dec.endswith(".overload") for dec in d.decorators)
+    ]
     return extractor.facts
 
 

@@ -76,7 +76,7 @@ def is_test_file(posix_path: str) -> bool:
     """Return True if a POSIX relative path follows Python test file conventions."""
     parts = posix_path.split("/")
     filename = parts[-1]
-    if "tests" in parts[:-1] or "test" in parts[:-1]:
+    if any(seg in ("tests", "test", "testing") for seg in parts[:-1]):
         return True
     return filename.startswith("test_") or filename.endswith("_test.py")
 

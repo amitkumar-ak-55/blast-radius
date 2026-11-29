@@ -1,0 +1,386 @@
+[
+  {
+    "id": "itsdangerous-01-want-bytes",
+    "repo": "itsdangerous",
+    "title": "Rename helper want_bytes to to_bytes",
+    "kind": "rename_function",
+    "filepath": "src/itsdangerous/encoding.py",
+    "modified_lines": "11-17",
+    "symbol": "want_bytes",
+    "old_symbol": "want_bytes",
+    "new_symbol": "to_bytes",
+    "prompt": "Rename the function `want_bytes` in `src/itsdangerous/encoding.py` to `to_bytes` across the entire repository (including re-exports in `__init__.py`, callers, and tests). Keep behavior identical and verify the test suite passes.",
+    "expected_caller_files": [
+      "src/itsdangerous/encoding.py",
+      "src/itsdangerous/serializer.py",
+      "src/itsdangerous/signer.py",
+      "src/itsdangerous/timed.py",
+      "tests/test_itsdangerous/test_encoding.py"
+    ],
+    "expected_test_files": [
+      "tests/test_itsdangerous/test_encoding.py"
+    ],
+    "test_command": "python -m pytest tests/test_itsdangerous/test_encoding.py tests/test_itsdangerous/test_signer.py tests/test_itsdangerous/test_serializer.py -q -p no:cacheprovider"
+  },
+  {
+    "id": "itsdangerous-02-base64-encode",
+    "repo": "itsdangerous",
+    "title": "Rename helper base64_encode to urlsafe_b64_encode",
+    "kind": "rename_function",
+    "filepath": "src/itsdangerous/encoding.py",
+    "modified_lines": "20-25",
+    "symbol": "base64_encode",
+    "old_symbol": "base64_encode",
+    "new_symbol": "urlsafe_b64_encode",
+    "prompt": "Rename `base64_encode` in `src/itsdangerous/encoding.py` to `urlsafe_b64_encode` across all modules, `__init__.py` re-exports, and tests. Keep behavior identical and verify the test suite passes.",
+    "expected_caller_files": [
+      "src/itsdangerous/signer.py",
+      "src/itsdangerous/timed.py",
+      "src/itsdangerous/url_safe.py",
+      "tests/test_itsdangerous/test_encoding.py"
+    ],
+    "expected_test_files": [
+      "tests/test_itsdangerous/test_encoding.py"
+    ],
+    "test_command": "python -m pytest tests/test_itsdangerous/test_encoding.py tests/test_itsdangerous/test_signer.py tests/test_itsdangerous/test_serializer.py -q -p no:cacheprovider"
+  },
+  {
+    "id": "itsdangerous-03-base64-decode",
+    "repo": "itsdangerous",
+    "title": "Rename helper base64_decode to urlsafe_b64_decode",
+    "kind": "rename_function",
+    "filepath": "src/itsdangerous/encoding.py",
+    "modified_lines": "28-38",
+    "symbol": "base64_decode",
+    "old_symbol": "base64_decode",
+    "new_symbol": "urlsafe_b64_decode",
+    "prompt": "Rename `base64_decode` in `src/itsdangerous/encoding.py` to `urlsafe_b64_decode` across all modules, `__init__.py` re-exports, and tests. Keep behavior identical and verify the test suite passes.",
+    "expected_caller_files": [
+      "src/itsdangerous/signer.py",
+      "src/itsdangerous/timed.py",
+      "src/itsdangerous/url_safe.py",
+      "tests/test_itsdangerous/test_encoding.py"
+    ],
+    "expected_test_files": [
+      "tests/test_itsdangerous/test_encoding.py"
+    ],
+    "test_command": "python -m pytest tests/test_itsdangerous/test_encoding.py tests/test_itsdangerous/test_signer.py tests/test_itsdangerous/test_serializer.py -q -p no:cacheprovider"
+  },
+  {
+    "id": "itsdangerous-04-make-keys-list",
+    "repo": "itsdangerous",
+    "title": "Rename helper _make_keys_list to _normalize_secret_keys",
+    "kind": "rename_function",
+    "filepath": "src/itsdangerous/signer.py",
+    "modified_lines": "67-73",
+    "symbol": "_make_keys_list",
+    "old_symbol": "_make_keys_list",
+    "new_symbol": "_normalize_secret_keys",
+    "prompt": "Rename the internal helper `_make_keys_list` in `src/itsdangerous/signer.py` to `_normalize_secret_keys` and update every caller in the repository. Verify the test suite passes.",
+    "expected_caller_files": [
+      "src/itsdangerous/serializer.py",
+      "src/itsdangerous/signer.py"
+    ],
+    "expected_test_files": [
+      "tests/test_itsdangerous/test_signer.py",
+      "tests/test_itsdangerous/test_serializer.py"
+    ],
+    "test_command": "python -m pytest tests/test_itsdangerous/test_encoding.py tests/test_itsdangerous/test_signer.py tests/test_itsdangerous/test_serializer.py -q -p no:cacheprovider"
+  },
+  {
+    "id": "itsdangerous-05-hmac-algorithm",
+    "repo": "itsdangerous",
+    "title": "Rename class HMACAlgorithm to HmacSigningAlgorithm",
+    "kind": "rename_class",
+    "filepath": "src/itsdangerous/signer.py",
+    "modified_lines": "48-64",
+    "symbol": "HMACAlgorithm",
+    "old_symbol": "HMACAlgorithm",
+    "new_symbol": "HmacSigningAlgorithm",
+    "prompt": "Rename the class `HMACAlgorithm` in `src/itsdangerous/signer.py` to `HmacSigningAlgorithm` across all modules, `__init__.py` exports, and tests. Verify the test suite passes.",
+    "expected_caller_files": [
+      "src/itsdangerous/signer.py",
+      "tests/test_itsdangerous/test_signer.py"
+    ],
+    "expected_test_files": [
+      "tests/test_itsdangerous/test_signer.py"
+    ],
+    "test_command": "python -m pytest tests/test_itsdangerous/test_encoding.py tests/test_itsdangerous/test_signer.py tests/test_itsdangerous/test_serializer.py -q -p no:cacheprovider"
+  },
+  {
+    "id": "itsdangerous-06-dump-payload",
+    "repo": "itsdangerous",
+    "title": "Add keyword-only compress parameter to Serializer.dump_payload",
+    "kind": "signature_change",
+    "filepath": "src/itsdangerous/serializer.py",
+    "modified_lines": "271-276",
+    "symbol": "Serializer.dump_payload",
+    "old_symbol": "def dump_payload(self, obj: t.Any) -> bytes:",
+    "new_symbol": "compress: bool = False",
+    "prompt": "Update `Serializer.dump_payload` in `src/itsdangerous/serializer.py` to accept a keyword-only parameter `*, compress: bool = False` (defaulting to `False`, preserving existing behavior when `False`) and update any subclass overrides such as `URLSafeSerializerMixin.dump_payload` in `src/itsdangerous/url_safe.py` to stay compatible. Verify the test suite passes.",
+    "expected_caller_files": [
+      "src/itsdangerous/serializer.py",
+      "src/itsdangerous/url_safe.py"
+    ],
+    "expected_test_files": [
+      "tests/test_itsdangerous/test_serializer.py"
+    ],
+    "test_command": "python -m pytest tests/test_itsdangerous/test_encoding.py tests/test_itsdangerous/test_signer.py tests/test_itsdangerous/test_serializer.py -q -p no:cacheprovider"
+  },
+  {
+    "id": "pluggy-01-normalize-hookimpl-opts",
+    "repo": "pluggy",
+    "title": "Rename normalize_hookimpl_opts to canonicalize_hookimpl_opts",
+    "kind": "rename_function",
+    "filepath": "src/pluggy/_config.py",
+    "modified_lines": "48-54",
+    "symbol": "normalize_hookimpl_opts",
+    "old_symbol": "normalize_hookimpl_opts",
+    "new_symbol": "canonicalize_hookimpl_opts",
+    "prompt": "Rename `normalize_hookimpl_opts` in `src/pluggy/_config.py` to `canonicalize_hookimpl_opts` across all importing modules and tests, then verify the full `pytest` suite passes.",
+    "expected_caller_files": [
+      "src/pluggy/_hooks.py",
+      "src/pluggy/_manager.py"
+    ],
+    "expected_test_files": [
+      "testing/test_pluginmanager.py",
+      "testing/test_details.py"
+    ],
+    "test_command": "python -m pytest -q -p no:cacheprovider"
+  },
+  {
+    "id": "pluggy-02-result-get-result",
+    "repo": "pluggy",
+    "title": "Rename Result.get_result to Result.unwrap",
+    "kind": "rename_method",
+    "filepath": "src/pluggy/_result.py",
+    "modified_lines": "91-103",
+    "symbol": "Result.get_result",
+    "old_symbol": "get_result",
+    "new_symbol": "unwrap",
+    "prompt": "Rename `Result.get_result` in `src/pluggy/_result.py` to `Result.unwrap` across all callers in `src/pluggy/` and `testing/`, then verify the full `pytest` suite passes.",
+    "expected_caller_files": [
+      "src/pluggy/_execution.py",
+      "src/pluggy/_manager.py",
+      "testing/test_invocations.py",
+      "testing/test_multicall.py",
+      "testing/test_result.py"
+    ],
+    "expected_test_files": [
+      "testing/test_invocations.py",
+      "testing/test_multicall.py",
+      "testing/test_result.py"
+    ],
+    "test_command": "python -m pytest -q -p no:cacheprovider"
+  },
+  {
+    "id": "pluggy-03-result-from-call",
+    "repo": "pluggy",
+    "title": "Rename Result.from_call to Result.capture_call",
+    "kind": "rename_method",
+    "filepath": "src/pluggy/_result.py",
+    "modified_lines": "56-65",
+    "symbol": "Result.from_call",
+    "old_symbol": "from_call",
+    "new_symbol": "capture_call",
+    "prompt": "Rename `Result.from_call` in `src/pluggy/_result.py` to `Result.capture_call` across all callers in `src/pluggy/` and `testing/`, then verify the full `pytest` suite passes.",
+    "expected_caller_files": [
+      "src/pluggy/_manager.py",
+      "testing/test_result.py"
+    ],
+    "expected_test_files": [
+      "testing/test_result.py"
+    ],
+    "test_command": "python -m pytest -q -p no:cacheprovider"
+  },
+  {
+    "id": "pluggy-04-remove-plugin",
+    "repo": "pluggy",
+    "title": "Rename HookCaller._remove_plugin to HookCaller._detach_plugin",
+    "kind": "rename_method",
+    "filepath": "src/pluggy/_caller.py",
+    "modified_lines": "116-121",
+    "symbol": "HookCaller._remove_plugin",
+    "old_symbol": "_remove_plugin",
+    "new_symbol": "_detach_plugin",
+    "prompt": "Rename `HookCaller._remove_plugin` in `src/pluggy/_caller.py` to `HookCaller._detach_plugin` across all callers and tests, then verify the full `pytest` suite passes.",
+    "expected_caller_files": [
+      "src/pluggy/_manager.py",
+      "testing/test_hookcaller.py"
+    ],
+    "expected_test_files": [
+      "testing/test_hookcaller.py"
+    ],
+    "test_command": "python -m pytest -q -p no:cacheprovider"
+  },
+  {
+    "id": "pluggy-05-parse-hookimpl-opts",
+    "repo": "pluggy",
+    "title": "Rename PluginManager.parse_hookimpl_opts to extract_hookimpl_opts",
+    "kind": "rename_method",
+    "filepath": "src/pluggy/_manager.py",
+    "modified_lines": "262-283",
+    "symbol": "PluginManager.parse_hookimpl_opts",
+    "old_symbol": "parse_hookimpl_opts",
+    "new_symbol": "extract_hookimpl_opts",
+    "prompt": "Rename `PluginManager.parse_hookimpl_opts` in `src/pluggy/_manager.py` to `extract_hookimpl_opts` across all callers and tests, then verify the full `pytest` suite passes.",
+    "expected_caller_files": [
+      "src/pluggy/_manager.py",
+      "testing/test_details.py",
+      "testing/test_pluginmanager.py"
+    ],
+    "expected_test_files": [
+      "testing/test_details.py",
+      "testing/test_pluginmanager.py"
+    ],
+    "test_command": "python -m pytest -q -p no:cacheprovider"
+  },
+  {
+    "id": "pluggy-06-raise-wrapfail",
+    "repo": "pluggy",
+    "title": "Rename _raise_wrapfail to _raise_wrapper_failure",
+    "kind": "rename_function",
+    "filepath": "src/pluggy/_execution.py",
+    "modified_lines": "67-74",
+    "symbol": "_raise_wrapfail",
+    "old_symbol": "_raise_wrapfail",
+    "new_symbol": "_raise_wrapper_failure",
+    "prompt": "Rename `_raise_wrapfail` in `src/pluggy/_execution.py` to `_raise_wrapper_failure` across all callers and re-exports, then verify the full `pytest` suite passes.",
+    "expected_caller_files": [
+      "src/pluggy/_execution.py"
+    ],
+    "expected_test_files": [
+      "testing/test_invocations.py",
+      "testing/test_multicall.py"
+    ],
+    "test_command": "python -m pytest -q -p no:cacheprovider"
+  },
+  {
+    "id": "click-01-make-str",
+    "repo": "click",
+    "title": "Rename helper make_str to coerce_str",
+    "kind": "rename_function",
+    "filepath": "src/click/utils.py",
+    "modified_lines": "48-55",
+    "symbol": "make_str",
+    "old_symbol": "make_str",
+    "new_symbol": "coerce_str",
+    "prompt": "Rename `make_str` in `src/click/utils.py` to `coerce_str` across all callers and tests in the repository, then verify the full `pytest` suite passes.",
+    "expected_caller_files": [
+      "src/click/core.py"
+    ],
+    "expected_test_files": [
+      "tests/test_chain.py"
+    ],
+    "test_command": "python -m pytest tests/test_basic.py tests/test_chain.py tests/test_commands.py tests/test_utils -q -p no:cacheprovider"
+  },
+  {
+    "id": "click-02-make-default-short-help",
+    "repo": "click",
+    "title": "Rename _make_default_short_help to _truncate_short_help",
+    "kind": "rename_function",
+    "filepath": "src/click/utils.py",
+    "modified_lines": "58-96",
+    "symbol": "_make_default_short_help",
+    "old_symbol": "_make_default_short_help",
+    "new_symbol": "_truncate_short_help",
+    "prompt": "Rename `_make_default_short_help` in `src/click/utils.py` to `_truncate_short_help` across all callers and tests in the repository, then verify the test suite passes.",
+    "expected_caller_files": [
+      "src/click/core.py",
+      "tests/test_utils/test_make_default_short_help.py"
+    ],
+    "expected_test_files": [
+      "tests/test_utils/test_make_default_short_help.py"
+    ],
+    "test_command": "python -m pytest tests/test_utils/test_make_default_short_help.py tests/test_basic.py tests/test_commands.py -q -p no:cacheprovider"
+  },
+  {
+    "id": "click-03-wrap-text",
+    "repo": "click",
+    "title": "Rename wrap_text to reflow_text",
+    "kind": "rename_function",
+    "filepath": "src/click/formatting.py",
+    "modified_lines": "31-116",
+    "symbol": "wrap_text",
+    "old_symbol": "wrap_text",
+    "new_symbol": "reflow_text",
+    "prompt": "Rename `wrap_text` in `src/click/formatting.py` to `reflow_text` across all callers, `__init__.py` exports, and tests, then verify the test suite passes.",
+    "expected_caller_files": [
+      "src/click/formatting.py",
+      "tests/test_formatting.py"
+    ],
+    "expected_test_files": [
+      "tests/test_formatting.py"
+    ],
+    "test_command": "python -m pytest tests/test_formatting.py tests/test_custom_classes.py tests/test_termui.py -q -p no:cacheprovider"
+  },
+  {
+    "id": "click-04-format-filename",
+    "repo": "click",
+    "title": "Rename format_filename to format_path_name",
+    "kind": "rename_function",
+    "filepath": "src/click/utils.py",
+    "modified_lines": "426-465",
+    "symbol": "format_filename",
+    "old_symbol": "format_filename",
+    "new_symbol": "format_path_name",
+    "prompt": "Rename `format_filename` in `src/click/utils.py` to `format_path_name` across all callers, `__init__.py` exports, and tests, then verify the test suite passes.",
+    "expected_caller_files": [
+      "examples/complex/complex/commands/cmd_init.py",
+      "src/click/exceptions.py",
+      "src/click/types.py",
+      "src/click/utils.py",
+      "tests/test_utils/test_format_filename.py"
+    ],
+    "expected_test_files": [
+      "tests/test_utils/test_format_filename.py"
+    ],
+    "test_command": "python -m pytest tests/test_utils/test_format_filename.py tests/test_arguments.py tests/test_options.py -q -p no:cacheprovider"
+  },
+  {
+    "id": "click-05-echo-via-pager",
+    "repo": "click",
+    "title": "Rename echo_via_pager to display_via_pager",
+    "kind": "rename_function",
+    "filepath": "src/click/termui.py",
+    "modified_lines": "367-399",
+    "symbol": "echo_via_pager",
+    "old_symbol": "echo_via_pager",
+    "new_symbol": "display_via_pager",
+    "prompt": "Rename `echo_via_pager` in `src/click/termui.py` to `display_via_pager` across all callers, `__init__.py` exports, and tests, then verify the test suite passes.",
+    "expected_caller_files": [
+      "examples/termui/termui.py",
+      "tests/test_termui.py",
+      "tests/test_testing.py",
+      "tests/test_utils/test_echo_via_pager.py"
+    ],
+    "expected_test_files": [
+      "tests/test_termui.py",
+      "tests/test_utils/test_echo_via_pager.py"
+    ],
+    "test_command": "python -m pytest tests/test_utils/test_echo_via_pager.py tests/test_termui.py tests/test_testing.py -q -p no:cacheprovider"
+  },
+  {
+    "id": "click-06-usage-error",
+    "repo": "click",
+    "title": "Add hint keyword argument to UsageError.__init__",
+    "kind": "signature_change",
+    "filepath": "src/click/exceptions.py",
+    "modified_lines": "82-85",
+    "symbol": "UsageError.__init__",
+    "old_symbol": "self.ctx = ctx",
+    "new_symbol": "hint",
+    "prompt": "Update `UsageError.__init__` in `src/click/exceptions.py` to accept an optional keyword argument `hint: str | None = None` and store `self.hint = hint` on the instance. Keep all existing callers working and verify the test suite passes.",
+    "expected_caller_files": [
+      "src/click/core.py",
+      "src/click/exceptions.py",
+      "src/click/parser.py"
+    ],
+    "expected_test_files": [
+      "tests/test_basic.py",
+      "tests/test_arguments.py",
+      "tests/test_options.py"
+    ],
+    "test_command": "python -m pytest tests/test_basic.py tests/test_arguments.py tests/test_options.py -q -p no:cacheprovider"
+  }
+]

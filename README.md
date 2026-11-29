@@ -171,7 +171,36 @@ python scripts/install_check.py
 
 ## Benchmarks
 
-Phase 4 benchmarks across pinned open-source Python repositories (`benchmarks/`) are scheduled next. No unmeasured performance or accuracy figures are claimed prior to committed raw results in `benchmarks/results/`.
+Raw benchmark data is committed in [benchmarks/results/static_eval.json](benchmarks/results/static_eval.json) and reproducible via [benchmarks/run.py](benchmarks/run.py).
+
+### Static Analysis Evaluation (18 tasks, 3 pinned repos, n = 3 runs per task)
+
+Evaluated across `pallets/itsdangerous` (`672971d`, 15 files), `pytest-dev/pluggy` (`baa68a2`, 36 files), and `pallets/click` (`08b803c`, 91 files), running `get_symbol_callers`, `get_blast_radius`, and `get_type_definition` on 18 refactoring targets (`6` per repository; cold index vs. cached warm query):
+
+| Metric | Min | Median | Max | Condition |
+| --- | --- | --- | --- | --- |
+| Caller-file recall | 1.000 | 1.000 | 1.000 | Static graph (`n = 3` runs/task) |
+| Confirmed caller precision (`direct` / `via-import`) | 1.000 | 1.000 | 1.000 | Static graph (`n = 3` runs/task) |
+| Test-file recall | 0.500 | 1.000 | 1.000 | Static graph (`n = 3` runs/task; 17/18 at 1.000) |
+| Cold query latency (index + 3 tools) | 108.2 ms | 337.8 ms | 1112.1 ms | Cleared `.blastradius/` per run |
+| Warm query latency (cached + 3 tools) | 59.1 ms | 124.6 ms | 268.2 ms | Cached `.blastradius/` + in-memory graph |
+| Tool payload / full caller files ratio | 0.054 | 0.265 | 0.668 | Bounded JSON vs. reading caller files in full |
+
+The one partial test-recall case (`pluggy-06-raise-wrapfail`) missed `testing/test_invocations.py` because that test invokes the target indirectly through `pluggy`'s dynamic `PluginManager.hook()` dispatch rather than a direct static call.
+
+### Live Agent A/B Harness
+
+[benchmarks/run.py](benchmarks/run.py) also provides `--mode agent` to compare `without_tools` vs. `with_tools` end-to-end using `codex exec`. Full 18-task live A/B results are not yet published because local `codex exec` runs hit the machine's usage cap during Phase 4; no unmeasured turn or token savings are claimed here.
+
+Reproduce locally:
+
+```bash
+# Static evaluation across all 18 pinned tasks
+python benchmarks/run.py --mode static --runs 3
+
+# Live agent A/B comparison (requires active Codex auth / quota)
+python benchmarks/run.py --mode agent --runs 3 --workers 3
+```
 
 ## License
 

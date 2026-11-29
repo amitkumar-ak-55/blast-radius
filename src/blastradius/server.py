@@ -10,8 +10,13 @@ from urllib.parse import unquote, urlparse
 
 try:
     from mcp.server.mcpserver import Context, MCPServer
+    from mcp.types import ToolAnnotations
 except ImportError:  # pragma: no cover — compatibility with mcp v1.x
     from mcp.server.fastmcp import Context, FastMCP as MCPServer  # type: ignore[no-redef]
+    try:
+        from mcp.types import ToolAnnotations
+    except ImportError:
+        ToolAnnotations = None  # type: ignore[assignment,misc]
 
 from blastradius.blast import (
     DEFAULT_CAP,
@@ -32,6 +37,16 @@ from blastradius.indexer import FileFacts, iter_python_files, parse_file, posix_
 from blastradius.resolver import resolve_references
 
 mcp = MCPServer("BlastRadius")
+_READ_ONLY_TOOL = (
+    ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+    if ToolAnnotations is not None
+    else None
+)
 
 # In-memory cache keyed by resolved repo_root string.
 _graph_cache: dict[str, tuple[BlastGraph, dict[str, FileFacts], dict[str, str]]] = {}
@@ -282,7 +297,7 @@ def run_get_type_definition(
     return result
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def get_symbol_callers(
     symbol_name: str,
     scope: str = "repo",
@@ -299,7 +314,7 @@ async def get_symbol_callers(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def get_blast_radius(
     filepath: str,
     modified_lines: int | list[int] | str,
@@ -316,7 +331,7 @@ async def get_blast_radius(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def get_type_definition(
     symbol: str,
     repo_path: str | None = None,

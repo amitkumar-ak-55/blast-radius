@@ -156,13 +156,15 @@ def compute_blast_radius(
     ]
 
     test_files = graph.find_test_files(source_defs, affected_objs)
+    total_test_files = len(test_files)
+    truncated = truncated or total_test_files > cap
     test_file_dicts = [
         {
             "file": tf.file,
             "references": tf.references,
             "confidence": tf.confidence,
         }
-        for tf in test_files
+        for tf in test_files[:cap]
     ]
 
     return {

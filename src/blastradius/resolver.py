@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import builtins
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from blastradius.indexer import module_path_for_file
+
+_BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins))
 
 if TYPE_CHECKING:
     from blastradius.indexer import FileFacts
@@ -61,18 +64,57 @@ def _build_indexes(
     dict[str, list[tuple[str, str]]],
     dict[str, list[tuple[str, str]]],
 ]:
-    """Build module_index, qualified_index, and bare_index from file facts."""
+    """Build module_index, qualified_index, and bare_index from file facts.
+
+    Supports standard ``src/`` layouts when ``src/__init__.py`` is absent by
+    aliasing ``src.<pkg>`` module and symbol keys to ``<pkg>``.
+    """
     module_index: dict[str, str] = {}
     qualified: dict[str, list[tuple[str, str]]] = {}
     bare: dict[str, list[tuple[str, str]]] = {}
 
+    has_src_pkg = "src/__init__.py" in file_facts
+
     for posix_file, facts in file_facts.items():
-        module_index[module_path_for_file(posix_file)] = posix_file
+        mod_path = module_path_for_file(posix_file)
+        module_index[mod_path] = posix_file
+        strip_src = not has_src_pkg and posix_file.startswith("src/")
+        if strip_src and mod_path.startswith("src."):
+            module_index.setdefault(mod_path[4:], posix_file)
+
         for defn in facts.definitions:
-            qualified.setdefault(defn.qualified_name, []).append((defn.qualified_name, defn.file))
-            bare.setdefault(defn.name, []).append((defn.qualified_name, defn.file))
+            entry = (defn.qualified_name, defn.file)
+            qualified.setdefault(defn.qualified_name, []).append(entry)
+            if strip_src and defn.qualified_name.startswith("src."):
+                qualified.setdefault(defn.qualified_name[4:], []).append(entry)
+            bare.setdefault(defn.name, []).append(entry)
 
     return module_index, qualified, bare
+
+
+def _module_export_names(
+    target_file: str,
+    file_facts: dict[str, FileFacts],
+    import_map: dict[str, dict[str, tuple[str, str]]],
+) -> dict[str, tuple[str, str]]:
+    """Return all public top-level names exported by target_file for ``*`` imports."""
+    facts = file_facts.get(target_file)
+    if facts is None:
+        return {}
+
+    exports: dict[str, tuple[str, str]] = {}
+    mod_prefix = module_path_for_file(target_file)
+
+    for defn in facts.definitions:
+        # Top-level module definitions only (qualified name is mod_prefix.name)
+        if defn.qualified_name == f"{mod_prefix}.{defn.name}" and not defn.name.startswith("_"):
+            exports[defn.name] = (defn.qualified_name, defn.file)
+
+    for local_name, target_entry in import_map.get(target_file, {}).items():
+        if not local_name.startswith("_"):
+            exports.setdefault(local_name, target_entry)
+
+    return exports
 
 
 def _build_import_map(
@@ -80,19 +122,25 @@ def _build_import_map(
     module_index: dict[str, str],
     qualified_index: dict[str, list[tuple[str, str]]],
 ) -> tuple[dict[str, dict[str, tuple[str, str]]], dict[str, str]]:
-    """Resolve per-file imports iteratively to handle multi-hop __init__.py re-exports.
+    """Resolve per-file imports iteratively to handle multi-hop __init__.py and ``*`` re-exports.
 
     Returns ``(import_map, reexport_aliases)``.
     """
     import_map: dict[str, dict[str, tuple[str, str]]] = {f: {} for f in file_facts}
     reexport_aliases: dict[str, str] = {}
+    has_src_pkg = "src/__init__.py" in file_facts
 
-    # Iteratively resolve so chained __init__.py re-exports converge cleanly.
+    # Iteratively resolve so chained __init__.py and star re-exports converge cleanly.
     for _ in range(5):
         changed = False
         for posix_file, facts in file_facts.items():
             file_map = import_map[posix_file]
             mod_prefix = module_path_for_file(posix_file)
+            alt_mod_prefix = (
+                mod_prefix[4:]
+                if not has_src_pkg and posix_file.startswith("src/") and mod_prefix.startswith("src.")
+                else mod_prefix
+            )
 
             for imp in facts.imports:
                 if not imp.is_from:
@@ -109,6 +157,22 @@ def _build_import_map(
                     continue
 
                 for imported_name, alias in imp.names:
+                    if imported_name == "*":
+                        if resolved_module in module_index:
+                            target_file = module_index[resolved_module]
+                            for exp_name, exp_entry in _module_export_names(
+                                target_file, file_facts, import_map
+                            ).items():
+                                if exp_name not in file_map:
+                                    file_map[exp_name] = exp_entry
+                                    if posix_file.endswith("__init__.py"):
+                                        for mp in {mod_prefix, alt_mod_prefix}:
+                                            alias_qn = f"{mp}.{exp_name}"
+                                            if exp_entry[0] != alias_qn:
+                                                reexport_aliases[alias_qn] = exp_entry[0]
+                                    changed = True
+                        continue
+
                     local_name = alias or imported_name
                     if local_name in file_map:
                         continue
@@ -128,9 +192,11 @@ def _build_import_map(
 
                     if resolved_entry is not None:
                         file_map[local_name] = resolved_entry
-                        alias_qn = f"{mod_prefix}.{local_name}"
-                        if posix_file.endswith("__init__.py") and resolved_entry[0] != alias_qn:
-                            reexport_aliases[alias_qn] = resolved_entry[0]
+                        if posix_file.endswith("__init__.py"):
+                            for mp in {mod_prefix, alt_mod_prefix}:
+                                alias_qn = f"{mp}.{local_name}"
+                                if resolved_entry[0] != alias_qn:
+                                    reexport_aliases[alias_qn] = resolved_entry[0]
                         changed = True
 
         if not changed:
@@ -183,6 +249,41 @@ def _resolve_symbol_ref(
         qn, f = qualified_index[local_full][0]
         return (qn, f, "direct")
 
+    return None
+
+
+def _resolve_super_call(
+    class_qn: str,
+    method_name: str,
+    class_bases: dict[str, list[str]],
+    class_imports: dict[str, dict[str, tuple[str, str]]],
+    class_files: dict[str, str],
+    qualified_index: dict[str, list[tuple[str, str]]],
+    reexport_aliases: dict[str, str],
+    module_index: dict[str, str],
+) -> tuple[str, str, str] | None:
+    """Resolve ``super().method()`` on statically known base classes of class_qn."""
+    c_file = class_files.get(class_qn, "")
+    c_mod = module_path_for_file(c_file) if c_file else ""
+    c_imports = class_imports.get(c_file, {})
+    for base in class_bases.get(class_qn, []):
+        resolved_base = _resolve_symbol_ref(
+            base, c_imports, qualified_index, reexport_aliases, module_index, c_mod
+        )
+        if resolved_base is None:
+            continue
+        found = _resolve_method_on_class(
+            resolved_base[0],
+            method_name,
+            class_bases,
+            class_imports,
+            class_files,
+            qualified_index,
+            reexport_aliases,
+            module_index,
+        )
+        if found is not None:
+            return (found[0], found[1], "direct")
     return None
 
 
@@ -277,6 +378,65 @@ def resolve_references(
         module_prefix = module_path_for_file(posix_file)
         file_imports = import_map.get(posix_file, {})
 
+        def emit_call(resolved: tuple[str, str, str] | None, fallback_name: str, call_obj) -> None:
+            src_qn = (
+                f"{module_prefix}.{call_obj.enclosing_function}"
+                if call_obj.enclosing_function
+                else module_prefix
+            )
+            if resolved is None:
+                for match_qn, match_file in bare_index.get(fallback_name, []):
+                    edges.append(
+                        ResolvedEdge(
+                            source_file=posix_file,
+                            source_name=src_qn,
+                            source_line=call_obj.line,
+                            target_file=match_file,
+                            target_name=match_qn,
+                            edge_type="call",
+                            confidence="name-match-only",
+                            snippet=call_obj.snippet,
+                        )
+                    )
+                return
+
+            edges.append(
+                ResolvedEdge(
+                    source_file=posix_file,
+                    source_name=src_qn,
+                    source_line=call_obj.line,
+                    target_file=resolved[1],
+                    target_name=resolved[0],
+                    edge_type="call",
+                    confidence=resolved[2],
+                    snippet=call_obj.snippet,
+                )
+            )
+            if resolved[0] in class_bases:
+                init_target = _resolve_method_on_class(
+                    resolved[0],
+                    "__init__",
+                    class_bases,
+                    import_map,
+                    class_files,
+                    qualified_index,
+                    reexport_aliases,
+                    module_index,
+                )
+                if init_target is not None:
+                    edges.append(
+                        ResolvedEdge(
+                            source_file=posix_file,
+                            source_name=src_qn,
+                            source_line=call_obj.line,
+                            target_file=init_target[1],
+                            target_name=init_target[0],
+                            edge_type="call",
+                            confidence=resolved[2] if init_target[2] == "direct" else init_target[2],
+                            snippet=call_obj.snippet,
+                        )
+                    )
+
         # 1. Import edges (from module node to imported symbol/module)
         for imp in facts.imports:
             for imported_name, alias in imp.names:
@@ -347,14 +507,29 @@ def resolve_references(
 
         # 4. Call sites (including decorator calls)
         for call in facts.calls:
-            source_qn = (
-                f"{module_prefix}.{call.enclosing_function}"
-                if call.enclosing_function
-                else module_prefix
-            )
             raw = call.raw_name
 
-            # 4a. self.method()
+            # 4a. super().method() and self.method()
+            if raw.startswith("super()."):
+                method_name = raw[8:]
+                class_qn = _enclosing_class_qname(call.enclosing_function, facts, module_prefix)
+                resolved = (
+                    _resolve_super_call(
+                        class_qn,
+                        method_name,
+                        class_bases,
+                        import_map,
+                        class_files,
+                        qualified_index,
+                        reexport_aliases,
+                        module_index,
+                    )
+                    if class_qn
+                    else None
+                )
+                emit_call(resolved, method_name, call)
+                continue
+
             if raw.startswith("self."):
                 method_name = raw[5:]
                 class_qn = _enclosing_class_qname(call.enclosing_function, facts, module_prefix)
@@ -372,33 +547,7 @@ def resolve_references(
                     if class_qn
                     else None
                 )
-                if resolved is not None:
-                    edges.append(
-                        ResolvedEdge(
-                            source_file=posix_file,
-                            source_name=source_qn,
-                            source_line=call.line,
-                            target_file=resolved[1],
-                            target_name=resolved[0],
-                            edge_type="call",
-                            confidence=resolved[2],
-                            snippet=call.snippet,
-                        )
-                    )
-                else:
-                    for match_qn, match_file in bare_index.get(method_name, []):
-                        edges.append(
-                            ResolvedEdge(
-                                source_file=posix_file,
-                                source_name=source_qn,
-                                source_line=call.line,
-                                target_file=match_file,
-                                target_name=match_qn,
-                                edge_type="call",
-                                confidence="name-match-only",
-                                snippet=call.snippet,
-                            )
-                        )
+                emit_call(resolved, method_name, call)
                 continue
 
             # 4b. Dotted call: obj.method() or mod.func()
@@ -433,35 +582,7 @@ def resolve_references(
                                 reexport_aliases,
                                 module_index,
                             )
-
-                if resolved is not None:
-                    edges.append(
-                        ResolvedEdge(
-                            source_file=posix_file,
-                            source_name=source_qn,
-                            source_line=call.line,
-                            target_file=resolved[1],
-                            target_name=resolved[0],
-                            edge_type="call",
-                            confidence=resolved[2],
-                            snippet=call.snippet,
-                        )
-                    )
-                else:
-                    attr_name = raw.rsplit(".", 1)[-1]
-                    for match_qn, match_file in bare_index.get(attr_name, []):
-                        edges.append(
-                            ResolvedEdge(
-                                source_file=posix_file,
-                                source_name=source_qn,
-                                source_line=call.line,
-                                target_file=match_file,
-                                target_name=match_qn,
-                                edge_type="call",
-                                confidence="name-match-only",
-                                snippet=call.snippet,
-                            )
-                        )
+                emit_call(resolved, raw.rsplit(".", 1)[-1], call)
                 continue
 
             # 4c. Simple bare call
@@ -473,33 +594,8 @@ def resolve_references(
                 module_index,
                 module_prefix,
             )
-            if resolved is not None:
-                edges.append(
-                    ResolvedEdge(
-                        source_file=posix_file,
-                        source_name=source_qn,
-                        source_line=call.line,
-                        target_file=resolved[1],
-                        target_name=resolved[0],
-                        edge_type="call",
-                        confidence=resolved[2],
-                        snippet=call.snippet,
-                    )
-                )
-            else:
-                for match_qn, match_file in bare_index.get(raw, []):
-                    edges.append(
-                        ResolvedEdge(
-                            source_file=posix_file,
-                            source_name=source_qn,
-                            source_line=call.line,
-                            target_file=match_file,
-                            target_name=match_qn,
-                            edge_type="call",
-                            confidence="name-match-only",
-                            snippet=call.snippet,
-                        )
-                    )
+            if resolved is not None or raw not in _BUILTIN_NAMES:
+                emit_call(resolved, raw, call)
 
         # 5. Dotted string literal refs (e.g. mock.patch("pkg.mod.func")) -> name-match-only
         for str_val, str_line, enclosing in facts.string_refs:
