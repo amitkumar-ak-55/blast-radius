@@ -41,8 +41,9 @@ from blastradius.cache import (
     save_cache,
 )
 from blastradius.graph import BlastGraph, build_graph
-from blastradius.indexer import FileFacts, iter_python_files, parse_file, posix_rel
+from blastradius.indexer import FileFacts, iter_source_files, parse_file, posix_rel
 from blastradius.resolver import resolve_references
+from blastradius.trace_error import trace_error_result
 
 logger = logging.getLogger("blastradius")
 mcp = MCPServer("BlastRadius")
@@ -184,10 +185,10 @@ async def _extract_mcp_roots(ctx: Any | None) -> list[Path]:
 
 
 def _collect_current_hashes(repo_root: Path) -> tuple[dict[str, str], dict[str, Path]]:
-    """Return ({posix_rel: sha256}, {posix_rel: Path}) for all indexable .py files."""
+    """Return ({posix_rel: sha256}, {posix_rel: Path}) for all indexable source files."""
     hashes: dict[str, str] = {}
     paths: dict[str, Path] = {}
-    for fpath in iter_python_files(repo_root):
+    for fpath in iter_source_files(repo_root):
         rel = posix_rel(fpath, repo_root)
         try:
             hashes[rel] = compute_file_hash(fpath)
@@ -370,6 +371,35 @@ def run_get_type_definition(
     return canonicalize_dict(result)
 
 
+def run_trace_error(
+    traceback_text: str,
+    repo_path: str | None = None,
+    cap: int = DEFAULT_CAP,
+    mcp_roots: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Synchronous implementation of ``trace_error``."""
+    try:
+        repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
+        graph, graph_warnings = ensure_graph(repo_root)
+        result = trace_error_result(traceback_text, graph, repo_root=repo_root, cap=cap)
+    except (ValueError, OSError) as exc:
+        return canonicalize_dict({
+            "callers": [],
+            "error": str(exc),
+            "external_frames": 0,
+            "frames": [],
+            "in_repo_frames": 0,
+            "test_files": [],
+            "total_callers": 0,
+            "total_frames": 0,
+            "truncated": False,
+        })
+    merged_warnings = list(graph_warnings) + list(result.get("warnings", []))
+    if merged_warnings:
+        result["warnings"] = merged_warnings
+    return canonicalize_dict(result)
+
+
 @mcp.tool(annotations=_READ_ONLY_TOOL)
 async def get_symbol_callers(
     symbol_name: str,
@@ -377,7 +407,7 @@ async def get_symbol_callers(
     repo_path: str | None = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """Return every static call site for a Python symbol across the repository."""
+    """Return every static call site for a symbol across the repository."""
     roots = await _extract_mcp_roots(ctx) if repo_path is None else []
     return run_get_symbol_callers(
         symbol_name=symbol_name,
@@ -414,6 +444,21 @@ async def get_type_definition(
     roots = await _extract_mcp_roots(ctx) if repo_path is None else []
     return run_get_type_definition(
         symbol=symbol,
+        repo_path=repo_path,
+        mcp_roots=roots,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def trace_error(
+    traceback_text: str,
+    repo_path: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Map a pasted stack trace to in-repo definitions, direct callers, and tests."""
+    roots = await _extract_mcp_roots(ctx) if repo_path is None else []
+    return run_trace_error(
+        traceback_text=traceback_text,
         repo_path=repo_path,
         mcp_roots=roots,
     )

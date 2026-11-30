@@ -73,12 +73,17 @@ class TestFileInfo:
 
 
 def is_test_file(posix_path: str) -> bool:
-    """Return True if a POSIX relative path follows Python test file conventions."""
+    """Return True if a POSIX relative path follows Python or TS/JS test conventions."""
     parts = posix_path.split("/")
     filename = parts[-1]
-    if any(seg in ("tests", "test", "testing") for seg in parts[:-1]):
+    if any(seg in ("tests", "test", "testing", "__tests__") for seg in parts[:-1]):
         return True
-    return filename.startswith("test_") or filename.endswith("_test.py")
+    return (
+        filename.startswith("test_")
+        or filename.endswith("_test.py")
+        or ".test." in filename
+        or ".spec." in filename
+    )
 
 
 def _worst_confidence(a: str, b: str) -> str:
@@ -182,7 +187,11 @@ class BlastGraph:
             return []
 
         node_kind = self._graph.nodes[symbol].get("kind", "")
-        allowed_types = {"call", "type_ref", "inheritance"} if node_kind == "class" else {"call"}
+        allowed_types = (
+            {"call", "type_ref", "inheritance"}
+            if node_kind in ("class", "interface", "type")
+            else {"call"}
+        )
 
         raw_callers: list[tuple[str, CallerInfo]] = []
         for pred, attrs in self._iter_incoming_edges(symbol):

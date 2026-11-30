@@ -91,7 +91,12 @@ def _verify_stdio_mcp(repo_root: Path, sample_repo: Path) -> bool:
         t["name"]
         for t in responses.get(2, {}).get("result", {}).get("tools", [])
     }
-    expected_tools = {"get_symbol_callers", "get_blast_radius", "get_type_definition"}
+    expected_tools = {
+        "get_symbol_callers",
+        "get_blast_radius",
+        "get_type_definition",
+        "trace_error",
+    }
     if not expected_tools.issubset(tools):
         print(f"ERROR: stdio tools/list missing {expected_tools - tools}", file=sys.stderr)
         return False
@@ -141,7 +146,12 @@ def main() -> int:
         tool_names = set(mcp._tool_manager._tools.keys())
     else:
         tool_names = set()
-    expected_tools = {"get_symbol_callers", "get_blast_radius", "get_type_definition"}
+    expected_tools = {
+        "get_symbol_callers",
+        "get_blast_radius",
+        "get_type_definition",
+        "trace_error",
+    }
     if tool_names and not expected_tools.issubset(tool_names):
         print(f"ERROR: missing MCP tools: {expected_tools - tool_names}", file=sys.stderr)
         return 1

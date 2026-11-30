@@ -1,0 +1,11 @@
+{
+  // TypeScript configuration with baseUrl and @/* alias
+  "compilerOptions": {
+    "target": "ES2022",
+    "jsx": "react-jsx",
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["src/*"],
+    },
+  },
+}

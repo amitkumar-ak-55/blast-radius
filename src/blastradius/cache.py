@@ -22,7 +22,7 @@ from blastradius.indexer import (
 
 _CACHE_DIR_NAME = ".blastradius"
 _CACHE_FILE_NAME = "cache.json"
-_CACHE_VERSION = 2
+_CACHE_VERSION = 3
 _GITIGNORE_CONTENT = "*\n"
 
 
@@ -132,6 +132,7 @@ def deserialize_file_facts(data: dict[str, Any]) -> FileFacts:
     """Deserialize a dict back to a FileFacts instance."""
     return FileFacts(
         file=str(data["file"]),
+        language=str(data.get("language", "python")),
         line_count=int(data.get("line_count", 0)),
         definitions=[Definition(**d) for d in data.get("definitions", [])],
         imports=[
@@ -153,6 +154,21 @@ def deserialize_file_facts(data: dict[str, Any]) -> FileFacts:
         string_refs=[
             (str(s[0]), int(s[1]), str(s[2]))
             for s in data.get("string_refs", [])
+        ],
+        exported_names=[str(e) for e in data.get("exported_names", [])],
+        default_export=str(data.get("default_export", "")),
+        reexports=[
+            ImportInfo(
+                module=str(i["module"]),
+                names=[
+                    (str(n[0]), None if n[1] is None else str(n[1]))
+                    for n in i["names"]
+                ],
+                file=str(i["file"]),
+                line=int(i["line"]),
+                is_from=bool(i["is_from"]),
+            )
+            for i in data.get("reexports", [])
         ],
         warnings=[str(w) for w in data.get("warnings", [])],
     )

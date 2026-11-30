@@ -13,14 +13,15 @@ EVALS_DIR = ROOT / "evals"
 def test_trigger_eval_counts_and_balance() -> None:
     """Verify trigger evals include balanced positive and negative near-misses."""
     data = json.loads((EVALS_DIR / "trigger-evals" / "cases.json").read_text(encoding="utf-8"))
-    assert len(data["positive"]) == 10
-    assert len(data["negative"]) == 10
+    assert len(data["positive"]) >= 12
+    assert len(data["negative"]) >= 12
+    assert len(data["positive"]) == len(data["negative"])
 
 
 def test_all_task_eval_graders_pass() -> None:
-    """Run every task eval grader against tests/fixtures/mini_repo."""
+    """Run every task eval grader against fixture repositories."""
     graders = sorted(EVALS_DIR.glob("*/graders/grade.py"))
-    assert len(graders) == 5
+    assert len(graders) >= 6
     for grader_path in graders:
         case_name = grader_path.parent.parent.name
         assert (grader_path.parent.parent / "prompt.md").is_file()

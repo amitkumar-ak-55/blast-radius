@@ -8,6 +8,9 @@ BlastRadius lists everything statically visible in the repo. It cannot see:
 - **Decorators that change signatures:** Decorators that wrap a function and change its parameter list.
 - **Monkeypatching:** Runtime replacement of functions or methods.
 - **Pytest fixture injection:** Fixtures injected by parameter name, not by import.
-- **Cross-package resolution:** Symbols from installed third-party packages outside the repo.
+- **Dynamic TS/JS imports & reflection:** `import(expr)`, computed property calls (`obj[key]()`), or runtime `Proxy` handlers.
+- **Minified or unmapped stack traces:** `trace_error` requires source-mapped file paths (`webpack://`, Vite `/src/...`, or repository file paths); bundled production line numbers without source paths cannot be mapped accurately.
+- **Untyped JS objects:** Unannotated object/method calls in JS or `any`-typed TS appear as `name-match-only` candidates rather than confirmed edges.
+- **Cross-package resolution:** Symbols from installed third-party packages (`site-packages`, `node_modules`) outside the repo.
 
 The completeness guarantee is: nothing that is statically visible in the repo's source files is missing from the results. Results tagged `name-match-only` are candidates that share a name with the target symbol but could not be confirmed through import or call resolution.

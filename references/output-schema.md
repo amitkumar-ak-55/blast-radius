@@ -112,6 +112,60 @@ Note: `enclosing_function` is `null` for module-level references (such as decora
 }
 ```
 
+## `trace_error`
+
+```json
+{
+  "callers": [
+    {
+      "confidence": "direct",
+      "definition": "src.components.UserCard.UserCard",
+      "enclosing_function": "ProfilePage",
+      "file": "src/pages/ProfilePage.tsx",
+      "line": 14,
+      "snippet": "  return <UserCard user={user} />;"
+    }
+  ],
+  "external_frames": 2,
+  "frames": [
+    {
+      "column": 12,
+      "direct_callers": [
+        {
+          "confidence": "direct",
+          "definition": "src.components.UserCard.UserCard",
+          "enclosing_function": "ProfilePage",
+          "file": "src/pages/ProfilePage.tsx",
+          "line": 14,
+          "snippet": "  return <UserCard user={user} />;"
+        }
+      ],
+      "enclosing_function": "UserCard",
+      "file": "src/components/UserCard.tsx",
+      "frame_index": 0,
+      "frame_symbol": "UserCard",
+      "line": 9,
+      "qualified_name": "src.components.UserCard.UserCard"
+    }
+  ],
+  "in_repo_frames": 1,
+  "test_files": [
+    {
+      "confidence": "direct",
+      "file": "src/components/UserCard.test.tsx",
+      "references": ["UserCard"]
+    }
+  ],
+  "total_callers": 1,
+  "total_frames": 3,
+  "truncated": false
+}
+```
+
+Notes:
+- External frames (`node_modules`, stdlib, `<anonymous>`, or paths outside `repo_root`) are counted in `external_frames` and never read or exposed as host paths.
+- `column` is omitted when the stack frame has no column number (for example, Python tracebacks).
+
 ## Confidence levels
 
 Results are sorted by confidence (`direct` -> `via-import` -> `name-match-only`), then file path, then line number, **before** truncation:

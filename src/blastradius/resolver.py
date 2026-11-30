@@ -3,13 +3,48 @@
 from __future__ import annotations
 
 import builtins
+import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
-from blastradius.indexer import module_path_for_file
+from blastradius.indexer import TS_EXTENSIONS, module_path_for_file
 
 _BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins))
+_JS_BUILTIN_NAMES: frozenset[str] = frozenset({
+    "Array",
+    "BigInt",
+    "Boolean",
+    "Date",
+    "Error",
+    "JSON",
+    "Map",
+    "Math",
+    "Number",
+    "Object",
+    "Promise",
+    "RegExp",
+    "Set",
+    "String",
+    "Symbol",
+    "URL",
+    "URLSearchParams",
+    "clearInterval",
+    "clearTimeout",
+    "console",
+    "decodeURIComponent",
+    "encodeURIComponent",
+    "fetch",
+    "isFinite",
+    "isNaN",
+    "parseFloat",
+    "parseInt",
+    "require",
+    "setInterval",
+    "setTimeout",
+})
+_TS_PROBE_EXTS: tuple[str, ...] = (".ts", ".tsx", ".js", ".jsx", ".d.ts")
 
 if TYPE_CHECKING:
     from blastradius.indexer import CallSite, FileFacts
@@ -78,7 +113,11 @@ def _build_indexes(
     for posix_file, facts in sorted(file_facts.items()):
         mod_path = module_path_for_file(posix_file)
         module_index[mod_path] = posix_file
-        strip_src = not has_src_pkg and posix_file.startswith("src/")
+        strip_src = (
+            facts.language == "python"
+            and not has_src_pkg
+            and posix_file.startswith("src/")
+        )
         if strip_src and mod_path.startswith("src."):
             module_index.setdefault(mod_path[4:], posix_file)
 
@@ -117,25 +156,330 @@ def _module_export_names(
     return exports
 
 
+def _strip_jsonc(raw: str) -> str:
+    """Strip // line comments, /* block comments */, and trailing commas from JSONC."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    in_str = False
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            i += 2
+            while i < n and raw[i] not in ("\r", "\n"):
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+
+    # Remove trailing commas before closing brackets/braces outside strings.
+    cleaned: list[str] = []
+    text = "".join(out)
+    in_str = False
+    m = len(text)
+    j = 0
+    while j < m:
+        ch = text[j]
+        if in_str:
+            cleaned.append(ch)
+            if ch == "\\" and j + 1 < m:
+                cleaned.append(text[j + 1])
+                j += 2
+                continue
+            if ch == '"':
+                in_str = False
+            j += 1
+            continue
+        if ch == '"':
+            in_str = True
+            cleaned.append(ch)
+            j += 1
+            continue
+        if ch == ",":
+            k = j + 1
+            while k < m and text[k] in " \t\r\n":
+                k += 1
+            if k < m and text[k] in ("}", "]"):
+                j += 1
+                continue
+        cleaned.append(ch)
+        j += 1
+    return "".join(cleaned)
+
+
+def _norm_posix_rel(base_dir: PurePosixPath, rel_spec: str) -> str | None:
+    """Resolve a POSIX relative specifier without escaping repo_root."""
+    parts = [p for p in base_dir.parts if p not in ("", ".")]
+    for seg in rel_spec.replace("\\", "/").split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(seg)
+    return "/".join(parts) if parts else None
+
+
+def _load_ts_path_config(repo_root: Path | None) -> tuple[str, dict[str, list[str]]]:
+    """Load baseUrl and paths from tsconfig.json/jsconfig.json inside repo_root."""
+    if repo_root is None:
+        return "", {}
+    root_resolved = repo_root.resolve()
+    for cfg_name in ("tsconfig.json", "jsconfig.json"):
+        cfg_path = root_resolved / cfg_name
+        if not cfg_path.is_file():
+            continue
+        try:
+            resolved_cfg = cfg_path.resolve()
+            if not resolved_cfg.is_relative_to(root_resolved):
+                continue
+            data = json.loads(_strip_jsonc(resolved_cfg.read_text(encoding="utf-8-sig")))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            print(
+                f"[blastradius] warning: cannot parse {cfg_name}: {exc}",
+                file=sys.stderr,
+            )
+            return "", {}
+        if not isinstance(data, dict):
+            return "", {}
+        opts = data.get("compilerOptions")
+        if not isinstance(opts, dict):
+            return "", {}
+        raw_base = str(opts.get("baseUrl", "")).strip().replace("\\", "/").strip("/")
+        if raw_base == ".":
+            raw_base = ""
+        raw_paths = opts.get("paths")
+        paths: dict[str, list[str]] = {}
+        if isinstance(raw_paths, dict):
+            for pat, targets in raw_paths.items():
+                if isinstance(pat, str) and isinstance(targets, list):
+                    paths[pat] = [str(t) for t in targets if isinstance(t, str)]
+        return raw_base, paths
+    return "", {}
+
+
+def _probe_ts_candidate(candidate: str, file_facts: dict[str, FileFacts]) -> str | None:
+    """Probe exact, extension, .js->.ts ESM alias, and index barrel candidates."""
+    norm = candidate.strip("/")
+    if not norm:
+        return None
+    if norm in file_facts:
+        return norm
+    for ext in _TS_PROBE_EXTS:
+        if f"{norm}{ext}" in file_facts:
+            return f"{norm}{ext}"
+    # Handle TypeScript NodeNext/ESM `.js` specifiers resolving to `.ts`/`.tsx`.
+    if norm.endswith((".js", ".jsx")):
+        stem = norm.rsplit(".", 1)[0]
+        for ts_ext in (".ts", ".tsx"):
+            if f"{stem}{ts_ext}" in file_facts:
+                return f"{stem}{ts_ext}"
+    for idx_ext in (".ts", ".tsx", ".js", ".jsx"):
+        idx_cand = f"{norm}/index{idx_ext}"
+        if idx_cand in file_facts:
+            return idx_cand
+    return None
+
+
+def _resolve_ts_module_file(
+    from_file: str,
+    specifier: str,
+    file_facts: dict[str, FileFacts],
+    ts_base_url: str,
+    ts_paths: dict[str, list[str]],
+) -> str | None:
+    """Resolve a TS/JS import specifier to a repository file path if statically known."""
+    spec = specifier.strip().replace("\\", "/")
+    if not spec:
+        return None
+
+    candidates: list[str] = []
+    if spec.startswith("."):
+        joined = _norm_posix_rel(PurePosixPath(from_file).parent, spec)
+        if joined is not None:
+            candidates.append(joined)
+    else:
+        for pat, targets in ts_paths.items():
+            if "*" in pat:
+                prefix, suffix = pat.split("*", 1)
+                if spec.startswith(prefix) and spec.endswith(suffix):
+                    wildcard = spec[len(prefix) : len(spec) - len(suffix) if suffix else None]
+                    for tgt in targets:
+                        mapped = tgt.replace("*", wildcard)
+                        if ts_base_url:
+                            mapped = f"{ts_base_url}/{mapped.lstrip('./')}"
+                        norm_m = _norm_posix_rel(PurePosixPath("."), mapped)
+                        if norm_m is not None:
+                            candidates.append(norm_m)
+            elif spec == pat:
+                for tgt in targets:
+                    mapped = f"{ts_base_url}/{tgt.lstrip('./')}" if ts_base_url else tgt
+                    norm_m = _norm_posix_rel(PurePosixPath("."), mapped)
+                    if norm_m is not None:
+                        candidates.append(norm_m)
+        if ts_base_url:
+            norm_b = _norm_posix_rel(PurePosixPath(ts_base_url), spec)
+            if norm_b is not None:
+                candidates.append(norm_b)
+
+    for cand in candidates:
+        hit = _probe_ts_candidate(cand, file_facts)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _init_ts_exports(
+    file_facts: dict[str, FileFacts],
+) -> dict[str, dict[str, tuple[str, str]]]:
+    """Seed initial exported symbol maps for TS/JS files from definitions."""
+    ts_exports: dict[str, dict[str, tuple[str, str]]] = {}
+    for posix_file, facts in file_facts.items():
+        if facts.language != "typescript":
+            continue
+        mod_prefix = module_path_for_file(posix_file)
+        exp_map: dict[str, tuple[str, str]] = {}
+        top_defs = {
+            defn.name: (defn.qualified_name, defn.file)
+            for defn in facts.definitions
+            if defn.qualified_name == f"{mod_prefix}.{defn.name}"
+        }
+        exported_set = set(facts.exported_names)
+        for name, entry in top_defs.items():
+            if not exported_set or name in exported_set:
+                exp_map[name] = entry
+        if facts.default_export:
+            if facts.default_export in top_defs:
+                exp_map["default"] = top_defs[facts.default_export]
+            elif facts.default_export == "default" and "default" in top_defs:
+                exp_map["default"] = top_defs["default"]
+        ts_exports[posix_file] = exp_map
+    return ts_exports
+
+
 def _build_import_map(
     file_facts: dict[str, FileFacts],
     module_index: dict[str, str],
     qualified_index: dict[str, list[tuple[str, str]]],
+    repo_root: Path | None = None,
 ) -> tuple[dict[str, dict[str, tuple[str, str]]], dict[str, str]]:
-    """Resolve per-file imports iteratively to handle multi-hop __init__.py and ``*`` re-exports.
+    """Resolve Python and TS/JS imports & re-exports iteratively across files.
 
     Returns ``(import_map, reexport_aliases)``.
     """
     import_map: dict[str, dict[str, tuple[str, str]]] = {f: {} for f in file_facts}
     reexport_aliases: dict[str, str] = {}
     has_src_pkg = "src/__init__.py" in file_facts
+    ts_base_url, ts_paths = _load_ts_path_config(repo_root)
+    ts_exports = _init_ts_exports(file_facts)
 
-    # Iteratively resolve so chained __init__.py and star re-exports converge cleanly.
+    # Iteratively resolve so chained __init__.py and barrel index.ts re-exports converge cleanly.
     for _ in range(5):
         changed = False
         for posix_file, facts in sorted(file_facts.items()):
             file_map = import_map[posix_file]
             mod_prefix = module_path_for_file(posix_file)
+
+            if facts.language == "typescript":
+                exp_map = ts_exports.setdefault(posix_file, {})
+                # Resolve `export default Identifier;` when identifier was imported
+                if facts.default_export and "default" not in exp_map:
+                    if facts.default_export in file_map:
+                        exp_map["default"] = file_map[facts.default_export]
+                        changed = True
+
+                # Resolve barrel re-exports (`export { x } from ...`, `export * from ...`)
+                for reexp in facts.reexports:
+                    target_file = _resolve_ts_module_file(
+                        posix_file, reexp.module, file_facts, ts_base_url, ts_paths
+                    )
+                    if target_file is None:
+                        continue
+                    target_mod = module_path_for_file(target_file)
+                    target_exps = ts_exports.get(target_file, {})
+                    for orig_name, alias in reexp.names:
+                        if orig_name == "*":
+                            if alias is not None:
+                                if alias not in exp_map:
+                                    exp_map[alias] = (target_mod, target_file)
+                                    changed = True
+                                continue
+                            for k, v in target_exps.items():
+                                if k != "default" and k not in exp_map:
+                                    exp_map[k] = v
+                                    alias_qn = f"{mod_prefix}.{k}"
+                                    if v[0] != alias_qn:
+                                        reexport_aliases[alias_qn] = v[0]
+                                    changed = True
+                            continue
+                        exp_name = alias or orig_name
+                        if exp_name in exp_map:
+                            continue
+                        resolved_entry = target_exps.get(orig_name)
+                        cand_qn = f"{target_mod}.{orig_name}"
+                        if resolved_entry is None and cand_qn in qualified_index:
+                            resolved_entry = qualified_index[cand_qn][0]
+                        if resolved_entry is not None:
+                            exp_map[exp_name] = resolved_entry
+                            alias_qn = f"{mod_prefix}.{exp_name}"
+                            if resolved_entry[0] != alias_qn:
+                                reexport_aliases[alias_qn] = resolved_entry[0]
+                            changed = True
+
+                # Resolve ES/CommonJS imports
+                for imp in facts.imports:
+                    target_file = _resolve_ts_module_file(
+                        posix_file, imp.module, file_facts, ts_base_url, ts_paths
+                    )
+                    if target_file is None:
+                        continue
+                    target_mod = module_path_for_file(target_file)
+                    target_exps = ts_exports.get(target_file, {})
+                    for imported_name, alias in imp.names:
+                        local_name = alias or imported_name
+                        if local_name in file_map:
+                            continue
+                        if imported_name == "*" and alias:
+                            file_map[alias] = (target_mod, target_file)
+                            changed = True
+                            continue
+                        resolved_entry = target_exps.get(imported_name)
+                        if (
+                            resolved_entry is None
+                            and imported_name != "default"
+                            and f"{target_mod}.{imported_name}" in qualified_index
+                        ):
+                            resolved_entry = qualified_index[f"{target_mod}.{imported_name}"][0]
+                        if resolved_entry is None and imported_name == "default":
+                            resolved_entry = (target_mod, target_file)
+                        if resolved_entry is not None:
+                            file_map[local_name] = resolved_entry
+                            changed = True
+                continue
+
             alt_mod_prefix = (
                 mod_prefix[4:]
                 if (
@@ -184,7 +528,7 @@ def _build_import_map(
                         continue
 
                     candidate_qn = f"{resolved_module}.{imported_name}"
-                    resolved_entry: tuple[str, str] | None = None
+                    resolved_entry = None
 
                     if candidate_qn in qualified_index:
                         resolved_entry = qualified_index[candidate_qn][0]
@@ -367,23 +711,26 @@ def resolve_references(
     repo_root: Path | None = None,
 ) -> ResolutionResult:
     """Resolve imports, calls, type annotations, and inheritance across a repo."""
-    del repo_root  # kept for signature clarity; all paths in FileFacts are relative POSIX
     edges: list[ResolvedEdge] = []
     module_index, qualified_index, bare_index = _build_indexes(file_facts)
-    import_map, reexport_aliases = _build_import_map(file_facts, module_index, qualified_index)
+    import_map, reexport_aliases = _build_import_map(
+        file_facts, module_index, qualified_index, repo_root=repo_root
+    )
+    ts_base_url, ts_paths = _load_ts_path_config(repo_root)
 
     # Pre-compute class metadata for inheritance and method lookup.
     class_bases: dict[str, list[str]] = {}
     class_files: dict[str, str] = {}
     for facts in (file_facts[k] for k in sorted(file_facts)):
         for defn in facts.definitions:
-            if defn.kind == "class":
+            if defn.kind in ("class", "interface"):
                 class_bases[defn.qualified_name] = defn.base_classes
                 class_files[defn.qualified_name] = defn.file
 
     for posix_file, facts in sorted(file_facts.items()):
         module_prefix = module_path_for_file(posix_file)
         file_imports = import_map.get(posix_file, {})
+        builtin_set = _JS_BUILTIN_NAMES if facts.language == "typescript" else _BUILTIN_NAMES
 
         def emit_call(
             resolved: tuple[str, str, str] | None,
@@ -427,9 +774,12 @@ def resolve_references(
                 )
             )
             if resolved[0] in class_bases:
+                ctor_name = (
+                    "constructor" if resolved[1].endswith(TS_EXTENSIONS) else "__init__"
+                )
                 init_target = _resolve_method_on_class(
                     resolved[0],
-                    "__init__",
+                    ctor_name,
                     class_bases,
                     import_map,
                     class_files,
@@ -452,8 +802,25 @@ def resolve_references(
                         )
                     )
 
-        # 1. Import edges (from module node to imported symbol/module)
+        # 1. Import and barrel re-export edges (from module node to imported symbol/module)
         for imp in facts.imports:
+            if not imp.names and facts.language == "typescript":
+                tgt_file = _resolve_ts_module_file(
+                    posix_file, imp.module, file_facts, ts_base_url, ts_paths
+                )
+                if tgt_file is not None:
+                    edges.append(
+                        ResolvedEdge(
+                            source_file=posix_file,
+                            source_name=module_prefix,
+                            source_line=imp.line,
+                            target_file=tgt_file,
+                            target_name=module_path_for_file(tgt_file),
+                            edge_type="import",
+                            confidence="direct",
+                        )
+                    )
+                continue
             for imported_name, alias in imp.names:
                 fallback_mod = imported_name if imp.is_from else imported_name.split(".")[0]
                 local_name = alias or fallback_mod
@@ -471,9 +838,46 @@ def resolve_references(
                         )
                     )
 
+        for reexp in facts.reexports:
+            tgt_file = _resolve_ts_module_file(
+                posix_file, reexp.module, file_facts, ts_base_url, ts_paths
+            )
+            if tgt_file is None:
+                continue
+            tgt_mod = module_path_for_file(tgt_file)
+            for orig_name, alias in reexp.names:
+                exp_key = alias or orig_name
+                if orig_name == "*":
+                    edges.append(
+                        ResolvedEdge(
+                            source_file=posix_file,
+                            source_name=module_prefix,
+                            source_line=reexp.line,
+                            target_file=tgt_file,
+                            target_name=tgt_mod,
+                            edge_type="import",
+                            confidence="direct",
+                        )
+                    )
+                else:
+                    alias_qn = f"{module_prefix}.{exp_key}"
+                    canonical = reexport_aliases.get(alias_qn, f"{tgt_mod}.{orig_name}")
+                    tgt_entry = qualified_index.get(canonical, [(canonical, tgt_file)])[0]
+                    edges.append(
+                        ResolvedEdge(
+                            source_file=posix_file,
+                            source_name=module_prefix,
+                            source_line=reexp.line,
+                            target_file=tgt_entry[1],
+                            target_name=tgt_entry[0],
+                            edge_type="import",
+                            confidence="direct",
+                        )
+                    )
+
         # 2. Inheritance edges & decorator dependency edges
         for defn in facts.definitions:
-            if defn.kind == "class":
+            if defn.kind in ("class", "interface"):
                 for base in defn.base_classes:
                     target = _resolve_symbol_ref(
                         base,
@@ -550,9 +954,9 @@ def resolve_references(
         for call in facts.calls:
             raw = call.raw_name
 
-            # 4a. super().method() and self.method()
-            if raw.startswith("super()."):
-                method_name = raw[8:]
+            # 4a. super().method(), super.method(), self.method(), and this.method()
+            if raw.startswith("super().") or raw.startswith("super."):
+                method_name = raw.split(".", 1)[1]
                 class_qn = _enclosing_class_qname(call.enclosing_function, facts, module_prefix)
                 resolved = (
                     _resolve_super_call(
@@ -571,8 +975,8 @@ def resolve_references(
                 emit_call(resolved, method_name, call)
                 continue
 
-            if raw.startswith("self."):
-                method_name = raw[5:]
+            if raw.startswith("self.") or raw.startswith("this."):
+                method_name = raw.split(".", 1)[1]
                 class_qn = _enclosing_class_qname(call.enclosing_function, facts, module_prefix)
                 resolved = (
                     _resolve_method_on_class(
@@ -635,7 +1039,7 @@ def resolve_references(
                 module_index,
                 module_prefix,
             )
-            if resolved is not None or raw not in _BUILTIN_NAMES:
+            if resolved is not None or raw not in builtin_set:
                 emit_call(resolved, raw, call)
 
         # 5. Dotted string literal refs (e.g. mock.patch("pkg.mod.func")) -> name-match-only

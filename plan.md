@@ -8,12 +8,11 @@ Published as an open-source GitHub repository ([`amitkumar-ak-55/blast-radius`](
 
 ## Current Status Snapshot
 
-- **Current version:** `0.1.0` (annotated tag `v0.1.0` pushed on `eb198af`)
-- **Completed:** Phases 0–4 + `AGENTS.md` hardening + 6-job GitHub Actions CI matrix + clean wheel build & isolated stdio CLI check + MCP `roots` client-capability guard + `v0.1.0` tag push
-- **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`43 passed, 3 skipped` — Windows symlink creation requires privilege; non-privileged symlink-guard tests pass), `ruff check`, `mypy src`, `evals/run_evals.py` (`5/5` task evals, `10+10` trigger cases), `scripts/install_check.py --stdio`, clean-venv wheel install (`blastradius_skill-0.1.0-py3-none-any.whl`), and `benchmarks/run.py --mode static --runs 3` (`18` tasks across `3` pinned repos)
-- **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on `8146fc4`, `02ca6c4`, and `eb198af` (`ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`)
-- **Immediate next step:** Create the GitHub Release for `v0.1.0` (plus optional PyPI publish), verify `.mcp.json` + `SKILL.md` in Claude Code / Cursor, and start Phase 6 user feedback (with `v0.1.1` live A/B benchmark once Codex quota resets)
-- **Next feature milestone (post-v0.1.0 feedback):** **v0.2** — TypeScript/TSX support via `tree-sitter` and `trace_error`
+- **Current version:** `0.2.0` on `main` (implementation & local checks passing; `v0.1.0` tagged at `eb198af`)
+- **Completed:** `v0.1.0` (Phases 0–4 + `AGENTS.md` hardening + 6-job CI matrix + clean wheel verification + `v0.1.0` tag) and **`v0.2` core implementation** (`tree-sitter` TypeScript/TSX/JS/JSX parser, `tsconfig.json` `baseUrl` + `paths` & barrel `index.ts` resolution, and `trace_error` stack-trace MCP tool)
+- **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`49 passed, 3 skipped` — Windows symlink creation requires privilege; non-privileged symlink-guard tests pass), `ruff check`, `mypy src` (`9` source files), `evals/run_evals.py` (`6/6` task evals, `12+12` trigger cases), `scripts/install_check.py --stdio`, and `benchmarks/run.py --mode static --runs 3` (`18` Python tasks across `3` pinned repos)
+- **Immediate next step:** Confirm green GitHub Actions CI across Linux/macOS/Windows for the `v0.2` commits, add a pinned TypeScript OSS repo benchmark suite (optional before `v0.2.0`), publish `v0.1.0`/`v0.2.0` GitHub Releases, and continue Phase 6 user feedback
+- **Next feature milestone (post-v0.2):** **v0.3** — Architecture views derived from the existing graph
 
 ---
 
@@ -189,10 +188,12 @@ blastradius/
 ├── src/blastradius/
 │   ├── __init__.py
 │   ├── server.py             # FastMCP stdio server, repo_root resolution, path containment
-│   ├── indexer.py            # repo walk/git ls-files, AST facts, guards (v0.2: parsers/)
-│   ├── resolver.py           # imports, re-exports, inheritance, overload & MRO resolution
+│   ├── indexer.py            # shared repo walk/git ls-files, Python ast facts, file guards
+│   ├── ts_parser.py          # tree-sitter TypeScript/TSX/JS/JSX parser
+│   ├── resolver.py           # Python + TS/JS imports, tsconfig paths, inheritance, MRO
 │   ├── graph.py              # NetworkX directed graph + reverse lookups
 │   ├── blast.py              # line-range mapping, reverse BFS, deterministic sort & cap
+│   ├── trace_error.py        # browser/Node/Python stack frame parser & caller mapper
 │   └── cache.py              # atomic SHA-256 cache under .blastradius/cache.json
 ├── references/
 │   ├── limitations.md        # static AST limitations & completeness guarantee
@@ -291,38 +292,37 @@ blastradius/
 
 ---
 
-### v0.2 Plan: TypeScript / TSX Support & `trace_error` (Scheduled Next Feature Milestone)
-
-> **Guardrail:** Per `AGENTS.md`, no TypeScript or `trace_error` code may be added to `src/blastradius/` until v0.1.0 exit criteria are met and v0.2 work explicitly begins.
+### v0.2 Plan: TypeScript / TSX Support & `trace_error` — CORE IMPLEMENTED
 
 #### Architecture Preparation (Minimal Refactor, Preserving v0.1 Contracts)
-- [ ] **Parser interface (`src/blastradius/parsers/`):** extract a language-neutral per-file fact schema (`FileFacts`) so `indexer.py` dispatches `.py` files to `python_parser.py` (stdlib `ast`) and `.ts`, `.tsx`, `.js`, `.jsx` files to `ts_parser.py` (`tree-sitter`).
-- [ ] **Dependency justification (`pyproject.toml`):** evaluate and pin `tree-sitter` + `tree-sitter-typescript` (provides TypeScript + TSX grammars; verify prebuilt wheels across Linux/macOS/Windows Python `3.10`–`3.13` and record rationale in the v0.2 PR per `AGENTS.md`).
-- [ ] **Cache compatibility:** add `schema_version` (`"2"`) to `.blastradius/cache.json` so existing v0.1 caches cleanly rebuild without errors.
+- [x] **Shared discovery & fact schema:** generalized `indexer.py` (`iter_source_files`, `read_source_file`, `FileFacts` with `language` and `reexports`) dispatching `.py` to Python `ast` and `.ts`/`.tsx`/`.js`/`.jsx` to `ts_parser.py` (`tree-sitter`).
+- [x] **Dependencies (`pyproject.toml`):** added `tree-sitter>=0.23` and `tree-sitter-typescript>=0.23` (TypeScript + TSX grammars with cross-platform wheels; version bumped to `0.2.0`).
+- [x] **Cache compatibility:** bumped `_CACHE_VERSION = 3` in `.blastradius/cache.json` (`cache.py`) so older v0.1 caches rebuild cleanly.
 
 #### v0.2 Phase A: TypeScript / TSX Indexing & Module Resolution
-- [ ] **Syntax extraction (`ts_parser.py`):**
-  - Definitions: functions, exported arrow/function-expression bindings (`const foo = (...) => ...`), classes, methods, interfaces/type aliases (`get_type_definition`), and React components.
-  - Line ranges: include leading decorators (`@Injectable()`) and export keywords (`export default`, `export async function`) so line-range edits map cleanly.
-  - References: call expressions (`foo()`, `this.bar()`, `obj.baz()`), `new ClassName()`, JSX component usages (`<Component />`), type references, and `extends`/`implements` heritage clauses.
-- [ ] **TS/JS module & path resolution (`ts_resolver.py`):**
-  - Relative ES imports (`./auth`, `../models/user`), extension omission (`.ts`, `.tsx`, `.js`, `.jsx`), and directory barrel `index.ts` / `index.tsx` re-exports (`export { x } from "./y"`, `export * from "./z"`).
-  - Read repo `tsconfig.json` / `jsconfig.json` safely inside `repo_root` containment to resolve `compilerOptions.baseUrl` and `compilerOptions.paths` (e.g., `@/* -> src/*`).
-  - Keep `node_modules` skipped and emit unresolved dynamic/ambient/external references only as `name-match-only` (when matching in-repo symbols) or exclude third-party-only identifiers.
-- [ ] **Invariants:** preserve `utf-8-sig` + CRLF/LF line numbering, `1 MB` size cap, `8 KB` NUL check, symlink containment, deterministic sorting, `50`-item truncation cap, and exact existing v0.1 Python tool behavior (`42+` v0.1 tests remain untouched/passing).
+- [x] **Syntax extraction (`ts_parser.py`):**
+  - Definitions: functions, arrow/function-expression bindings (`const foo = (...) => ...`), classes, methods, interfaces, type aliases, and React components.
+  - Line ranges: includes decorators (`@Injectable()`) and `export`/`export default` wrappers.
+  - References: call expressions (`foo()`, `this.bar()`, `super.baz()`, `obj.qux()`), `new ClassName()`, JSX component usages (`<Component />`), type annotations, `extends`/`implements`, and CommonJS `require(...)`.
+- [x] **TS/JS module & path resolution (`resolver.py`):**
+  - Relative ES imports, extension omission (`.ts`, `.tsx`, `.js`, `.jsx`, `.d.ts`), NodeNext `.js`->`.ts` aliasing, and directory barrel `index.ts` / `index.tsx` re-exports (`export { x } from "./y"`, `export * from "./z"`).
+  - Reads repo `tsconfig.json` / `jsconfig.json` (JSONC-safe, contained inside `repo_root`) for `compilerOptions.baseUrl` and `compilerOptions.paths` (`@/* -> src/*`).
+  - Skips `node_modules` and external JS/TS builtins cleanly while keeping unresolved repo-name candidates as `name-match-only`.
+- [x] **Invariants:** preserves `utf-8-sig` + CRLF/LF parity, `1 MB` size cap, `8 KB` NUL check, symlink containment, deterministic sorting, `50`-item truncation cap, and all v0.1 Python tests passing.
 
 #### v0.2 Phase B: `trace_error` MCP Tool
-- [ ] **New tool signature:** `trace_error(traceback_text: str, repo_path: str | None = None)` registered in `server.py` alongside the existing three tools.
-- [ ] **Stack frame parser:**
-  - Parse browser/V8/Chrome/React error stacks (`at fn (path:line:col)`, `at path:line:col`, bundled `webpack://` / Vite `/src/...` / `http://localhost:.../` URL prefixes), Node.js stacks, and Python tracebacks (`File "...", line N, in fn`).
-- [ ] **Safe path mapping & blast integration:**
-  - Normalize extracted frame paths relative to `repo_root` using strict containment (never read files outside `repo_root`; skip third-party/`node_modules`/stdlib frames as `external: true` summaries without failing the call).
-  - For each in-repo frame `(file, line)`, resolve the innermost enclosing definition, attach its direct callers (`direct` / `via-import` / `name-match-only`), and aggregate impacted `test_files` sorted deterministically before the `50`-item cap (`truncated: bool`).
-- [ ] **Schema & docs update (atomic with implementation):** document `trace_error` payload in `references/output-schema.md`, update `SKILL.md` triggers/instructions, and update `references/limitations.md` (source maps / minified stacks without source paths).
+- [x] **New tool signature:** `trace_error(traceback_text: str, repo_path: str | None = None)` registered in `server.py` alongside the existing three tools.
+- [x] **Stack frame parser (`trace_error.py`):**
+  - Parses V8/Chrome/React browser stacks (including `http(s)://`, `webpack://`, `webpack-internal://`, Vite `/@fs/` + `?t=` cache-busters), Firefox `fn@path:line:col`, Node.js, and Python tracebacks.
+- [x] **Safe path mapping & blast integration:**
+  - Normalizes extracted paths strictly inside `repo_root` via symlink containment (skips `node_modules`, stdlib, `<anonymous>`, and out-of-repo paths cleanly in `external_frames`, emitting zero host paths).
+  - Resolves each in-repo frame `(file, line)` to its innermost enclosing definition, attaches direct callers, and aggregates affected `test_files` sorted deterministically before the `50`-item cap (`truncated: bool`).
+- [x] **Schema & docs update (atomic with implementation):** documented `trace_error` payload in `references/output-schema.md`, updated `SKILL.md`, `README.md`, `references/limitations.md`, and `scripts/install_check.py`.
 
 #### v0.2 Phase C: Verification & Benchmarks
-- [ ] Add `tests/fixtures/mini_ts_repo/` (React/TS components, barrel `index.ts`, `tsconfig.json` `@/` paths, `.test.ts`/`.spec.tsx`, and browser/Python stack fixtures) + `expected_outputs_ts.json`.
-- [ ] Add cross-language monorepo tests, error-trace containment tests, CRLF/BOM TS tests, updated `evals/trigger-evals/cases.json` + TS/`trace_error` task evals, and a pinned TypeScript OSS repo benchmark suite before tagging `v0.2.0`.
+- [x] Added `tests/fixtures/mini_ts_repo/` (React/TS components, barrel `index.ts`, `tsconfig.json` `@/` paths, `.test.ts`/`.test.tsx`) + `expected_outputs_ts.json` and `tests/test_ts_and_trace_error.py`.
+- [x] Added mixed Python+TS monorepo tests, error-trace containment tests, CRLF/BOM TS tests, `12+12` trigger eval cases in `evals/trigger-evals/cases.json`, and `evals/trace-error-user-card/` (`6/6` task evals passing).
+- [ ] Confirm green GitHub Actions CI across Linux/macOS/Windows on v0.2 commits, add a pinned TypeScript OSS repo benchmark suite under `benchmarks/`, and tag `v0.2.0`.
 
 ---
 

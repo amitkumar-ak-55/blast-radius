@@ -11,6 +11,10 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+PYTHON_EXTENSIONS: tuple[str, ...] = (".py",)
+TS_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".js", ".jsx")
+SUPPORTED_EXTENSIONS: tuple[str, ...] = PYTHON_EXTENSIONS + TS_EXTENSIONS
+
 # Directories to always skip during indexing.
 SKIP_DIRS: frozenset[str] = frozenset({
     ".git", ".hg", ".svn", ".venv", "venv", "env",
@@ -87,7 +91,7 @@ class Assignment:
 
 @dataclass
 class FileFacts:
-    """All facts extracted from a single Python file."""
+    """All facts extracted from a single source file."""
 
     file: str
     line_count: int = 0
@@ -98,6 +102,10 @@ class FileFacts:
     assignments: list[Assignment] = field(default_factory=list)
     string_refs: list[tuple[str, int, str]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    language: str = "python"
+    exported_names: list[str] = field(default_factory=list)
+    default_export: str = ""
+    reexports: list[ImportInfo] = field(default_factory=list)
 
 
 def posix_rel(path: Path, root: Path) -> str:
@@ -105,13 +113,30 @@ def posix_rel(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
+def language_for_file(posix_file: str) -> str:
+    """Return the logical language identifier for a source file."""
+    return "typescript" if posix_file.endswith(TS_EXTENSIONS) else "python"
+
+
 def module_path_for_file(posix_file: str) -> str:
     """Convert a POSIX relative file path to a dotted module path."""
-    p = posix_file.removesuffix(".py")
-    if p.endswith("/__init__"):
-        p = p[: -len("/__init__")]
-    elif p == "__init__":
-        return "__init__"
+    if posix_file.endswith(".py"):
+        p = posix_file.removesuffix(".py")
+        if p.endswith("/__init__"):
+            p = p[: -len("/__init__")]
+        elif p == "__init__":
+            return "__init__"
+        return p.replace("/", ".")
+
+    p = posix_file
+    for ext in (".d.ts", *TS_EXTENSIONS):
+        if p.endswith(ext):
+            p = p[: -len(ext)]
+            break
+    if p.endswith("/index"):
+        p = p[: -len("/index")]
+    elif p == "index":
+        return "index"
     return p.replace("/", ".")
 
 
@@ -180,8 +205,10 @@ def _pure_name(rel_posix: str) -> str:
     return rel_posix if idx == -1 else rel_posix[idx + 1 :]
 
 
-def _iter_python_files_git(repo_root: Path) -> list[Path] | None:
-    """List non-ignored Python files via ``git ls-files`` when in a git repository."""
+def _iter_files_git(
+    repo_root: Path, extensions: tuple[str, ...]
+) -> list[Path] | None:
+    """List non-ignored source files via ``git ls-files`` when in a git repository."""
     dot_git = repo_root / ".git"
     if not (dot_git.is_file() or (dot_git / "HEAD").is_file()):
         return None
@@ -232,7 +259,7 @@ def _iter_python_files_git(repo_root: Path) -> list[Path] | None:
                 file=sys.stderr,
             )
             continue
-        if not rel_posix.endswith(".py"):
+        if not rel_posix.endswith(extensions):
             continue
         parts = rel_posix.split("/")
         if any(should_skip_dir(seg) for seg in parts[:-1]):
@@ -260,7 +287,7 @@ def _iter_python_files_git(repo_root: Path) -> list[Path] | None:
     return sorted(files, key=lambda p: posix_rel(p, repo_root))
 
 
-def _iter_python_files_walk(repo_root: Path) -> list[Path]:
+def _iter_files_walk(repo_root: Path, extensions: tuple[str, ...]) -> list[Path]:
     """Walk repo_root directly with a documented fallback subset of .gitignore rules."""
     rules = _load_gitignore_rules(repo_root)
     files: list[Path] = []
@@ -295,7 +322,7 @@ def _iter_python_files_walk(repo_root: Path) -> list[Path]:
         dirnames[:] = kept_dirs
 
         for fname in sorted(filenames):
-            if not fname.endswith(".py"):
+            if not fname.endswith(extensions):
                 continue
             fpath = dp / fname
             rel = posix_rel(fpath, repo_root)
@@ -325,13 +352,21 @@ def _iter_python_files_walk(repo_root: Path) -> list[Path]:
     return files
 
 
-def iter_python_files(repo_root: Path) -> list[Path]:
-    """Walk repo_root safely and yield non-ignored .py files in sorted order."""
+def iter_source_files(
+    repo_root: Path,
+    extensions: tuple[str, ...] = SUPPORTED_EXTENSIONS,
+) -> list[Path]:
+    """Walk repo_root safely and yield non-ignored source files in sorted order."""
     repo_root = repo_root.resolve()
-    git_files = _iter_python_files_git(repo_root)
+    git_files = _iter_files_git(repo_root, extensions)
     if git_files is not None:
         return git_files
-    return _iter_python_files_walk(repo_root)
+    return _iter_files_walk(repo_root, extensions)
+
+
+def iter_python_files(repo_root: Path) -> list[Path]:
+    """Walk repo_root safely and yield non-ignored .py files in sorted order."""
+    return iter_source_files(repo_root, extensions=PYTHON_EXTENSIONS)
 
 
 def _expr_name(node: ast.expr) -> str | None:
@@ -437,12 +472,15 @@ def _decorator_start_line(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Cla
     return node.lineno
 
 
-def _snippet_at(lines: list[str], line_num: int) -> str:
+def snippet_at(lines: list[str], line_num: int) -> str:
     """Return a 2-line code snippet starting at 1-based line_num."""
     if not lines or line_num < 1 or line_num > len(lines):
         return ""
     end = min(len(lines), line_num + 1)
     return "\n".join(lines[line_num - 1 : end])
+
+
+_snippet_at = snippet_at
 
 
 def _extract_type_names(annotation: ast.expr | None) -> list[str]:
@@ -705,8 +743,13 @@ class _FactExtractor(ast.NodeVisitor):
                 self.facts.string_refs.append((val, node.lineno, self._current_scope))
 
 
-def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
-    """Parse a single Python file and return FileFacts (recording warnings on failure)."""
+def read_source_file(
+    filepath: Path, repo_root: Path
+) -> tuple[str, str | None, list[str], list[str]]:
+    """Validate containment, size, binary NULs, and UTF-8 decoding for a source file.
+
+    Returns ``(posix_rel_path, normalized_source_or_none, lines, warnings)``.
+    """
     repo_root_resolved = repo_root.resolve()
     try:
         posix = posix_rel(filepath, repo_root)
@@ -718,12 +761,12 @@ def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
     except OSError as exc:
         msg = f"cannot resolve {posix}: {exc}"
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
-        return FileFacts(file=posix, warnings=[msg])
+        return posix, None, [], [msg]
 
     if not resolved_path.is_relative_to(repo_root_resolved):
         msg = f"skipping file outside repo_root: {posix}"
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
-        return FileFacts(file=posix, warnings=[msg])
+        return posix, None, [], [msg]
 
     posix = posix_rel(filepath, repo_root)
     try:
@@ -731,46 +774,58 @@ def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
         if size > MAX_FILE_BYTES:
             msg = f"skipping oversized file {posix} ({size} bytes)"
             print(f"[blastradius] warning: {msg}", file=sys.stderr)
-            return FileFacts(file=posix, warnings=[msg])
+            return posix, None, [], [msg]
         raw = filepath.read_bytes()
     except OSError as exc:
         msg = f"cannot read {posix}: {exc}"
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
-        return FileFacts(file=posix, warnings=[msg])
+        return posix, None, [], [msg]
 
     if len(raw) > MAX_FILE_BYTES:
         msg = f"skipping oversized file {posix} ({len(raw)} bytes)"
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
-        return FileFacts(file=posix, warnings=[msg])
+        return posix, None, [], [msg]
 
     if b"\x00" in raw[:_BINARY_CHECK_BYTES]:
         msg = f"skipping binary file {posix}"
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
-        return FileFacts(file=posix, warnings=[msg])
+        return posix, None, [], [msg]
 
     try:
         decoded = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         msg = f"non-UTF-8 file {posix}: {exc}"
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
-        return FileFacts(file=posix, warnings=[msg])
+        return posix, None, [], [msg]
 
     source = decoded.replace("\r\n", "\n").replace("\r", "\n")
+    if not source:
+        lines: list[str] = []
+    elif source.endswith("\n"):
+        lines = source[:-1].split("\n")
+    else:
+        lines = source.split("\n")
+    return posix, source, lines, []
+
+
+def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
+    """Parse a single Python or TypeScript/JS file into normalized FileFacts."""
+    posix, source, lines, warnings = read_source_file(filepath, repo_root)
+    lang = language_for_file(posix)
+    if source is None:
+        return FileFacts(file=posix, language=lang, warnings=warnings)
+
+    if lang == "typescript":
+        from blastradius.ts_parser import parse_ts_source
+
+        return parse_ts_source(posix, source, lines)
 
     try:
         tree = ast.parse(source, filename=posix)
     except SyntaxError as exc:
         msg = f"syntax error in {posix}: {exc}"
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
-        return FileFacts(file=posix, warnings=[msg])
-
-    lines: list[str]
-    if not source:
-        lines = []
-    elif source.endswith("\n"):
-        lines = source[:-1].split("\n")
-    else:
-        lines = source.split("\n")
+        return FileFacts(file=posix, language="python", warnings=[msg])
 
     extractor = _FactExtractor(posix, lines)
     extractor.visit(tree)
@@ -791,10 +846,10 @@ def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
 
 
 def index_repo(repo_root: Path) -> dict[str, FileFacts]:
-    """Walk a repository and extract per-file AST facts for all Python files."""
+    """Walk a repository and extract per-file AST facts for all supported files."""
     repo_root = repo_root.resolve()
     return {
         facts.file: facts
-        for fpath in iter_python_files(repo_root)
+        for fpath in iter_source_files(repo_root)
         for facts in (parse_file(fpath, repo_root),)
     }

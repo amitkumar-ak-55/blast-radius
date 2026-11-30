@@ -1,6 +1,6 @@
 # BlastRadius
 
-Static call-graph and blast-radius analysis for Python coding agents, packaged as an installable agent skill (`SKILL.md`) backed by a local MCP server.
+Static call-graph and blast-radius analysis for Python and TypeScript/TSX coding agents, packaged as an installable agent skill (`SKILL.md`) backed by a local MCP server.
 
 Before an agent modifies a shared function, class, or method, BlastRadius identifies downstream call sites, transitive dependents, and affected test files so the change and its callers can be updated in a single pass.
 
@@ -18,7 +18,9 @@ Specifically, static AST analysis cannot resolve:
 - **Signature-mutating decorators:** Wrappers that alter parameter lists at runtime.
 - **Monkeypatching:** Runtime attribute or module replacement.
 - **Pytest fixture injection:** Fixtures bound by parameter name rather than import/call.
-- **External packages:** Callers or definitions outside the target repository.
+- **Dynamic TS/JS imports & reflection:** `import(expr)`, computed property calls (`obj[key]()`), or runtime `Proxy` handlers.
+- **Minified or unmapped stack traces:** `trace_error` skips external frames and requires source-mapped repository paths (`webpack://`, Vite `/src/...`, or repo paths).
+- **External packages:** Callers or definitions outside the target repository (`site-packages`, `node_modules`).
 
 Results tagged `name-match-only` are unverified candidates to inspect, not proof of a dependency. See [references/limitations.md](references/limitations.md) for details.
 
@@ -112,7 +114,11 @@ Maps planned or modified lines (`42`, `[42, 43]`, or `"42-50"`) to their innermo
 
 ### `get_type_definition(symbol, repo_path=None)`
 
-Returns the signature, first docstring line, decorators, parameter annotations, return annotation, and base classes for a function, method, or class without reading the implementation body.
+Returns the signature, first docstring line, decorators, parameter annotations, return annotation, and base classes for a function, method, class, interface, or type alias without reading the implementation body.
+
+### `trace_error(traceback_text, repo_path=None)`
+
+Parses pasted browser, React, Node.js, or Python stack traces, safely maps in-repo frames inside `repo_root` (ignoring `node_modules`, stdlib, and external paths), resolves enclosing definitions, and returns their direct callers and affected test files.
 
 ### Confidence Tags & Output Contract
 

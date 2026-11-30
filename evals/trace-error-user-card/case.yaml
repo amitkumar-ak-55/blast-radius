@@ -1,0 +1,8 @@
+name: trace-error-user-card
+expected_tool: trace_error
+target_fixture: tests/fixtures/mini_ts_repo
+must_include_callers:
+  - src/pages/ProfilePage.tsx
+must_include_tests:
+  - src/components/UserCard.test.tsx
+  - src/services/userService.test.ts

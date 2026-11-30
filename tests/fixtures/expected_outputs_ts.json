@@ -1,0 +1,37 @@
+{
+  "callers_of_formatEmail": [
+    {"file": "src/components/UserCard.tsx", "function": "UserCard", "confidence": "direct"},
+    {"file": "src/services/userService.test.ts", "function": "testUserServiceSave", "confidence": "direct"},
+    {"file": "src/services/userService.ts", "function": "UserService.helper", "confidence": "direct"}
+  ],
+  "callers_of_UserCard": [
+    {"file": "src/components/UserCard.test.tsx", "function": "testUserCardRender", "confidence": "direct"},
+    {"file": "src/pages/ProfilePage.tsx", "function": "loadProfile", "confidence": "direct"}
+  ],
+  "callers_of_slugify": [
+    {"file": "src/components/UserCard.tsx", "function": "UserCard", "confidence": "direct"}
+  ],
+  "callers_of_audit": [
+    {"file": "src/services/userService.ts", "function": "UserService.save", "confidence": "via-import"}
+  ],
+  "blast_radius_of_formatEmail": {
+    "affected": [
+      {"file": "src/components/UserCard.tsx", "function": "UserCard", "confidence": "direct"},
+      {"file": "src/services/userService.test.ts", "function": "testUserServiceSave", "confidence": "direct"},
+      {"file": "src/services/userService.ts", "function": "UserService.helper", "confidence": "direct"},
+      {"file": "src/components/UserCard.test.tsx", "function": "testUserCardRender", "confidence": "via-import"},
+      {"file": "src/pages/ProfilePage.tsx", "function": "loadProfile", "confidence": "via-import"},
+      {"file": "src/services/userService.ts", "function": "UserService.save", "confidence": "via-import"},
+      {"file": "src/utils/index.ts", "function": null, "confidence": "via-import"}
+    ],
+    "test_files": [
+      "src/services/userService.test.ts",
+      "src/components/UserCard.test.tsx"
+    ]
+  },
+  "type_definition_of_User": {
+    "kind": "interface",
+    "docstring": "Domain user record shared across services and UI components.",
+    "signature": "export interface User"
+  }
+}

@@ -1,5 +1,5 @@
 {
-  "description": "Trigger evaluation set for BlastRadius SKILL.md (10 positive, 10 negative near-misses)",
+  "description": "Trigger evaluation set for BlastRadius SKILL.md (12 positive, 12 negative near-misses)",
   "positive": [
     "I'm changing the signature of create_user in auth.py, what do I need to check?",
     "Add a required tenant_id parameter to hash_password in utils.py and update all callers.",
@@ -10,7 +10,9 @@
     "Before I refactor the @require_auth decorator, show me its blast radius.",
     "What is the exact signature and return annotation of models.User.save without reading the whole module?",
     "We are changing create_user to be async; list all call sites and downstream workers/routes affected.",
-    "Which tests reference anything downstream of auth.validate_token?"
+    "Which tests reference anything downstream of auth.validate_token?",
+    "Before I add a required prop to UserCard in src/components/UserCard.tsx, find all TSX callers and tests.",
+    "Here is a browser React stack trace from Vite — map the stack frames and tell me what callers and tests might break if I edit UserCard."
   ],
   "negative": [
     "Rename the local variable tmp_idx to index inside parse_header.",
@@ -22,6 +24,8 @@
     "Write a brand-new standalone script scripts/cleanup.py with no shared callers.",
     "Explain what the entire auth.py module does line by line for onboarding documentation.",
     "Sort the imports alphabetically at the top of cli.py.",
-    "Update the version string in pyproject.toml from 0.1.0 to 0.1.1."
+    "Update the version string in pyproject.toml from 0.1.0 to 0.1.1.",
+    "Rename a local const itemLabel inside the map callback of ProfilePage.tsx.",
+    "Explain what React useEffect dependency arrays do conceptually."
   ]
 }
