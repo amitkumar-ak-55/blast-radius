@@ -8,11 +8,11 @@ Published as an open-source GitHub repository ([`amitkumar-ak-55/blast-radius`](
 
 ## Current Status Snapshot
 
-- **Current version:** `0.1.0` (untagged on `main`, Phase 5 verification in progress)
-- **Completed:** Phases 0–4 + `AGENTS.md` cross-platform/security hardening + 6-job GitHub Actions CI matrix + clean wheel build & isolated stdio CLI check + MCP `roots` client-capability guard
+- **Current version:** `0.1.0` (annotated tag `v0.1.0` pushed on `eb198af`)
+- **Completed:** Phases 0–4 + `AGENTS.md` hardening + 6-job GitHub Actions CI matrix + clean wheel build & isolated stdio CLI check + MCP `roots` client-capability guard + `v0.1.0` tag push
 - **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`43 passed, 3 skipped` — Windows symlink creation requires privilege; non-privileged symlink-guard tests pass), `ruff check`, `mypy src`, `evals/run_evals.py` (`5/5` task evals, `10+10` trigger cases), `scripts/install_check.py --stdio`, clean-venv wheel install (`blastradius_skill-0.1.0-py3-none-any.whl`), and `benchmarks/run.py --mode static --runs 3` (`18` tasks across `3` pinned repos)
-- **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on `8146fc4` & `02ca6c4` (`ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`)
-- **Immediate next step:** Confirm green CI on the `roots`-capability server fix commit, run interactive `.mcp.json` + `SKILL.md` smoke check in Claude Code / Cursor, and tag `v0.1.0` (shipping honestly on static benchmarks while Codex quota resets for `v0.1.1` live A/B runs)
+- **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on `8146fc4`, `02ca6c4`, and `eb198af` (`ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`)
+- **Immediate next step:** Create the GitHub Release for `v0.1.0` (plus optional PyPI publish), verify `.mcp.json` + `SKILL.md` in Claude Code / Cursor, and start Phase 6 user feedback (with `v0.1.1` live A/B benchmark once Codex quota resets)
 - **Next feature milestone (post-v0.1.0 feedback):** **v0.2** — TypeScript/TSX support via `tree-sitter` and `trace_error`
 
 ---
@@ -277,11 +277,11 @@ blastradius/
 
 #### Phase 5: Verification, Docs, and Release (`v0.1.0`) — IN PROGRESS
 - [x] Publish `README.md` with limitations near top, Graphify comparison, `<5 min` install, static benchmark table, and schema docs.
-- [x] **5.1 Remote CI verification:** GitHub Actions runs on `main` (`8146fc4`, `02ca6c4`) passed all 6 matrix jobs (`ubuntu-latest`, `windows-latest`, `macos-latest` × Python `3.10`, `3.13`). Re-confirm on the `roots`-capability fix commit before tagging.
+- [x] **5.1 Remote CI verification:** GitHub Actions runs on `main` (`8146fc4`, `02ca6c4`, and `eb198af`) passed all 6 matrix jobs (`ubuntu-latest`, `windows-latest`, `macos-latest` × Python `3.10`, `3.13`).
 - [x] **5.2 Packaging & clean install check:** built `blastradius_skill-0.1.0-py3-none-any.whl`, installed into an isolated clean venv, verified `blastradius-skill` & `blastradius` console entry points, and passed end-to-end stdio JSON-RPC handshake (`tools/list` + `get_blast_radius`) using `BLASTRADIUS_REPO_ROOT` without `PYTHONPATH`. Fixed `_extract_mcp_roots` so servers do not emit `roots/list` to clients that omit `roots` capability.
 - [ ] **5.3 Client compatibility check:** verify `.mcp.json` / `claude mcp add` + `SKILL.md` in a real Claude Code and Cursor session against a sample repo (interactive client environment required; neither CLI is present on this host).
 - [x] **5.4 Agent A/B decision gate:** probed `benchmarks/run.py --mode agent --runs 1 --task-ids itsdangerous-01-want-bytes`; local `codex` CLI reports usage cap exhausted until Dec 29, 2026. Per policy, ship `v0.1.0` scoped honestly to the verified 18-task static evaluation in `benchmarks/results/static_eval.json` and schedule live agent A/B runs for `v0.1.1`.
-- [ ] **5.5 Tag & release `v0.1.0`:** create annotated tag `v0.1.0`, push tag to `origin`, publish GitHub Release linking to `benchmarks/results/static_eval.json` and known limitations (plus optional PyPI release of `blastradius-skill`).
+- [ ] **5.5 Tag & release `v0.1.0`:** annotated tag `v0.1.0` created on `eb198af` and pushed to `origin`; publish GitHub Release linking to `benchmarks/results/static_eval.json` and known limitations (plus optional PyPI release of `blastradius-skill`).
 
 #### Phase 6: Early Adoption & Feedback Loop (Post-v0.1.0)
 - [ ] Share `v0.1.0` with benchmark numbers and honest limitations in Claude Code and Cursor developer communities.
@@ -359,23 +359,17 @@ blastradius/
 
 ## 12. Publishing & Release Checklist (`v0.1.0`)
 
-Repository [`amitkumar-ak-55/blast-radius`](https://github.com/amitkumar-ak-55/blast-radius) is live on `main` with 6/6 green GitHub Actions CI matrix jobs and clean-venv wheel verification complete. Remaining release steps:
+Repository [`amitkumar-ak-55/blast-radius`](https://github.com/amitkumar-ak-55/blast-radius) has 6/6 green GitHub Actions CI matrix jobs, clean-venv wheel verification complete, and annotated tag `v0.1.0` pushed on `eb198af`. Remaining release steps:
 
 1. **Interactive client check (owner environment):** verify `.mcp.json` / `claude mcp add` and `SKILL.md` in Claude Code and Cursor on a real Python repo.
-2. **Tag and push `v0.1.0`:**
-   ```bash
-   git tag -a v0.1.0 -m "BlastRadius v0.1.0: Python static call-graph & blast-radius MCP skill"
-   git push origin v0.1.0
-   ```
-3. **Create GitHub Release (`v0.1.0`):** link `benchmarks/results/static_eval.json`, summarize observed static metrics honestly (repo, task count, run count), and link `references/limitations.md`.
-4. *(Optional)* Publish `blastradius-skill` to PyPI and update `.mcp.json` / `README.md` quickstart if publishing to PyPI for `v0.1.0`.
-5. *(Deferred to `v0.1.1` once Codex quota resets)* Run `python benchmarks/run.py --mode agent --runs 3 --workers 3`, commit raw `agent_eval.json`, and update `README.md`.
+2. **Create GitHub Release (`v0.1.0`):** link `benchmarks/results/static_eval.json`, summarize observed static metrics honestly (repo, task count, run count), and link `references/limitations.md`.
+3. *(Optional)* Publish `blastradius-skill` to PyPI and update `.mcp.json` / `README.md` quickstart if publishing to PyPI for `v0.1.0`.
+4. *(Deferred to `v0.1.1` once Codex quota resets)* Run `python benchmarks/run.py --mode agent --runs 3 --workers 3`, commit raw `agent_eval.json`, and update `README.md`.
 
 ---
 
 ## 13. Immediate next steps
 
-1. Confirm green GitHub Actions CI on the `_extract_mcp_roots` fix commit on `main`.
-2. Smoke-test `.mcp.json` + `SKILL.md` in a live Claude Code / Cursor session and decide whether to publish `blastradius-skill` to PyPI for `v0.1.0`.
-3. Tag **`v0.1.0`** and publish the GitHub Release scoped to the committed 18-task static evaluation.
-4. Begin Phase 6 feedback collection with ~10 real users (and `v0.1.1` live A/B benchmark once Codex quota resets) before starting **`v0.2` (TypeScript/TSX + `trace_error`)**.
+1. Publish the GitHub Release for tag **`v0.1.0`** scoped to the committed 18-task static evaluation (and decide whether to publish `blastradius-skill` to PyPI).
+2. Smoke-test `.mcp.json` + `SKILL.md` in a live Claude Code / Cursor session.
+3. Begin Phase 6 feedback collection with ~10 real users (and `v0.1.1` live A/B benchmark once Codex quota resets) before starting **`v0.2` (TypeScript/TSX + `trace_error`)**.
