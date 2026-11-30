@@ -1,8 +1,18 @@
-# BlastRadius: Project Plan (v2.1)
+# BlastRadius: Project Plan (v2.2)
 
 BlastRadius is an installable agent skill backed by a local MCP server. Before a coding agent edits code, it asks BlastRadius what depends on that code, and gets back the files, call sites, and tests that must be checked. The agent then makes the change with that list in hand.
 
-Published as an open-source GitHub repo that people install the way they install other skills.
+Published as an open-source GitHub repository ([`amitkumar-ak-55/blast-radius`](https://github.com/amitkumar-ak-55/blast-radius), distribution name `blastradius-skill`) that developers install the way they install other agent skills and MCP servers.
+
+---
+
+## Current Status Snapshot
+
+- **Current version:** `0.1.0` (untagged on `main` at `8146fc4`, awaiting Phase 5 release checks)
+- **Completed:** Phases 0–4 + `AGENTS.md` cross-platform/security hardening + GitHub Actions CI matrix workflow
+- **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`42 passed, 3 skipped` — Windows symlink creation requires privilege; non-privileged symlink-guard tests pass), `ruff check`, `mypy src`, `evals/run_evals.py` (`5/5` task evals, `10+10` trigger cases), `scripts/install_check.py --stdio`, and `benchmarks/run.py --mode static --runs 3` (`18` tasks across `3` pinned repos)
+- **Immediate next step:** **Phase 5 release gate** — confirm green GitHub Actions CI across Linux/macOS/Windows, test clean wheel/`uvx` install + live Claude Code/Cursor sessions, run live `--mode agent` benchmark when quota permits, and tag `v0.1.0`
+- **Next feature milestone (post-v0.1.0 feedback):** **v0.2** — TypeScript/TSX support via `tree-sitter` and `trace_error`
 
 ---
 
@@ -36,7 +46,7 @@ BlastRadius is built to answer that question at edit time.
 - **Honest guarantees.** Static analysis cannot see dynamic dispatch, string-based lookups, or reflection. The guarantee is that nothing statically visible is missing, not that nothing can break. The skill and the README both say this in plain terms.
 - **The agent decides.** BlastRadius gives the agent a complete starting list with confidence labels. The agent applies its own judgment about what to change.
 - **Local by default.** Code never leaves the user's machine. No hosted service in the project's initial versions.
-- **Measure before claiming.** Every performance or effectiveness number published comes from a committed, reproducible benchmark.
+- **Measure before claiming.** Every performance or effectiveness number published comes from a committed, reproducible benchmark in `benchmarks/results/`.
 
 ---
 
@@ -44,74 +54,73 @@ BlastRadius is built to answer that question at edit time.
 
 The full project has three pillars, plus supporting architecture views and language coverage.
 
-**Pillar 1: Know before you edit.** Given a symbol or a changed line, return every place it is used, with confidence labels. Covers Python and TypeScript.
+**Pillar 1: Know before you edit.** Given a symbol or a changed line, return every place it is used, with confidence labels. Covers Python (`v0.1`) and TypeScript/TSX (`v0.2`).
 
-**Pillar 2: Predict what will break.** Go beyond direct callers to hidden contracts, behavioral dependencies, and a risk score that explains why something is risky.
+**Pillar 2: Predict what will break.** Go beyond direct callers to hidden contracts, behavioral dependencies, and an explainable risk score (`v0.4`).
 
-**Pillar 3: Verify what actually broke.** After an edit, compare predicted impact against the real test results and the files that changed. Use the comparison to improve future predictions.
+**Pillar 3: Verify what actually broke.** After an edit, compare predicted impact against real test results and modified files to improve future predictions (`v0.5`).
 
-**Architecture views** derived from the same graph:
+**Architecture views (`v0.3`)** derived from the same graph:
 - Entry points (nodes with no inbound calls, or route decorators)
 - Core modules (ranked by how many modules depend on them)
 - Shared utilities (high fan-in functions)
-- Critical paths (depends on the definition of "critical," to be decided)
+- Critical paths (paths connecting public entry points to high fan-in data/auth layers)
 - Module boundaries (edges that cross package or directory lines)
 - Circular dependencies (strongly connected components in the import graph)
 - Architectural layers (inferred from import direction, with optional user configuration)
 
-**Frontend stack traces** via `trace_error`: maps a pasted stack trace to file and line, returns the enclosing function, and lists its direct callers.
+**Frontend stack traces (`v0.2`)** via `trace_error`: maps a pasted stack trace to file and line, returns the enclosing function, and lists its direct callers and affected test files.
 
-**Languages:** Python and TypeScript (including TSX).
+**Languages:** Python (`v0.1`) and TypeScript / TSX (`v0.2`).
 
 ---
 
 ## 4. Initial scope (v0.1)
 
-v0.1 is deliberately narrow. It proves pillar 1 on Python and ships as a usable skill + MCP bundle.
+v0.1 is deliberately narrow. It proves Pillar 1 on Python and ships as a usable skill + MCP bundle.
 
 **In scope:**
-- **Language:** Python only.
-- **Tools:**
-  - `get_symbol_callers(symbol_name, scope="repo", repo_path=None)`: call sites with file, line, enclosing function, and a short snippet. Accepts `module.Class.method` or a bare name. Ambiguous bare names return all matches, grouped by resolved definition.
-  - `get_blast_radius(filepath, modified_lines, repo_path=None)`: maps planned or modified lines (accepting single lines, integer lists like `[42, 43]`, or ranges like `"42-50"`) to enclosing definitions, walks the reverse call and import graph transitively, and returns downstream files, affected functions, and test files that reference affected symbols. Every result carries a confidence tag.
-  - `get_type_definition(symbol, repo_path=None)`: signature, first docstring line, and annotated types for a function, method, or class, without the body.
-- **Confidence tags:** `direct`, `via-import`, `name-match-only`.
-- **Output contract:** stable JSON schema on every tool, a `truncated` flag, and a default cap of 50 items so the tool never floods the context window. Results are deterministically sorted by confidence (`direct` -> `via-import` -> `name-match-only`), then file path and line number, *before* truncation so low-confidence matches never push high-confidence callers past the cap.
-- **Graph & cache:** local per-file AST facts cached to `.blastradius/` keyed by file content hash, with in-memory resolved graphs keyed by repo root.
-- **Server & distribution:** local MCP server over stdio packaged for `uvx` / `pip`, paired with a drop-in `.mcp.json` / plugin setup and `SKILL.md` so both skill instructions and live MCP tools install in under five minutes. No daemon, no hosting.
-- **Skill:** `SKILL.md` with trigger instructions, guidance on reading confidence tags, and the completeness note.
-- **Evals:** trigger evals and task evals on the fixture repo.
-- **Benchmark:** 15 to 20 edit tasks across 2 or 3 pinned Python repos, run with and without the tools.
-- **Publishing:** GitHub repo, MIT license, README, tag `v0.1.0`.
+- [x] **Language:** Python only (`ast`-based static indexing).
+- [x] **Tools:**
+  - `get_symbol_callers(symbol_name, scope="repo", repo_path=None)`: call sites with file, line, enclosing function, and a 2-line snippet. Accepts `module.Class.method`, `Class.method`, or bare name. Ambiguous bare names return `ambiguous: true` and matches grouped under `grouped_callers`.
+  - `get_blast_radius(filepath, modified_lines, repo_path=None)`: maps planned or modified lines (`42`, `[42, 43]`, or `"42-50"`) to innermost enclosing definitions (including decorator lines), walks reverse call, import, inheritance, and type-reference edges transitively, and returns downstream functions, affected files, and test files.
+  - `get_type_definition(symbol, repo_path=None)`: signature, first docstring line, decorators, parameter/return annotations, and base classes without the body.
+- [x] **Confidence tags:** `direct`, `via-import`, `name-match-only`.
+- [x] **Output contract:** deterministic canonical JSON on every tool, `truncated: bool` (default cap `50`), sorted by confidence (`direct` -> `via-import` -> `name-match-only`), then file path, then line number *before* truncation, with relative POSIX paths only and structured `error` / `warnings` fields.
+- [x] **Graph & cache:** per-file AST facts cached atomically (`os.replace`) under `<repo_root>/.blastradius/cache.json` keyed by SHA-256 content hash (with `.blastradius/.gitignore` containing `*`), plus in-memory resolved `NetworkX` graphs keyed by `repo_root` and read-only fallback.
+- [x] **Server & distribution:** local FastMCP server over stdio (`blastradius-skill` / `blastradius` scripts in `pyproject.toml`), drop-in `.mcp.json`, and `scripts/install_check.py --stdio`.
+- [x] **Skill & references:** `SKILL.md`, `references/output-schema.md`, and `references/limitations.md`.
+- [x] **Evals:** `10` positive + `10` negative trigger evals (`evals/trigger-evals/cases.json`), `5` task evals on the fixture repo, and `evals/run_evals.py`.
+- [x] **Benchmark:** `18` edit tasks across `3` pinned Python repos (`pallets/itsdangerous`, `pytest-dev/pluggy`, `pallets/click`), `--mode static` (`n = 3` runs/task) committed to `benchmarks/results/static_eval.json`, plus `--mode agent` A/B harness in `benchmarks/run.py`.
+- [ ] **Publishing & verification:** confirm cross-platform GitHub Actions CI green, run `--mode agent` benchmark when quota permits, verify clean `uvx`/wheel install, tag `v0.1.0`, and publish GitHub release.
 
-**Out of scope for v0.1:**
-- TypeScript and TSX
-- `trace_error`
-- Architecture views
-- Risk scoring and hidden-contract prediction (pillar 2)
-- Verification against actual breakage (pillar 3)
+**Out of scope for v0.1 (enforced by `AGENTS.md` until scheduled):**
+- TypeScript and TSX (scheduled for `v0.2`)
+- `trace_error` (scheduled for `v0.2`)
+- Architecture views (scheduled for `v0.3`)
+- Risk scoring and hidden-contract prediction (scheduled for `v0.4`)
+- Verification against actual breakage (scheduled for `v0.5`)
 - Explanation tools
 - IDE integration
 - Any hosted service
-- Speed claims that have not been measured
+- Speed or token claims not backed by `benchmarks/results/`
 
-**Definition of done for v0.1:** a stranger can install the skill and MCP server in under five minutes, point it at a Python repo, get a complete caller list for a proposed change with honest confidence labels, and see benchmark results that back up the claim.
+**Definition of done for v0.1:**
+- [x] Point BlastRadius at a Python repo and get a complete caller list and blast radius with honest confidence labels and deterministic schemas.
+- [x] Reproducible static benchmark committed under `benchmarks/results/static_eval.json` and documented in `README.md`.
+- [ ] A stranger can install the skill and MCP server in under five minutes on Linux, macOS, or Windows (verified by CI + clean-room install check) and run against `v0.1.0`.
 
 ---
 
 ## 5. Roadmap
 
-**v0.1 (Python):** the three tools, the skill + MCP wrapper, the fixture repo, the benchmark, and the README with limitations.
+- **v0.1 (Python — Core complete, release gate open):** the three tools, `SKILL.md` + FastMCP stdio server, fixture repo, `AGENTS.md` hardening, cross-platform CI matrix, static benchmark, and honest `README.md`.
+- **v0.2 (TypeScript / TSX and `trace_error`):** TypeScript, TSX, JS, JSX parsing via `tree-sitter`, ES/TS module + `tsconfig.json` path resolution, and `trace_error` mapping pasted browser/Node/Python stack frames to enclosing definitions, direct callers, and tests.
+- **v0.3 (Architecture views):** read-only structural query tool(s) for entry points, core modules, shared utilities, module boundaries, circular dependencies, and architectural layers derived from the existing graph.
+- **v0.4 (Prediction — Pillar 2):** hidden contracts, behavioral/config coupling signals, and explainable numeric/factor risk scoring.
+- **v0.5 (Verification — Pillar 3):** post-edit diff + pytest/vitest result comparison against predicted blast radius, logging precision/recall feedback to calibrate future predictions.
 
-**v0.2 (TypeScript and frontend):** TypeScript and TSX parsing via tree-sitter, JS and TS module resolution, and `trace_error`. This is the frontend case: a developer pastes a browser error, and the agent gets the relevant frames and their direct callers instead of the whole component.
-
-**v0.3 (architecture views):** entry points, core modules, shared utilities, module boundaries, circular dependencies, and layers, all derived from the existing graph.
-
-**v0.4 (prediction):** pillar 2. Hidden contracts, behavioral dependencies, and explainable risk scoring.
-
-**v0.5 (verification):** pillar 3. Compare predictions with actual edits and test results.
-
-Versions after v0.1 are sequenced by evidence: each one starts only after the previous version has real users and a measured benefit.
+Versions after v0.1 are sequenced by evidence: each version starts only after the previous version's release gate and user-feedback exit criteria are satisfied.
 
 ---
 
@@ -119,194 +128,259 @@ Versions after v0.1 are sequenced by evidence: each one starts only after the pr
 
 ### 6.1 Prior art
 
-Graphify is the closest existing tool. It builds a graph-based index of a whole codebase (nodes and edges covering functions, classes, imports, and calls) and points the agent to the graph before grepping. BlastRadius differs in focus: Graphify is an architecture-navigation tool that summarizes how a system fits together, while BlastRadius answers the edit-time question of what breaks and which tests to run. The README states this difference directly. Other symbol-navigation and impact MCP servers (such as `blastradius-mcp` for cross-repo infra memory and `vk0dev/code-impact-mcp`) also exist, and a short survey of current options is part of Phase 0.
+Graphify builds a graph-based index of a whole codebase aimed at architecture navigation and explaining how a system fits together. BlastRadius answers a narrower, edit-time question: given planned lines or a symbol, what callers break and which tests must run, with explicit confidence labels and pre-truncation sorting. Other symbol-navigation and impact MCP servers (`blastradius-mcp` for cross-repo infra memory, `vk0dev/code-impact-mcp`) address different niches; the README states BlastRadius's distinction directly.
 
 ### 6.2 Parsing and graph build
 
-For v0.1, Python's `ast` module is enough. Each file produces nodes for modules, classes, functions, and methods, each with a file path and line range (including decorator ranges so edits on `@decorator` lines still map to the decorated definition). Edges cover:
+For v0.1, Python's `ast` module is used. Each file produces nodes for modules, classes, functions, and methods, each with POSIX relative file path and line range (including decorator lines so edits on `@decorator` lines still map to the decorated definition). Edges cover:
 - definition containment
-- imports (including `__init__.py` re-exports)
-- calls (`self.method()` resolved within the class/base hierarchy when statically visible; arbitrary `obj.method()` emitted as `name-match-only` candidates grouped by candidate definition rather than dropped)
-- inheritance
+- imports (including `__init__.py` and `import *` re-exports, plus `src/` layout detection)
+- calls (`self.method()` and `super().method()` resolved within the class/MRO hierarchy when statically visible; arbitrary `obj.method()` and dotted string refs such as `mock.patch("...")` emitted as `name-match-only` candidates grouped by candidate definition rather than dropped; `@overload` declarations deduplicated in favor of implementations)
+- inheritance, decorators, and type annotations
 
-Each edge carries a confidence label (`direct`, `via-import`, `name-match-only`). Tree-sitter is added in v0.2 for TypeScript and TSX.
+Each edge carries a confidence label (`direct`, `via-import`, `name-match-only`). `tree-sitter` + `tree-sitter-typescript` are scheduled for `v0.2`.
 
-### 6.3 Storage and incremental updates
+### 6.3 Storage, caching, and repository hygiene
 
-The index is stored under `.blastradius/` at the repo root (e.g., `.blastradius/graph.json`), keyed by each file's content hash. The cache directory is gitignored by default, with an opt-in to commit it for team sharing.
+Parsed per-file AST facts (definitions, imports, raw call sites, type/decorator/string refs, line ranges) are cached under `<repo_root>/.blastradius/cache.json` keyed by each file's SHA-256 content hash, with `<repo_root>/.blastradius/.gitignore` containing `*`.
 
-To avoid stale cross-file or transitive re-export bugs (such as `auth.py` -> `__init__.py` -> `routes.py`), `.blastradius/` stores **per-file parsed AST facts** (definitions, imports, raw call sites, line ranges) keyed by file hash:
-1. On query, check file hashes against the cache.
-2. Re-parse only files whose content hash changed (and drop deleted files).
-3. Re-resolve cross-file edges for affected files and their reverse importers—falling back to full edge re-resolution over cached AST facts when a package `__init__.py` or re-export file changes.
-
-Because parsing is incremental and edge resolution over cached summaries runs in memory, the graph stays both fast and accurate without stale transitive edges.
+Cache and discovery invariants:
+1. Prefer `git ls-files --cached --others --exclude-standard` when in a git repo with `git` installed; otherwise walk without following directory symlinks and apply a documented subset of `.gitignore`.
+2. Always skip ignored directories (`.git`, `.hg`, `.svn`, `.venv`, `venv`, `env`, `node_modules`, `__pycache__`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.blastradius`, `dist`, `build`, `*.egg-info`), symlinks escaping `repo_root`, binary files (NUL bytes in first 8 KB), and Python files `> 1 MB` (recording warnings).
+3. Decode with `utf-8-sig` (preserving BOM compatibility without `errors="replace"`) and normalize CRLF/LF line endings consistently.
+4. On query, compare SHA-256 file hashes against `cache.json`, re-parse only modified files, drop deleted files, and re-resolve cross-file edges in memory.
+5. Write `cache.json` atomically via temp file in `.blastradius/` + `os.replace`; fall back to in-memory indexing with a warning if the repo is read-only.
 
 ### 6.4 Query layer
 
-- A name-to-node lookup for fast symbol resolution.
-- A reverse adjacency map for caller queries.
-- `get_blast_radius` accepts planned or modified lines (`[42]`, `[42, 43]`, or `"42-50"`), maps them to enclosing definitions using stored line ranges, then runs a reverse breadth-first walk over call and import edges. Results are deterministically sorted (`direct` -> `via-import` -> `name-match-only`, then path and line) before applying the 50-item truncation cap. The walk also collects test files that reference any affected symbol.
+- Name-to-node lookup (`module.Class.method`, `Class.method`, bare name) and `NetworkX` directed graph + reverse adjacency lookup.
+- `get_blast_radius` accepts `int`, `list[int]`, or `"start-end"` line ranges, maps lines to innermost enclosing definitions (including decorator ranges), runs reverse BFS over call, import, inheritance, and type-reference edges, collects affected test files, sorts deterministically (`direct` -> `via-import` -> `name-match-only`, then path and line), and caps at `50` items (`truncated: bool`).
+- `v0.2` adds `trace_error` stack-frame parsing + mapping onto the same query layer.
 
 ### 6.5 Runtime: local MCP server
 
-BlastRadius runs as a local MCP server over stdio. The coding agent (Claude Code, Cursor, and others that support MCP) launches the process when a session needs it.
+BlastRadius runs as a local MCP server over stdio (`FastMCP`), logging only to `stderr` and never writing to `stdout`.
 
-Because globally installed MCP servers may be launched from outside the target repository or reused across workspaces, the server resolves the repository root explicitly in this order:
-1. Explicit `repo_path` argument on the tool call (if provided),
-2. MCP client `roots` or `BLASTRADIUS_REPO_ROOT` environment variable,
-3. Nearest `.git` / `pyproject.toml` walking upward from `cwd` (or target `filepath`).
+`repo_root` resolution priority:
+1. Explicit `repo_path` argument on the tool call
+2. MCP client `roots` or `BLASTRADIUS_REPO_ROOT` environment variable
+3. Nearest parent containing `.git` or `pyproject.toml` walking upward from target `filepath` or `cwd`
 
-Resolved in-memory graphs are cached per `repo_root`, checked against file hashes on each query for freshness, and return JSON. Nothing is hosted, and no code leaves the machine.
+Every `repo_path`, `filepath`, and `scope` argument must resolve inside `repo_root` after symlink resolution; anything outside returns a structured error schema (`error: str`, `truncated: false`).
 
 ### 6.6 Agent adoption and installation
 
-The graph is only useful if the agent has the tools wired up and remembers to call them:
-- **Zero-friction install:** Installing a `SKILL.md` alone does not register a Python MCP server. The repo ships a `uvx`-runnable package entry point, a drop-in `.mcp.json` (and Claude Code plugin / install instructions), and `scripts/install_check.py` so a user can install both skill and server in under five minutes.
-- **Behavioral rules in `SKILL.md`:** Instructs the agent to:
-  - call `get_blast_radius` before editing any definition that other files use
-  - call `get_symbol_callers` before changing a signature
-  - treat `name-match-only` results as candidates to check, not as confirmed dependencies
-  - skip the tool for small local changes such as renaming a variable inside one function
-- **Optional enforcement:** An optional hook can enforce the pre-edit call in Claude Code.
+- **Zero-friction install:** `pyproject.toml` publishes `blastradius-skill` and `blastradius` console/uvx entry points, `.mcp.json` wires `uvx`, and `scripts/install_check.py --stdio` validates an end-to-end JSON-RPC handshake (`initialize`, `tools/list`, `tools/call`).
+- **Behavioral rules in `SKILL.md`:** instructs agents when to invoke BlastRadius (shared symbols, signature edits, multi-file refactors), when to skip it (trivial local variable renames), how to read `confidence` tags and `name-match-only`, and states the static completeness boundary.
 
-### 6.7 Repository layout
+### 6.7 Repository layout (current + planned v0.2 extensions)
 
-```
+```text
 blastradius/
-├── SKILL.md                  # when to use each tool, how to read confidence tags, completeness note
-├── .mcp.json                 # drop-in MCP server config (uvx / python -m) for instant client wiring
-├── README.md                 # pitch, install (<5 min), quickstart, benchmarks, limitations, prior art
+├── .github/workflows/ci.yml  # Linux/macOS/Windows × Python 3.10/3.13 CI
+├── .mcp.json                 # drop-in uvx MCP client configuration
+├── AGENTS.md                 # engineering, cross-platform, and verification rules
 ├── LICENSE                   # MIT
-├── pyproject.toml            # distinct PyPI distribution name + console/uvx entry point
+├── README.md                 # limitations, Graphify diff, quickstart, static benchmarks
+├── SKILL.md                  # agent trigger rules, confidence tags, completeness note
+├── plan.md                   # this project plan
+├── pyproject.toml            # blastradius-skill package, ruff, mypy, pytest config
 ├── src/blastradius/
-│   ├── server.py             # MCP server (FastMCP) exposing the three tools + repo_root resolution
-│   ├── indexer.py            # walks the repo, parses with ast, builds per-file symbol/import/call facts
-│   ├── resolver.py           # resolves imports, inheritance, and name references to definitions
-│   ├── graph.py              # NetworkX directed graph: caller -> callee, module -> importer
-│   ├── blast.py              # line-to-definition mapping, transitive closure, deterministic sort & cap
-│   └── cache.py              # on-disk per-file AST fact cache keyed by file hash
+│   ├── __init__.py
+│   ├── server.py             # FastMCP stdio server, repo_root resolution, path containment
+│   ├── indexer.py            # repo walk/git ls-files, AST facts, guards (v0.2: parsers/)
+│   ├── resolver.py           # imports, re-exports, inheritance, overload & MRO resolution
+│   ├── graph.py              # NetworkX directed graph + reverse lookups
+│   ├── blast.py              # line-range mapping, reverse BFS, deterministic sort & cap
+│   └── cache.py              # atomic SHA-256 cache under .blastradius/cache.json
 ├── references/
-│   ├── limitations.md        # dynamic dispatch, getattr, decorators, monkeypatching, pytest fixtures
-│   └── output-schema.md      # JSON schema for each tool (including line range formats & truncation)
+│   ├── limitations.md        # static AST limitations & completeness guarantee
+│   └── output-schema.md      # deterministic JSON schema for every tool
 ├── scripts/
-│   └── install_check.py      # verifies the server starts and indexes a test repo
+│   └── install_check.py      # install, stdout-silence, and --stdio MCP smoke verifier
 ├── tests/
-│   ├── fixtures/mini_repo/   # small repo with known callers, for exact-match tests
-│   └── test_*.py
-├── evals/                    # skill-creator layout
-│   └── <case-name>/
-│       ├── prompt.md
-│       ├── case.yaml
-│       └── graders/
+│   ├── fixtures/
+│   │   ├── mini_repo/        # 12-file Python fixture repo
+│   │   └── expected_outputs.json
+│   └── test_*.py             # fixture exact-match, indexer/resolver, server/security, evals, benchmarks
+├── evals/
+│   ├── run_evals.py          # executes all task eval graders & validates trigger cases
+│   ├── trigger-evals/cases.json  # 10 positive + 10 negative near-miss prompts
+│   └── <case-name>/          # 5 task evals (prompt.md, case.yaml, graders/grade.py)
 └── benchmarks/
-    ├── tasks/                # 15 to 20 edit tasks across 2 or 3 pinned repos
-    ├── run.py                # runs an agent with and without the tools, records turns and tokens
-    └── results/              # raw JSON committed for every reported number
+    ├── repos.json            # 3 pinned Python repos (itsdangerous, pluggy, click)
+    ├── tasks/tasks.json      # 18 realistic refactoring tasks with test commands
+    ├── run.py                # --mode static and --mode agent A/B harness
+    └── results/
+        └── static_eval.json  # committed static benchmark baseline (18 tasks, n=3)
 ```
 
 ---
 
 ## 7. Evaluation
 
-**Trigger evals** (does the skill fire?): about 20 prompts, half that should trigger and half that should not. Negatives are near-misses. "Rename a local variable in one function" should not trigger. "Change the return type of a function called from 12 files" should.
-
-**Task evals** (does the output help?): 5 to 8 cases on the fixture repo, asserting exact caller lists, confidence ordering before truncation, and whether the agent called `get_blast_radius` before editing a shared definition.
-
-**Benchmark** (does it help in practice?): the harness in `benchmarks/`. Runs each task with and without the tools, at least 3 runs per condition, recording turns, tokens, wall time, and test pass rate. Reports medians and spread, not just the best run. Counts wrong suggestions as well as right ones, since false positives can increase agent work.
+- [x] **Trigger evals (`evals/trigger-evals/cases.json`):** `10` positive prompts and `10` negative near-misses validated by `evals/run_evals.py` and `tests/test_evals.py`.
+- [x] **Task evals (`evals/*/graders/grade.py`):** `5` automated task eval cases on `tests/fixtures/mini_repo/` checking exact caller lists, confidence order before truncation, decorator edits, and signature/contract queries (`5/5` passing).
+- [x] **Static benchmark (`benchmarks/results/static_eval.json`):** `18` edit tasks (`6` each across `itsdangerous`, `pluggy`, `click`, `n = 3` runs/task) — median caller-file recall `1.000`, median confirmed precision `1.000`, median test-file recall `1.000` (`17/18` at `1.000`), median cold query `454.3 ms`, median warm query `238.8 ms`.
+- [ ] **Live agent A/B benchmark (`benchmarks/run.py --mode agent`):** run all `18` tasks × `3` runs per condition (`without_tools` vs `with_tools`) once API/Codex quota is available, measuring turns, tokens, wall time, false-positive impact, and test pass rate.
 
 ---
 
 ## 8. Claims policy
 
-- Only publish numbers that come from `benchmarks/results/`.
-- Each published number states the repo, the task count, the run count, and the condition. Example: "Median agent turns on 18 edit tasks across 3 pinned repos: 9 without the tools, 6 with the tools (3 runs per task)."
-- Remove any unmeasured figure from drafts. The earlier "62%" and "<45ms" figures are not used.
-- Known limitations appear near the top of the README, not at the bottom.
-- The README's completeness statement reads: "BlastRadius lists everything statically visible in the repo. It cannot see dynamic calls, string-based lookups, or reflection."
+- Only publish numbers that come from committed files in `benchmarks/results/`.
+- Each published number states the repo, the task count, the run count, and the condition.
+- Never publish unmeasured turn, token, or speed claims; report live agent A/B deltas only after `--mode agent` results are committed.
+- Known limitations appear near the top of `README.md`, not at the bottom.
+- The completeness statement reads: *"BlastRadius lists everything statically visible in the repo. It cannot see dynamic calls, string-based lookups, or reflection."*
 
 ---
 
-## 9. Build phases (v0.1)
+## 9. Build phases
 
-**Phase 0: Setup and fixture (half a day to two days)**
-- Choose an available PyPI package name (since `BlastRadius` and `blastradius-mcp` are already taken on PyPI) and initialize the GitHub repo, MIT license, `pyproject.toml`, `.mcp.json`, and `SKILL.md` stub.
-- Write a fixture repo of about 8 modules with known callers (including `__init__.py` re-exports, class methods, and tests), and write the expected outputs to a file before writing any code.
-- Survey existing symbol-navigation/impact MCP servers and Graphify. Write a short "how this differs" paragraph.
+### v0.1 Phases
 
-**Phase 1: Indexer and graph (about 1 week)**
-- Walk the repo, parse with `ast`, record definitions with file and line ranges.
-- Resolve calls and imports to definitions. Record unresolved attribute/name calls as `name-match-only` rather than guessing or dropping them.
-- Build the NetworkX graph. Test against the fixture's expected output with exact matching.
-- Add the per-file AST fact cache and edge re-resolution on file hash change.
+#### Phase 0: Setup and fixture — COMPLETED (`b087c48`)
+- [x] Choose distinct package name (`blastradius-skill`), initialize MIT repo (`amitkumar-ak-55/blast-radius`), `pyproject.toml`, `.mcp.json`, `.gitignore`, and `SKILL.md`.
+- [x] Build 12-file `tests/fixtures/mini_repo/` fixture (including `__init__.py` re-exports, class hierarchy, decorators, workers, routes, CLI, tests) and `tests/fixtures/expected_outputs.json`.
+- [x] Survey prior art (Graphify and symbol-impact MCP servers) and document the differentiation in `plan.md` and `README.md`.
 
-**Phase 2: Tools (about 1 week)**
-- Implement `get_symbol_callers`, `get_blast_radius`, and `get_type_definition` with explicit `repo_path` / workspace root resolution.
-- Implement confidence tags, deterministic confidence-first sorting, the 50-item truncation cap, and the output schema.
-- Test every tool's schema (including truncation, range inputs, and ambiguous names), not just the happy path.
+#### Phase 1: Indexer and graph — COMPLETED (`b087c48`, `0d38e16`, `ea49bf2`, `8146fc4`)
+- [x] Walk repo (`git ls-files` preferred + `.gitignore` fallback), parse with `ast`, record definitions with line ranges including decorator ranges.
+- [x] Resolve imports, `__init__.py` + `*` re-exports, `src/` layout, inheritance/`super()`, `@overload` dedup, builtins, decorators, and preserve unresolved attribute/string calls as `name-match-only`.
+- [x] Build `NetworkX` graph and verify exact matches against `expected_outputs.json`.
+- [x] Implement SHA-256 per-file AST fact cache (`.blastradius/cache.json`) with incremental re-parse, atomic `os.replace` writes, and read-only memory fallback.
 
-**Phase 3: MCP server and skill (3 to 4 days)**
-- Expose the tools through FastMCP over stdio and verify `.mcp.json` + `uvx` launch.
-- Write `SKILL.md`: when to call each tool, how to read confidence tags, and the completeness note. Explain the reasons, not just the rules.
-- Confirm the server works in Claude Code and Cursor, and that the skill triggers on the trigger evals.
+#### Phase 2: Tools — COMPLETED (`b087c48`, `8146fc4`)
+- [x] Implement `get_symbol_callers`, `get_blast_radius`, and `get_type_definition` with `repo_root` resolution chain and strict symlink/path containment.
+- [x] Implement confidence tags, deterministic confidence-first sorting before the 50-item truncation cap, canonical sorted JSON, and structured `error`/`warnings`.
+- [x] Cover truncation, line-range formats (`int`, `list[int]`, `"a-b"`), ambiguous bare names, BOM/CRLF/LF, >1 MB & binary guards, and containment edge cases in `tests/`.
 
-**Phase 4: Benchmark (about 1 week)**
-- Pick 2 or 3 pinned open-source Python repos of different sizes, each with a real test suite and a shared module.
-- Write 15 to 20 realistic edit tasks, each with a test command that defines success.
-- Run each task with and without the tools, at least 3 runs per condition. Commit the raw results.
+#### Phase 3: MCP server and skill — IN PROGRESS (verification remaining)
+- [x] Expose the three tools via `FastMCP` over stdio with `stderr`-only logging, `.mcp.json`, and `uvx`/console scripts.
+- [x] Write `SKILL.md`, `references/output-schema.md`, and `references/limitations.md`.
+- [x] Implement `scripts/install_check.py --stdio` and `evals/` (`10+10` trigger cases + `5` task eval graders).
+- [ ] Verify live MCP server registration and SKILL triggering interactively in Claude Code and Cursor.
 
-**Phase 5: Docs and publish (3 to 4 days)**
-- README: pitch, install in under five minutes (skill + MCP), before-and-after example, benchmark table, limitations, difference from Graphify.
-- Tag `v0.1.0` with release notes linking to the benchmark results.
-- Verify a fresh install on a clean machine or container before announcing.
+#### Phase 4: Benchmark — IN PROGRESS (live `--mode agent` run remaining)
+- [x] Pin `3` open-source Python repos (`pallets/itsdangerous`, `pytest-dev/pluggy`, `pallets/click`) in `benchmarks/repos.json`.
+- [x] Author `18` edit tasks (`6` per repo) with baseline test commands in `benchmarks/tasks/tasks.json`.
+- [x] Implement `--mode static` and `--mode agent` harness in `benchmarks/run.py` + `tests/test_benchmarks.py`.
+- [x] Run `--mode static --runs 3` (`18` tasks), commit `benchmarks/results/static_eval.json`, and publish static table in `README.md`.
+- [ ] Run `--mode agent --runs 3 --workers 3` once Codex/API quota is available and commit raw A/B results under `benchmarks/results/`.
 
-**Phase 6: Get it used (ongoing)**
-- Share in the Claude Code and Cursor communities with the benchmark results, not a pitch.
-- Collect feedback from about 10 real users. Log every issue, and fix the top three before adding features.
+#### Phase 4.5: Hardening & CI (`AGENTS.md` compliance) — COMPLETED (`8146fc4`)
+- [x] Enforce atomic cache writes, `utf-8-sig` + CRLF/LF parity, `1 MB` / `8 KB` NUL guards, symlink escape rejection, `stderr`-only logging, canonical JSON sorting, and structured errors.
+- [x] Configure `ruff` + strict `mypy` in `pyproject.toml` and pass cleanly (`ruff check`, `mypy src`, `pytest` `42 passed, 3 skipped` on Windows).
+- [x] Add `.github/workflows/ci.yml` covering `ubuntu-latest`, `windows-latest`, `macos-latest` × Python `3.10`, `3.13`.
 
-Rough total for v0.1: 5 to 6 weeks at part-time pace.
+#### Phase 5: Verification, Docs, and Release (`v0.1.0`) — NEXT UP
+- [x] Publish `README.md` with limitations near top, Graphify comparison, `<5 min` install, static benchmark table, and schema docs.
+- [ ] **5.1 Remote CI verification:** inspect GitHub Actions run on `main` and confirm all 6 matrix jobs (`ubuntu`, `windows`, `macos` × `3.10`, `3.13`) pass — specifically checking that symlink-loop and symlink-escape tests pass unskipped on Linux and macOS.
+- [ ] **5.2 Packaging & clean install check:** build wheel/sdist (`python -m build`), install into a fresh isolated venv/container (or `uvx --from . blastradius-skill`), and verify `blastradius-skill` entrypoint + `scripts/install_check.py --stdio` succeeds cleanly.
+- [ ] **5.3 Client compatibility check:** verify `.mcp.json` / `claude mcp add` + `SKILL.md` in a real Claude Code and Cursor session against a sample repo.
+- [ ] **5.4 Agent A/B decision gate:** run `benchmarks/run.py --mode agent --runs 3` if quota is available and commit raw results + updated `README.md` table; if quota remains unavailable, publish `v0.1.0` honestly scoped to the verified static evaluation and schedule the live A/B run for `v0.1.1`.
+- [ ] **5.5 Tag & release `v0.1.0`:** create annotated tag `v0.1.0`, push tag to `origin`, publish GitHub Release linking to `benchmarks/results/static_eval.json` and known limitations (plus optional PyPI release of `blastradius-skill`).
+
+#### Phase 6: Early Adoption & Feedback Loop (Post-v0.1.0)
+- [ ] Share `v0.1.0` with benchmark numbers and honest limitations in Claude Code and Cursor developer communities.
+- [ ] Collect feedback from ~10 real users across diverse Python project layouts (Django, FastAPI, monorepos, namespace packages, heavy async).
+- [ ] Log every bug/edge case and fix the top 3 accuracy or UX issues in `v0.1.x` patch releases before adding new capabilities.
+- [ ] **Exit criteria to start v0.2:** cross-platform CI verified green, `v0.1.0` released, top 3 user issues resolved, and user demand confirmed for TypeScript/frontend impact analysis.
+
+---
+
+### v0.2 Plan: TypeScript / TSX Support & `trace_error` (Scheduled Next Feature Milestone)
+
+> **Guardrail:** Per `AGENTS.md`, no TypeScript or `trace_error` code may be added to `src/blastradius/` until v0.1.0 exit criteria are met and v0.2 work explicitly begins.
+
+#### Architecture Preparation (Minimal Refactor, Preserving v0.1 Contracts)
+- [ ] **Parser interface (`src/blastradius/parsers/`):** extract a language-neutral per-file fact schema (`FileFacts`) so `indexer.py` dispatches `.py` files to `python_parser.py` (stdlib `ast`) and `.ts`, `.tsx`, `.js`, `.jsx` files to `ts_parser.py` (`tree-sitter`).
+- [ ] **Dependency justification (`pyproject.toml`):** evaluate and pin `tree-sitter` + `tree-sitter-typescript` (provides TypeScript + TSX grammars; verify prebuilt wheels across Linux/macOS/Windows Python `3.10`–`3.13` and record rationale in the v0.2 PR per `AGENTS.md`).
+- [ ] **Cache compatibility:** add `schema_version` (`"2"`) to `.blastradius/cache.json` so existing v0.1 caches cleanly rebuild without errors.
+
+#### v0.2 Phase A: TypeScript / TSX Indexing & Module Resolution
+- [ ] **Syntax extraction (`ts_parser.py`):**
+  - Definitions: functions, exported arrow/function-expression bindings (`const foo = (...) => ...`), classes, methods, interfaces/type aliases (`get_type_definition`), and React components.
+  - Line ranges: include leading decorators (`@Injectable()`) and export keywords (`export default`, `export async function`) so line-range edits map cleanly.
+  - References: call expressions (`foo()`, `this.bar()`, `obj.baz()`), `new ClassName()`, JSX component usages (`<Component />`), type references, and `extends`/`implements` heritage clauses.
+- [ ] **TS/JS module & path resolution (`ts_resolver.py`):**
+  - Relative ES imports (`./auth`, `../models/user`), extension omission (`.ts`, `.tsx`, `.js`, `.jsx`), and directory barrel `index.ts` / `index.tsx` re-exports (`export { x } from "./y"`, `export * from "./z"`).
+  - Read repo `tsconfig.json` / `jsconfig.json` safely inside `repo_root` containment to resolve `compilerOptions.baseUrl` and `compilerOptions.paths` (e.g., `@/* -> src/*`).
+  - Keep `node_modules` skipped and emit unresolved dynamic/ambient/external references only as `name-match-only` (when matching in-repo symbols) or exclude third-party-only identifiers.
+- [ ] **Invariants:** preserve `utf-8-sig` + CRLF/LF line numbering, `1 MB` size cap, `8 KB` NUL check, symlink containment, deterministic sorting, `50`-item truncation cap, and exact existing v0.1 Python tool behavior (`42+` v0.1 tests remain untouched/passing).
+
+#### v0.2 Phase B: `trace_error` MCP Tool
+- [ ] **New tool signature:** `trace_error(traceback_text: str, repo_path: str | None = None)` registered in `server.py` alongside the existing three tools.
+- [ ] **Stack frame parser:**
+  - Parse browser/V8/Chrome/React error stacks (`at fn (path:line:col)`, `at path:line:col`, bundled `webpack://` / Vite `/src/...` / `http://localhost:.../` URL prefixes), Node.js stacks, and Python tracebacks (`File "...", line N, in fn`).
+- [ ] **Safe path mapping & blast integration:**
+  - Normalize extracted frame paths relative to `repo_root` using strict containment (never read files outside `repo_root`; skip third-party/`node_modules`/stdlib frames as `external: true` summaries without failing the call).
+  - For each in-repo frame `(file, line)`, resolve the innermost enclosing definition, attach its direct callers (`direct` / `via-import` / `name-match-only`), and aggregate impacted `test_files` sorted deterministically before the `50`-item cap (`truncated: bool`).
+- [ ] **Schema & docs update (atomic with implementation):** document `trace_error` payload in `references/output-schema.md`, update `SKILL.md` triggers/instructions, and update `references/limitations.md` (source maps / minified stacks without source paths).
+
+#### v0.2 Phase C: Verification & Benchmarks
+- [ ] Add `tests/fixtures/mini_ts_repo/` (React/TS components, barrel `index.ts`, `tsconfig.json` `@/` paths, `.test.ts`/`.spec.tsx`, and browser/Python stack fixtures) + `expected_outputs_ts.json`.
+- [ ] Add cross-language monorepo tests, error-trace containment tests, CRLF/BOM TS tests, updated `evals/trigger-evals/cases.json` + TS/`trace_error` task evals, and a pinned TypeScript OSS repo benchmark suite before tagging `v0.2.0`.
+
+---
+
+### Post-v0.2 Roadmap Milestones (High-Level Gates)
+
+- **v0.3 (Architecture views):** add read-only architectural query tool(s) over the existing `NetworkX` graph — entry points, core modules (fan-in rank), shared utilities, module boundary crossings, circular dependencies (SCCs), and inferred/configured layer violations.
+- **v0.4 (Pillar 2 — Prediction):** surface hidden contracts (shared module state, config/env keys, schema/API boundary edges) and explainable risk scoring per symbol/change without hiding low-confidence candidates.
+- **v0.5 (Pillar 3 — Post-edit verification):** compare pre-edit blast-radius predictions against `git diff` + actual test outcomes (`pytest` / `vitest`) to measure real hit rate and calibrate risk weights.
 
 ---
 
 ## 10. Risks
 
-- **Precision problems inflate results.** Too many false callers can make agents do more work. Mitigation: confidence tags, confidence-first sorting before truncation, and a benchmark that counts wrong suggestions.
-- **Overclaiming.** Users will hit a dynamic call the tool missed. Mitigation: the completeness statement in the skill and the README, stated plainly.
-- **Scope creep.** TypeScript, architecture views, and IDE work are tempting early. Mitigation: the out-of-scope list in Section 4 is a checklist, and anything outside it becomes an issue for a later version.
-- **Competition.** Graphify and other symbol-navigation servers exist. Mitigation: the Phase 0 survey, and a README that names the difference: edit-time impact and test mapping.
-- **Over-planning.** Mitigation: Phase 0 and Phase 1 start this week, and the first demo runs on the fixture repo.
-- **Adoption.** An unused or unwired tool does nothing. Mitigation: strong trigger descriptions in `SKILL.md`, drop-in `.mcp.json` / `uvx` setup, and an optional Claude Code hook.
+- **Precision problems inflate results.** Too many false callers can make agents do more work. *Mitigation:* confidence tags, confidence-first sorting before truncation, and benchmarks tracking false positives.
+- **Overclaiming.** Users will hit dynamic dispatch, pytest fixtures, or source-mapped frontend code static analysis cannot see. *Mitigation:* prominent completeness statement in `SKILL.md` and top of `README.md`.
+- **Scope creep.** Architecture views, risk scoring, and TS work before releasing and testing `v0.1.0` delay real feedback. *Mitigation:* `AGENTS.md` forbids unscheduled feature code; `v0.2` remains gated on Phase 5–6 completion.
+- **Platform/filesystem divergence.** Symlinks, `git` availability, CRLF endings, and path separators vary across Windows/macOS/Linux. *Mitigation:* POSIX normalization, `os.replace` cache writes, non-privileged containment guards, and 6-job CI matrix across all three OSes.
+- **Cross-language graph bloat in v0.2.** Frontend repos have large `node_modules` and generated bundles. *Mitigation:* strict ignored directories, `.gitignore` precedence, `1 MB` size limit, and isolated parser adapters.
+- **Adoption.** An unused or hard-to-wire MCP server does nothing. *Mitigation:* concise `SKILL.md` triggers, `uvx` + `.mcp.json` quickstart, and `install_check.py --stdio`.
 
 ---
 
 ## 11. Decisions & open questions
 
-1. **PyPI / package name (action required in Phase 0):** `BlastRadius` (Terraform D3 visualizer) and `blastradius-mcp` (cross-repo infra memory) already exist on PyPI, and `Aaaaarin/blast-radius` / `vk0dev/code-impact-mcp` exist on GitHub. Choose a distinct PyPI distribution name (e.g., `pyblastradius`, `blastradius-skill`, or `editradius`) before publishing `pyproject.toml` and `uvx` instructions.
-2. **License:** MIT is confirmed as the default.
-3. **Benchmark repos:** Choose 2 or 3 pinned Python repos with real test suites and clear shared modules (e.g., fast-running `pytest` libraries without heavy C extensions).
-4. **Graphify compatibility:** Keep BlastRadius's own graph format for v0.1. Decide later whether to add an importer for Graphify's output.
+1. **PyPI / distribution name — RESOLVED:** `blastradius-skill` (`blastradius` and `blastradius-skill` console/uvx entry points in `pyproject.toml`), avoiding conflict with existing `BlastRadius` and `blastradius-mcp` PyPI packages.
+2. **License — RESOLVED:** MIT (`LICENSE`).
+3. **v0.1 Benchmark repos — RESOLVED:** `pallets/itsdangerous` (`672971d`), `pytest-dev/pluggy` (`baa68a2`), and `pallets/click` (`08b803c`), configured in `benchmarks/repos.json`.
+4. **Graphify compatibility — DEFERRED:** Keep BlastRadius's own `.blastradius/cache.json` format for v0.1–v0.2; revisit Graphify export/import only if user feedback asks for it.
+5. **PyPI upload vs GitHub `uvx` for `v0.1.0` — OPEN (Phase 5):** Decide whether to publish `blastradius-skill` directly to PyPI (shortening install to `uvx blastradius-skill`) alongside the GitHub Release, or launch GitHub-first (`uvx --from git+...`).
+6. **Live `--mode agent` runner & quota — OPEN (Phase 5):** Re-run `benchmarks/run.py --mode agent --runs 3` once Codex/API quota resets (or verify an alternative supported CLI flag) before publishing any live token/turn comparison.
+7. **v0.2 `tsconfig.json` & source-map scope — OPEN (v0.2 start):** Confirm whether `v0.2.0` uses pure `tsconfig.json` `paths` + `baseUrl` or also parses Vite/Next alias files, and whether `trace_error` supports inline `.map` lookup as `v0.2.1`.
 
 ---
 
-## 12. Publishing (for the owner to run)
+## 12. Publishing & Release Checklist (`v0.1.0`)
 
-These steps need your GitHub account, so they are not automated. Adjust the repo/package name if needed based on Section 11.
+Repository [`amitkumar-ak-55/blast-radius`](https://github.com/amitkumar-ak-55/blast-radius) is created and `main` is pushed up to `8146fc4`. Complete the remaining release steps in order:
 
-```bash
-mkdir blastradius && cd blastradius
-git init -b main
-# copy the files from this plan into the repo as they are built
-git add . && git commit -m "Initial plan and scaffold"
-gh repo create blastradius --public --source=. --push --description "Call-graph and blast-radius navigation skill for coding agents"
-```
-
-Before publishing a skill publicly, check the current install method for skill + MCP repositories and verify that a fresh install works on a clean machine or in a clean container.
+1. **Verify CI on `main`:** confirm all 6 matrix combinations (`ubuntu-latest`, `windows-latest`, `macos-latest` × Python `3.10`, `3.13`) pass in GitHub Actions (`.github/workflows/ci.yml`).
+2. **Test clean packaging & `uvx` launch:**
+   ```bash
+   python -m build
+   uvx --from ./dist/blastradius_skill-0.1.0-py3-none-any.whl blastradius-skill --help
+   python scripts/install_check.py --stdio
+   ```
+3. **Interactive smoke check:** verify `.mcp.json` / `claude mcp add` and `SKILL.md` in Claude Code and Cursor on a real repo.
+4. **Tag and push `v0.1.0`:**
+   ```bash
+   git tag -a v0.1.0 -m "BlastRadius v0.1.0: Python static call-graph & blast-radius MCP skill"
+   git push origin v0.1.0
+   ```
+5. **Create GitHub Release (`v0.1.0`):** attach/link `benchmarks/results/static_eval.json`, summarize observed metrics honestly (repo, task count, run count), and link `references/limitations.md`.
+6. *(Optional)* Publish `blastradius-skill` to PyPI and update `.mcp.json` / `README.md` quickstart if publishing to PyPI for `v0.1.0`.
 
 ---
 
 ## 13. Immediate next steps
 
-1. Pick the available PyPI package name and complete the short prior-art survey (including Graphify).
-2. Create the Phase 0 scaffold (`pyproject.toml`, `LICENSE`, `.mcp.json`, `SKILL.md` stub) and the `mini_repo` fixture with expected outputs.
-3. Write the first indexer test, watch it fail, then make it pass.
-4. Set a date for the first end-to-end demo on the fixture repo.
+1. Check the latest GitHub Actions workflow run for commit `8146fc4` (and this `plan.md` update) across Ubuntu, macOS, and Windows.
+2. Run a clean wheel build + isolated `uvx` install smoke test and verify `blastradius-skill` in Claude Code and Cursor.
+3. Run `python benchmarks/run.py --mode agent --runs 3 --workers 3` when API/Codex quota is available (or finalize the v0.1.0 static-baseline release notes).
+4. Tag and publish **`v0.1.0`**, then begin Phase 6 feedback collection with ~10 real users before kicking off **`v0.2` (TypeScript/TSX + `trace_error`)**.
