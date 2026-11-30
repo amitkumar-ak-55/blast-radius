@@ -11,13 +11,15 @@ from urllib.parse import unquote, urlparse
 
 try:
     from mcp.server.mcpserver import Context, MCPServer
-    from mcp.types import ToolAnnotations
+    from mcp.types import ClientCapabilities, RootsCapability, ToolAnnotations
 except ImportError:  # pragma: no cover — compatibility with mcp v1.x
     from mcp.server.fastmcp import Context, FastMCP as MCPServer  # type: ignore[attr-defined,no-redef,unused-ignore]
 
     try:
-        from mcp.types import ToolAnnotations
+        from mcp.types import ClientCapabilities, RootsCapability, ToolAnnotations
     except ImportError:
+        ClientCapabilities = None  # type: ignore[assignment,misc]
+        RootsCapability = None  # type: ignore[assignment,misc]
         ToolAnnotations = None  # type: ignore[assignment,misc]
 
 from blastradius.blast import (
@@ -154,11 +156,20 @@ def resolve_repo_root(
 
 
 async def _extract_mcp_roots(ctx: Any | None) -> list[Path]:
-    """Query MCP client roots if a session context is available."""
+    """Query MCP client roots if the client declared roots capability."""
     if ctx is None:
         return []
     try:
         session = ctx.session
+        if (
+            ClientCapabilities is not None
+            and RootsCapability is not None
+            and hasattr(session, "check_client_capability")
+            and not session.check_client_capability(
+                ClientCapabilities(roots=RootsCapability())
+            )
+        ):
+            return []
         result = await session.list_roots()
     except Exception as exc:
         logger.debug("MCP session list_roots unavailable: %s", exc)

@@ -399,3 +399,34 @@ def test_symlink_escape_rejected_without_os_privilege(
     res = run_get_blast_radius("escape.py", 1, repo_path=str(repo))
     assert res["truncated"] is False
     assert "outside" in res.get("error", "")
+
+
+def test_extract_mcp_roots_respects_client_capability(tmp_path: Path) -> None:
+    """Do not send roots/list unless client declared roots capability."""
+    from types import SimpleNamespace
+
+    from blastradius.server import _extract_mcp_roots
+
+    called = False
+
+    class _NoRootsSession:
+        def check_client_capability(self, _cap: object) -> bool:
+            return False
+
+        async def list_roots(self) -> object:
+            nonlocal called
+            called = True
+            return SimpleNamespace(roots=[])
+
+    assert _run_coro_sync(_extract_mcp_roots(SimpleNamespace(session=_NoRootsSession()))) == []
+    assert called is False
+
+    class _WithRootsSession:
+        def check_client_capability(self, _cap: object) -> bool:
+            return True
+
+        async def list_roots(self) -> object:
+            return SimpleNamespace(roots=[SimpleNamespace(uri=tmp_path.resolve().as_uri())])
+
+    roots = _run_coro_sync(_extract_mcp_roots(SimpleNamespace(session=_WithRootsSession())))
+    assert roots == [tmp_path.resolve()]
