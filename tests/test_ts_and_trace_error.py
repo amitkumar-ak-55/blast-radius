@@ -227,13 +227,22 @@ def test_trace_error_browser_python_firefox_and_security(
     assert tmp_path.resolve().as_posix() not in serialized
     assert str(ts_repo) not in serialized
 
-    # 2. Firefox / Safari format (`symbol@path:line:col`)
+    # 2. Firefox / Safari format (`symbol@path:line:col`) and Vite `/@fs/` filesystem URLs
     ff_res = run_trace_error(
         "formatEmail@webpack:///./src/utils/format.ts:3:10\n",
         repo_path=str(ts_repo),
     )
     assert ff_res["in_repo_frames"] == 1
     assert ff_res["frames"][0]["enclosing_function"] == "formatEmail"
+
+    fs_url = (
+        f"    at UserCard (http://localhost:5173/@fs/{abs_card.as_posix().lstrip('/')}:10:15)\n"
+        if abs_card.as_posix().startswith("/")
+        else f"    at UserCard (http://localhost:5173/@fs/{abs_card.as_posix()}:10:15)\n"
+    )
+    fs_res = run_trace_error(fs_url, repo_path=str(ts_repo))
+    assert fs_res["in_repo_frames"] == 1
+    assert fs_res["frames"][0]["file"] == "src/components/UserCard.tsx"
 
     # 3. Python traceback against mini_repo copy
     py_repo = tmp_path / "mini_repo"

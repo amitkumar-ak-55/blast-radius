@@ -104,13 +104,15 @@ def parse_traceback(traceback_text: str) -> list[StackFrame]:
     return frames
 
 
-def _clean_frame_location(raw_loc: str) -> str | None:
-    """Normalize bundler/browser URI prefixes and return None for external/synthetic locs."""
+def _clean_frame_location(raw_loc: str) -> tuple[str, bool] | None:
+    """Normalize bundler/browser URI prefixes into ``(cleaned_path, is_web_root)``."""
     loc = raw_loc.strip()
     if not loc or loc.startswith(("<", "node:", "internal/")):
         return None
     if loc in ("native", "<anonymous>"):
         return None
+
+    is_web_root = False
 
     # Strip bundler prefixes before URL parsing.
     for prefix in (
@@ -128,6 +130,7 @@ def _clean_frame_location(raw_loc: str) -> str | None:
     if loc.startswith(("http://", "https://")):
         parsed = urlparse(loc)
         loc = unquote(parsed.path or "")
+        is_web_root = True
     elif loc.startswith("file://"):
         parsed = urlparse(loc)
         p = unquote(parsed.path or "")
@@ -143,32 +146,35 @@ def _clean_frame_location(raw_loc: str) -> str | None:
         loc = loc[4:]
         if len(loc) >= 3 and loc[0] == "/" and loc[2] == ":":
             loc = loc[1:]
+        is_web_root = False
 
     lower = f"/{loc.lstrip('/')}"
     if any(marker in lower for marker in _EXTERNAL_MARKERS):
         return None
     if loc.startswith("node_modules/"):
         return None
-    return loc
+    return loc, is_web_root
 
 
 def _map_frame_to_repo(raw_loc: str, repo_root: Path) -> str | None:
     """Map a stack frame location safely inside repo_root, rejecting escapes/externals."""
-    cleaned = _clean_frame_location(raw_loc)
-    if cleaned is None:
+    cleaned_info = _clean_frame_location(raw_loc)
+    if cleaned_info is None:
         return None
+    cleaned, is_web_root = cleaned_info
 
     root_resolved = repo_root.resolve()
     candidates: list[Path] = []
-    p = Path(cleaned)
-    if p.is_absolute():
-        candidates.append(p)
-    elif cleaned.startswith("/"):
-        # Handle Vite/browser URL root paths like `/src/App.tsx` relative to repo_root first.
+    if is_web_root:
         candidates.append(root_resolved / cleaned.lstrip("/"))
-        candidates.append(p)
     else:
-        candidates.append(root_resolved / cleaned.lstrip("./"))
+        p = Path(cleaned)
+        if p.is_absolute():
+            candidates.append(p)
+        elif cleaned.startswith("/"):
+            candidates.append(root_resolved / cleaned.lstrip("/"))
+        else:
+            candidates.append(root_resolved / cleaned.lstrip("./"))
 
     for cand in candidates:
         try:
