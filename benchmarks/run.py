@@ -32,7 +32,9 @@ from blastradius.server import (  # noqa: E402
 
 BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
 REPOS_CONFIG_PATH = BENCHMARKS_DIR / "repos.json"
+TS_REPOS_CONFIG_PATH = BENCHMARKS_DIR / "repos_ts.json"
 TASKS_PATH = BENCHMARKS_DIR / "tasks" / "tasks.json"
+TS_TASKS_PATH = BENCHMARKS_DIR / "tasks" / "tasks_ts.json"
 RESULTS_DIR = BENCHMARKS_DIR / "results"
 
 
@@ -544,6 +546,12 @@ def main() -> int:
     """CLI entry point for BlastRadius benchmarks."""
     parser = argparse.ArgumentParser(description="Run BlastRadius benchmarks.")
     parser.add_argument(
+        "--suite",
+        choices=["python", "typescript"],
+        default="python",
+        help="Benchmark language suite: pinned Python repos or TypeScript repos.",
+    )
+    parser.add_argument(
         "--mode",
         choices=["static", "agent"],
         default="static",
@@ -566,8 +574,10 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=None, help="Output JSON path.")
     args = parser.parse_args()
 
-    repos_cfg = json.loads(REPOS_CONFIG_PATH.read_text(encoding="utf-8"))
-    tasks = json.loads(TASKS_PATH.read_text(encoding="utf-8"))
+    repos_cfg_path = TS_REPOS_CONFIG_PATH if args.suite == "typescript" else REPOS_CONFIG_PATH
+    tasks_cfg_path = TS_TASKS_PATH if args.suite == "typescript" else TASKS_PATH
+    repos_cfg = json.loads(repos_cfg_path.read_text(encoding="utf-8"))
+    tasks = json.loads(tasks_cfg_path.read_text(encoding="utf-8"))
     if args.task_ids:
         wanted = set(args.task_ids)
         tasks = [t for t in tasks if t["id"] in wanted]
@@ -575,9 +585,11 @@ def main() -> int:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     if args.mode == "static":
         report = run_static_benchmark(tasks, repos_cfg, args.repos_dir, runs=args.runs)
-        out_path = args.out or (RESULTS_DIR / "static_eval.json")
+        default_name = "static_eval_ts.json" if args.suite == "typescript" else "static_eval.json"
+        out_path = args.out or (RESULTS_DIR / default_name)
     else:
-        out_path = args.out or (RESULTS_DIR / "agent_eval.json")
+        default_name = "agent_eval_ts.json" if args.suite == "typescript" else "agent_eval.json"
+        out_path = args.out or (RESULTS_DIR / default_name)
         report = run_agent_benchmark(
             tasks,
             repos_cfg,

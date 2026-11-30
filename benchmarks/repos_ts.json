@@ -1,0 +1,16 @@
+{
+  "ky": {
+    "url": "https://github.com/sindresorhus/ky.git",
+    "commit": "3541888878c4d303a8bc2ad61815f4e048f55a5d",
+    "ts_files": 98,
+    "test_command": "npx ava",
+    "notes": "Pinned TypeScript Fetch HTTP client repository with NodeNext .js->.ts specifiers."
+  },
+  "immer": {
+    "url": "https://github.com/immerjs/immer.git",
+    "commit": "b80ac34777bbab332d0aa3ded8dc81dc246c1eb9",
+    "ts_files": 54,
+    "test_command": "npx vitest run",
+    "notes": "Pinned TypeScript/JS immutable state library with barrel exports and .ts/.js/.tsx tests."
+  }
+}

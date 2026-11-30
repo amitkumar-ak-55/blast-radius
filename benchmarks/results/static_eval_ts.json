@@ -1,0 +1,295 @@
+{
+  "mode": "static",
+  "repos": {
+    "ky": {
+      "url": "https://github.com/sindresorhus/ky.git",
+      "commit": "3541888878c4d303a8bc2ad61815f4e048f55a5d",
+      "ts_files": 98,
+      "test_command": "npx ava",
+      "notes": "Pinned TypeScript Fetch HTTP client repository with NodeNext .js->.ts specifiers."
+    },
+    "immer": {
+      "url": "https://github.com/immerjs/immer.git",
+      "commit": "b80ac34777bbab332d0aa3ded8dc81dc246c1eb9",
+      "ts_files": 54,
+      "test_command": "npx vitest run",
+      "notes": "Pinned TypeScript/JS immutable state library with barrel exports and .ts/.js/.tsx tests."
+    }
+  },
+  "task_count": 8,
+  "runs_per_task": 3,
+  "summary": {
+    "cold_query_ms": {
+      "min": 748.038,
+      "median": 1204.0309,
+      "max": 1888.9652
+    },
+    "warm_query_ms": {
+      "min": 302.2454,
+      "median": 391.5313,
+      "max": 624.4088
+    },
+    "caller_file_recall": {
+      "min": 1.0,
+      "median": 1.0,
+      "max": 1.0
+    },
+    "test_file_recall": {
+      "min": 1.0,
+      "median": 1.0,
+      "max": 1.0
+    },
+    "confirmed_caller_precision": {
+      "min": 1.0,
+      "median": 1.0,
+      "max": 1.0
+    },
+    "payload_to_naive_ratio": {
+      "min": 0.071,
+      "median": 0.2073,
+      "max": 0.5999
+    }
+  },
+  "tasks": [
+    {
+      "id": "ky-01-retry-timing-header",
+      "repo": "ky",
+      "symbol": "source.core.retry-timing.getRetryTimingHeader",
+      "runs": 3,
+      "cold_ms": {
+        "min": 1821.2148,
+        "median": 1846.7565,
+        "max": 2076.1279
+      },
+      "warm_ms": {
+        "min": 546.1475,
+        "median": 555.0711,
+        "max": 560.2583
+      },
+      "total_callers": 5,
+      "total_affected": 56,
+      "name_match_only_callers": 0,
+      "caller_file_recall": 1.0,
+      "test_file_recall": 1.0,
+      "confirmed_caller_precision": 1.0,
+      "missed_expected_callers": [],
+      "missed_expected_tests": [],
+      "tool_payload_bytes": 12489,
+      "naive_full_files_bytes": 67362,
+      "payload_to_naive_ratio": 0.1854,
+      "truncated_callers": false,
+      "truncated_blast": true,
+      "typedef_found": true
+    },
+    {
+      "id": "ky-02-calculate-retry-delay",
+      "repo": "ky",
+      "symbol": "source.core.retry-timing.calculateRetryTimingDelay",
+      "runs": 3,
+      "cold_ms": {
+        "min": 1873.7706,
+        "median": 1888.9652,
+        "max": 2011.6657
+      },
+      "warm_ms": {
+        "min": 547.5466,
+        "median": 562.7775,
+        "max": 569.2793
+      },
+      "total_callers": 17,
+      "total_affected": 56,
+      "name_match_only_callers": 0,
+      "caller_file_recall": 1.0,
+      "test_file_recall": 1.0,
+      "confirmed_caller_precision": 1.0,
+      "missed_expected_callers": [],
+      "missed_expected_tests": [],
+      "tool_payload_bytes": 19183,
+      "naive_full_files_bytes": 67362,
+      "payload_to_naive_ratio": 0.2848,
+      "truncated_callers": false,
+      "truncated_blast": true,
+      "typedef_found": true
+    },
+    {
+      "id": "ky-03-supported-response-types",
+      "repo": "ky",
+      "symbol": "source.core.constants.getSupportedResponseTypes",
+      "runs": 3,
+      "cold_ms": {
+        "min": 1537.9365,
+        "median": 1732.4706,
+        "max": 1971.3972
+      },
+      "warm_ms": {
+        "min": 424.276,
+        "median": 624.4088,
+        "max": 786.3407
+      },
+      "total_callers": 2,
+      "total_affected": 51,
+      "name_match_only_callers": 0,
+      "caller_file_recall": 1.0,
+      "test_file_recall": 1.0,
+      "confirmed_caller_precision": 1.0,
+      "missed_expected_callers": [],
+      "missed_expected_tests": [],
+      "tool_payload_bytes": 10281,
+      "naive_full_files_bytes": 68824,
+      "payload_to_naive_ratio": 0.1494,
+      "truncated_callers": false,
+      "truncated_blast": true,
+      "typedef_found": true
+    },
+    {
+      "id": "ky-04-force-retry-error",
+      "repo": "ky",
+      "symbol": "source.errors.ForceRetryError.ForceRetryError",
+      "runs": 3,
+      "cold_ms": {
+        "min": 1451.7142,
+        "median": 1530.3965,
+        "max": 1559.6747
+      },
+      "warm_ms": {
+        "min": 407.4182,
+        "median": 428.1862,
+        "max": 435.9794
+      },
+      "total_callers": 16,
+      "total_affected": 54,
+      "name_match_only_callers": 0,
+      "caller_file_recall": 1.0,
+      "test_file_recall": 1.0,
+      "confirmed_caller_precision": 1.0,
+      "missed_expected_callers": [],
+      "missed_expected_tests": [],
+      "tool_payload_bytes": 17866,
+      "naive_full_files_bytes": 216376,
+      "payload_to_naive_ratio": 0.0826,
+      "truncated_callers": false,
+      "truncated_blast": true,
+      "typedef_found": true
+    },
+    {
+      "id": "immer-01-handle-cross-reference",
+      "repo": "immer",
+      "symbol": "src.core.finalize.handleCrossReference",
+      "runs": 3,
+      "cold_ms": {
+        "min": 804.281,
+        "median": 865.1592,
+        "max": 865.9239
+      },
+      "warm_ms": {
+        "min": 328.0256,
+        "median": 354.8764,
+        "max": 368.6194
+      },
+      "total_callers": 4,
+      "total_affected": 100,
+      "name_match_only_callers": 0,
+      "caller_file_recall": 1.0,
+      "test_file_recall": 1.0,
+      "confirmed_caller_precision": 1.0,
+      "missed_expected_callers": [],
+      "missed_expected_tests": [],
+      "tool_payload_bytes": 11320,
+      "naive_full_files_bytes": 49381,
+      "payload_to_naive_ratio": 0.2292,
+      "truncated_callers": false,
+      "truncated_blast": true,
+      "typedef_found": true
+    },
+    {
+      "id": "immer-02-current",
+      "repo": "immer",
+      "symbol": "src.core.current.current",
+      "runs": 3,
+      "cold_ms": {
+        "min": 740.0651,
+        "median": 748.038,
+        "max": 820.8793
+      },
+      "warm_ms": {
+        "min": 298.3512,
+        "median": 302.2454,
+        "max": 307.3046
+      },
+      "total_callers": 23,
+      "total_affected": 9,
+      "name_match_only_callers": 0,
+      "caller_file_recall": 1.0,
+      "test_file_recall": 1.0,
+      "confirmed_caller_precision": 1.0,
+      "missed_expected_callers": [],
+      "missed_expected_tests": [],
+      "tool_payload_bytes": 12640,
+      "naive_full_files_bytes": 21070,
+      "payload_to_naive_ratio": 0.5999,
+      "truncated_callers": false,
+      "truncated_blast": false,
+      "typedef_found": true
+    },
+    {
+      "id": "immer-03-is-draftable",
+      "repo": "immer",
+      "symbol": "src.utils.common.isDraftable",
+      "runs": 3,
+      "cold_ms": {
+        "min": 759.0436,
+        "median": 760.7722,
+        "max": 808.3352
+      },
+      "warm_ms": {
+        "min": 319.9291,
+        "median": 324.0199,
+        "max": 326.8498
+      },
+      "total_callers": 14,
+      "total_affected": 100,
+      "name_match_only_callers": 0,
+      "caller_file_recall": 1.0,
+      "test_file_recall": 1.0,
+      "confirmed_caller_precision": 1.0,
+      "missed_expected_callers": [],
+      "missed_expected_tests": [],
+      "tool_payload_bytes": 16179,
+      "naive_full_files_bytes": 63786,
+      "payload_to_naive_ratio": 0.2536,
+      "truncated_callers": false,
+      "truncated_blast": true,
+      "typedef_found": true
+    },
+    {
+      "id": "immer-04-shallow-copy",
+      "repo": "immer",
+      "symbol": "src.utils.common.shallowCopy",
+      "runs": 3,
+      "cold_ms": {
+        "min": 735.7936,
+        "median": 877.6653,
+        "max": 1056.6886
+      },
+      "warm_ms": {
+        "min": 311.4452,
+        "median": 335.9337,
+        "max": 435.1086
+      },
+      "total_callers": 5,
+      "total_affected": 100,
+      "name_match_only_callers": 0,
+      "caller_file_recall": 1.0,
+      "test_file_recall": 1.0,
+      "confirmed_caller_precision": 1.0,
+      "missed_expected_callers": [],
+      "missed_expected_tests": [],
+      "tool_payload_bytes": 11666,
+      "naive_full_files_bytes": 164420,
+      "payload_to_naive_ratio": 0.071,
+      "truncated_callers": false,
+      "truncated_blast": true,
+      "typedef_found": true
+    }
+  ]
+}

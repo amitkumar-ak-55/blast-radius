@@ -1,0 +1,162 @@
+[
+  {
+    "id": "ky-01-retry-timing-header",
+    "repo": "ky",
+    "title": "Add header parameter to getRetryTimingHeader",
+    "kind": "signature_change",
+    "filepath": "source/core/retry-timing.ts",
+    "modified_lines": "25-49",
+    "symbol": "source.core.retry-timing.getRetryTimingHeader",
+    "prompt": "Update `getRetryTimingHeader` in `source/core/retry-timing.ts` and update all callers and tests across the repository.",
+    "expected_caller_files": [
+      "source/core/Ky.ts",
+      "test/retry-timing.ts"
+    ],
+    "expected_test_files": [
+      "test/retry-timing.ts"
+    ],
+    "test_command": "npx ava test/retry-timing.ts"
+  },
+  {
+    "id": "ky-02-calculate-retry-delay",
+    "repo": "ky",
+    "title": "Extend calculateRetryTimingDelay options",
+    "kind": "signature_change",
+    "filepath": "source/core/retry-timing.ts",
+    "modified_lines": "151-173",
+    "symbol": "source.core.retry-timing.calculateRetryTimingDelay",
+    "prompt": "Extend `calculateRetryTimingDelay` in `source/core/retry-timing.ts` and update all callers and tests.",
+    "expected_caller_files": [
+      "source/core/Ky.ts",
+      "test/retry-timing.ts"
+    ],
+    "expected_test_files": [
+      "test/retry-timing.ts"
+    ],
+    "test_command": "npx ava test/retry-timing.ts"
+  },
+  {
+    "id": "ky-03-supported-response-types",
+    "repo": "ky",
+    "title": "Change return structure of getSupportedResponseTypes",
+    "kind": "return_type",
+    "filepath": "source/core/constants.ts",
+    "modified_lines": "58-60",
+    "symbol": "source.core.constants.getSupportedResponseTypes",
+    "prompt": "Update `getSupportedResponseTypes` in `source/core/constants.ts` and check every caller and exported index reference.",
+    "expected_caller_files": [
+      "source/core/Ky.ts",
+      "source/index.ts"
+    ],
+    "expected_test_files": [
+      "test/base-url.ts"
+    ],
+    "test_command": "npx ava test/base-url.ts"
+  },
+  {
+    "id": "ky-04-force-retry-error",
+    "repo": "ky",
+    "title": "Add required property to ForceRetryError",
+    "kind": "class_signature",
+    "filepath": "source/errors/ForceRetryError.ts",
+    "modified_lines": "11-52",
+    "symbol": "source.errors.ForceRetryError.ForceRetryError",
+    "prompt": "Modify `ForceRetryError` in `source/errors/ForceRetryError.ts` and inspect all throw sites, type guards, and tests.",
+    "expected_caller_files": [
+      "source/core/Ky.ts",
+      "source/utils/type-guards.ts",
+      "test/errors.ts",
+      "test/retry.ts",
+      "test/type-guards.ts"
+    ],
+    "expected_test_files": [
+      "test/errors.ts",
+      "test/retry.ts",
+      "test/type-guards.ts"
+    ],
+    "test_command": "npx ava test/errors.ts test/retry.ts test/type-guards.ts"
+  },
+  {
+    "id": "immer-01-handle-cross-reference",
+    "repo": "immer",
+    "title": "Add flag parameter to handleCrossReference",
+    "kind": "signature_change",
+    "filepath": "src/core/finalize.ts",
+    "modified_lines": "278-327",
+    "symbol": "src.core.finalize.handleCrossReference",
+    "prompt": "Modify `handleCrossReference` in `src/core/finalize.ts` and update every internal proxy/plugin caller.",
+    "expected_caller_files": [
+      "src/core/proxy.ts",
+      "src/plugins/arrayMethods.ts",
+      "src/plugins/mapset.ts"
+    ],
+    "expected_test_files": [
+      "__tests__/map-set.js",
+      "__tests__/array-methods-filter-length.js"
+    ],
+    "test_command": "npx vitest run __tests__/map-set.js __tests__/array-methods-filter-length.js"
+  },
+  {
+    "id": "immer-02-current",
+    "repo": "immer",
+    "title": "Modify current snapshot helper behavior",
+    "kind": "behavior_change",
+    "filepath": "src/core/current.ts",
+    "modified_lines": "18-21",
+    "symbol": "src.core.current.current",
+    "prompt": "Update `current` in `src/core/current.ts` and check every caller and test verifying snapshots.",
+    "expected_caller_files": [
+      "__tests__/current.js",
+      "__tests__/type-external.ts",
+      "src/core/immerClass.ts"
+    ],
+    "expected_test_files": [
+      "__tests__/current.js",
+      "__tests__/type-external.ts"
+    ],
+    "test_command": "npx vitest run __tests__/current.js __tests__/type-external.ts"
+  },
+  {
+    "id": "immer-03-is-draftable",
+    "repo": "immer",
+    "title": "Update isDraftable predicate behavior",
+    "kind": "behavior_change",
+    "filepath": "src/utils/common.ts",
+    "modified_lines": "46-57",
+    "symbol": "src.utils.common.isDraftable",
+    "prompt": "Update `isDraftable` in `src/utils/common.ts` and identify all internal callers and unit tests.",
+    "expected_caller_files": [
+      "__tests__/isDraftable.js",
+      "src/core/current.ts",
+      "src/core/finalize.ts",
+      "src/core/immerClass.ts",
+      "src/core/proxy.ts",
+      "src/plugins/mapset.ts",
+      "src/plugins/patches.ts",
+      "src/utils/common.ts"
+    ],
+    "expected_test_files": [
+      "__tests__/isDraftable.js"
+    ],
+    "test_command": "npx vitest run __tests__/isDraftable.js"
+  },
+  {
+    "id": "immer-04-shallow-copy",
+    "repo": "immer",
+    "title": "Add option to shallowCopy helper",
+    "kind": "signature_change",
+    "filepath": "src/utils/common.ts",
+    "modified_lines": "220-278",
+    "symbol": "src.utils.common.shallowCopy",
+    "prompt": "Modify `shallowCopy` in `src/utils/common.ts` and update all callers and base copy tests.",
+    "expected_caller_files": [
+      "__tests__/base.js",
+      "src/core/current.ts",
+      "src/core/proxy.ts"
+    ],
+    "expected_test_files": [
+      "__tests__/base.js"
+    ],
+    "test_command": "npx vitest run __tests__/base.js"
+  }
+]

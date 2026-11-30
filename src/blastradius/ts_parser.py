@@ -908,7 +908,8 @@ class _TsFactExtractor:
 
 def parse_ts_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     """Parse already-decoded TypeScript/TSX/JS/JSX source text into FileFacts."""
-    parser = _TSX_PARSER if posix.endswith((".tsx", ".jsx")) else _TS_PARSER
+    # Parse .js with TSX grammar so React/CRA files with JSX in .js parse without errors.
+    parser = _TSX_PARSER if posix.endswith((".tsx", ".jsx", ".js")) else _TS_PARSER
     tree = parser.parse(source.encode("utf-8"))
     extractor = _TsFactExtractor(posix, source, lines)
     if tree.root_node.has_error:

@@ -202,9 +202,9 @@ Continuous integration is configured in [.github/workflows/ci.yml](.github/workf
 
 ## Benchmarks
 
-Raw benchmark data is committed in [benchmarks/results/static_eval.json](benchmarks/results/static_eval.json) and reproducible via [benchmarks/run.py](benchmarks/run.py).
+Raw benchmark data is committed in [benchmarks/results/static_eval.json](benchmarks/results/static_eval.json) and [benchmarks/results/static_eval_ts.json](benchmarks/results/static_eval_ts.json), and reproducible via [benchmarks/run.py](benchmarks/run.py).
 
-### Static Analysis Evaluation (18 tasks, 3 pinned repos, n = 3 runs per task)
+### Python Static Analysis Evaluation (18 tasks, 3 pinned repos, n = 3 runs per task)
 
 Evaluated across `pallets/itsdangerous` (`672971d`, 15 files), `pytest-dev/pluggy` (`baa68a2`, 36 files), and `pallets/click` (`08b803c`, 91 files), running `get_symbol_callers`, `get_blast_radius`, and `get_type_definition` on 18 refactoring targets (`6` per repository; cold index vs. cached warm query):
 
@@ -219,15 +219,31 @@ Evaluated across `pallets/itsdangerous` (`672971d`, 15 files), `pytest-dev/plugg
 
 The one partial test-recall case (`pluggy-06-raise-wrapfail`) missed `testing/test_invocations.py` because that test invokes the target indirectly through `pluggy`'s dynamic `PluginManager.hook()` dispatch rather than a direct static call.
 
+### TypeScript Static Analysis Evaluation (8 tasks, 2 pinned repos, n = 3 runs per task)
+
+Evaluated across `sindresorhus/ky` (`3541888`, 98 files) and `immerjs/immer` (`b80ac34`, 54 files), running `get_symbol_callers`, `get_blast_radius`, and `get_type_definition` on 8 refactoring targets (`4` per repository; cold index vs. cached warm query):
+
+| Metric | Min | Median | Max | Condition |
+| --- | --- | --- | --- | --- |
+| Caller-file recall | 1.000 | 1.000 | 1.000 | Static graph (`n = 3` runs/task) |
+| Confirmed caller precision (`direct` / `via-import`) | 1.000 | 1.000 | 1.000 | Static graph (`n = 3` runs/task) |
+| Test-file recall | 1.000 | 1.000 | 1.000 | Static graph (`n = 3` runs/task) |
+| Cold query latency (index + 3 tools) | 748.0 ms | 1204.0 ms | 1889.0 ms | Cleared `.blastradius/` per run (includes `git ls-files`) |
+| Warm query latency (cached + 3 tools) | 302.2 ms | 391.5 ms | 624.4 ms | Cached `.blastradius/` + in-memory graph |
+| Tool payload / full caller files ratio | 0.071 | 0.207 | 0.600 | Bounded JSON vs. reading caller files in full |
+
 ### Live Agent A/B Harness
 
-[benchmarks/run.py](benchmarks/run.py) also provides `--mode agent` to compare `without_tools` vs. `with_tools` end-to-end using `codex exec`. Full 18-task live A/B results are not yet published because local `codex exec` runs hit the machine's usage cap during Phase 4; no unmeasured turn or token savings are claimed here.
+[benchmarks/run.py](benchmarks/run.py) also provides `--mode agent` to compare `without_tools` vs. `with_tools` end-to-end using `codex exec`. Full live A/B results are not yet published because local `codex exec` runs hit the machine's usage cap during Phase 4; no unmeasured turn or token savings are claimed here.
 
 Reproduce locally:
 
 ```bash
-# Static evaluation across all 18 pinned tasks
+# Static evaluation across all 18 Python tasks
 python benchmarks/run.py --mode static --runs 3
+
+# Static evaluation across all 8 TypeScript tasks
+python benchmarks/run.py --suite typescript --mode static --runs 3
 
 # Live agent A/B comparison (requires active Codex auth / quota)
 python benchmarks/run.py --mode agent --runs 3 --workers 3
