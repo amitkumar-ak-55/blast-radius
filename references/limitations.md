@@ -12,6 +12,7 @@ BlastRadius lists everything statically visible in the repo. It cannot see:
 - **Minified or unmapped stack traces:** `trace_error` requires source-mapped file paths (`webpack://`, Vite `/src/...`, or repository file paths); bundled production line numbers without source paths cannot be mapped accurately.
 - **Untyped JS objects:** Unannotated object/method calls in JS or `any`-typed TS appear as `name-match-only` candidates rather than confirmed edges.
 - **Dynamic config & runtime URLs:** `get_hidden_contracts` and `assess_change_risk` extract literal env key names (`os.environ["KEY"]`, `os.getenv("KEY")`, `process.env.KEY`), static module globals, and literal/parameterized route strings; dynamic keys (`os.environ[var]`, `ConfigParser`) and computed URLs (`fetch(baseUrl + path)`) are outside static visibility.
+- **Post-edit test verification:** `verify_edit_impact` parses unified diffs and `pytest`/`vitest`/`jest` text output statically without executing arbitrary test runners; missed breakages caused by runtime dispatch or external state are reported as `not_statically_visible`.
 - **Cross-package resolution:** Symbols from installed third-party packages (`site-packages`, `node_modules`) outside the repo.
 
 The completeness guarantee is: nothing that is statically visible in the repo's source files is missing from the results. Results tagged `name-match-only` are candidates that share a name with the target symbol but could not be confirmed through import or call resolution.

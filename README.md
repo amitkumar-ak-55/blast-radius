@@ -128,9 +128,17 @@ Returns read-only structural views derived from the dependency graph: `"summary"
 
 Surfaces non-obvious static coupling across the repository: shared environment/config keys (`os.environ`, `os.getenv`, `process.env`, `import.meta.env`), mutated module-level globals/state, and matched HTTP/RPC endpoint contracts.
 
-### `assess_change_risk(filepath, modified_lines, repo_path=None)`
+### `assess_change_risk(filepath, modified_lines, repo_path=None, calibrated=False)`
 
-Scores a planned change (`0–100`, `"low"` to `"critical"`) using five explainable factors (`blast_radius`, `test_coverage`, `entry_exposure`, `hidden_contracts`, `static_uncertainty`) alongside affected callers, tests, and hidden contracts without hiding low-confidence candidates.
+Scores a planned change (`0–100`, `"low"` to `"critical"`) using five explainable factors (`blast_radius`, `test_coverage`, `entry_exposure`, `hidden_contracts`, `static_uncertainty`) alongside affected callers, tests, and hidden contracts without hiding low-confidence candidates. Set `calibrated=True` to apply weights learned from `.blastradius/calibration.json` once at least 5 verified runs are recorded.
+
+### `verify_edit_impact(filepath=None, modified_lines=None, diff_text=None, test_output="", failed_tests=None, passed_tests=None, record_calibration=False, repo_path=None)`
+
+Compares pre-edit BlastRadius predictions against unified diffs (`diff_text` or read-only `git diff`) and parsed `pytest` / `vitest` / `jest` test results to report precision, recall, missed breakages, and optionally update `.blastradius/calibration.json`.
+
+### `get_calibration_status(repo_path=None)`
+
+Returns recorded verification run counts, per-factor breakage rates, per-confidence hit rates, and suggested calibrated risk weights from `.blastradius/calibration.json`.
 
 ### Confidence Tags & Output Contract
 

@@ -24,6 +24,7 @@ Call BlastRadius before modifying a shared Python, TypeScript, TSX, or JS/JSX sy
 4. When a developer pastes a browser, React, Node.js, or Python stack trace -> call `trace_error(traceback_text)` to map in-repo frames to their enclosing definitions, direct callers, and affected tests without reading full files.
 5. When planning structural refactors or inspecting codebase architecture -> call `get_architecture_view(view="summary")` (or `"entry_points"`, `"core_modules"`, `"shared_utilities"`, `"critical_paths"`, `"module_boundaries"`, `"circular_dependencies"`, `"layers"`).
 6. Before making a risky change or auditing implicit coupling -> call `assess_change_risk(filepath, modified_lines)` for a 0–100 explainable risk score, or `get_hidden_contracts(filepath=None, scope="repo")` for shared env keys, mutated module globals, and HTTP/RPC endpoint contracts.
+7. After making an edit and running tests -> call `verify_edit_impact(filepath=..., diff_text=..., test_output=..., record_calibration=True)` to compare actual changed files and failing tests against BlastRadius predictions, or `get_calibration_status()` to inspect calibrated factor weights.
 
 Skip BlastRadius for purely local edits inside a single function (for example, renaming a local variable, adding a log line, or fixing an internal branch that does not alter parameters, return value, or raised exceptions).
 

@@ -273,6 +273,7 @@ Computes an explainable `0–100` risk score (`"low"` `<25`, `"medium"` `25–49
       "line": 18
     }
   ],
+  "calibrated": false,
   "factors": [
     {
       "max_points": 35,
@@ -312,6 +313,70 @@ Computes an explainable `0–100` risk score (`"low"` `<25`, `"medium"` `25–49
   "test_files": [],
   "total_affected": 5,
   "total_contracts": 0,
+  "truncated": false
+}
+```
+
+## `verify_edit_impact`
+
+Compares predicted blast radius against unified diffs (`diff_text` or read-only `git diff`) and parsed `pytest` / `vitest` / `jest` test outcomes, optionally recording calibration aggregates in `.blastradius/calibration.json`.
+
+```json
+{
+  "actual_changed_files": ["routes.py"],
+  "actual_failed_files": ["tests/test_routes.py"],
+  "calibration_recorded": true,
+  "file_precision": 1.0,
+  "file_recall": 1.0,
+  "hit_files": ["routes.py"],
+  "missed_diagnostics": [],
+  "missed_files": [],
+  "missed_test_files": [],
+  "passed_predicted_tests": [],
+  "predicted_test_hits": ["tests/test_routes.py"],
+  "runner": "pytest",
+  "target_files": ["auth.py"],
+  "test_recall": 1.0,
+  "truncated": false,
+  "unmodified_predicted_files": []
+}
+```
+
+## `get_calibration_status`
+
+Returns observed breakage rates per risk factor, hit rates per confidence tier, and suggested calibrated weights (active once `runs_count >= 5`).
+
+```json
+{
+  "active": false,
+  "calibrated_weights": {
+    "blast_radius": 35,
+    "entry_exposure": 15,
+    "hidden_contracts": 20,
+    "static_uncertainty": 10,
+    "test_coverage": 20
+  },
+  "confidence_stats": {
+    "direct": {"confirmed_hits": 0, "hit_rate": 0.0, "predicted_count": 0},
+    "name-match-only": {"confirmed_hits": 0, "hit_rate": 0.0, "predicted_count": 0},
+    "via-import": {"confirmed_hits": 0, "hit_rate": 0.0, "predicted_count": 0}
+  },
+  "default_weights": {
+    "blast_radius": 35,
+    "entry_exposure": 15,
+    "hidden_contracts": 20,
+    "static_uncertainty": 10,
+    "test_coverage": 20
+  },
+  "factor_stats": {
+    "blast_radius": {"observed_breakage_rate": 0.0, "runs_with_breakage": 0, "triggered_runs": 0},
+    "entry_exposure": {"observed_breakage_rate": 0.0, "runs_with_breakage": 0, "triggered_runs": 0},
+    "hidden_contracts": {"observed_breakage_rate": 0.0, "runs_with_breakage": 0, "triggered_runs": 0},
+    "static_uncertainty": {"observed_breakage_rate": 0.0, "runs_with_breakage": 0, "triggered_runs": 0},
+    "test_coverage": {"observed_breakage_rate": 0.0, "runs_with_breakage": 0, "triggered_runs": 0}
+  },
+  "min_runs_required": 5,
+  "runs_count": 0,
   "truncated": false
 }
 ```

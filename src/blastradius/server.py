@@ -45,6 +45,7 @@ from blastradius.indexer import FileFacts, iter_source_files, parse_file, posix_
 from blastradius.resolver import resolve_references
 from blastradius.risk import assess_change_risk_result, get_hidden_contracts_result
 from blastradius.trace_error import trace_error_result
+from blastradius.verify import get_calibration_status_result, verify_edit_impact_result
 from blastradius.architecture import get_architecture_view_result
 
 logger = logging.getLogger("blastradius")
@@ -55,6 +56,18 @@ _READ_ONLY_TOOL = (
             "readOnlyHint": True,
             "destructiveHint": False,
             "idempotentHint": True,
+            "openWorldHint": False,
+        }
+    )
+    if ToolAnnotations is not None
+    else None
+)
+_CALIBRATION_WRITE_TOOL = (
+    ToolAnnotations.model_validate(
+        {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
             "openWorldHint": False,
         }
     )
@@ -442,6 +455,7 @@ def run_assess_change_risk(
     repo_path: str | None = None,
     cap: int = DEFAULT_CAP,
     mcp_roots: list[Path] | None = None,
+    calibrated: bool = False,
 ) -> dict[str, Any]:
     """Synchronous implementation of ``assess_change_risk``."""
     try:
@@ -450,13 +464,19 @@ def run_assess_change_risk(
         )
         rel_filepath = normalize_rel_filepath(filepath, repo_root)
         parsed_lines = parse_modified_lines(modified_lines)
-        graph, warnings = ensure_graph(repo_root)
+        graph, graph_warnings = ensure_graph(repo_root)
         result = assess_change_risk_result(
-            rel_filepath, parsed_lines, graph, cap=cap, repo_root=repo_root
+            rel_filepath,
+            parsed_lines,
+            graph,
+            cap=cap,
+            repo_root=repo_root,
+            calibrated=calibrated,
         )
     except (ValueError, OSError) as exc:
         return canonicalize_dict({
             "affected": [],
+            "calibrated": False,
             "error": str(exc),
             "factors": [],
             "hidden_contracts": [],
@@ -468,8 +488,88 @@ def run_assess_change_risk(
             "total_contracts": 0,
             "truncated": False,
         })
-    if warnings:
-        result["warnings"] = warnings
+    merged_warnings = list(graph_warnings) + list(result.get("warnings", []))
+    if merged_warnings:
+        result["warnings"] = merged_warnings
+    return canonicalize_dict(result)
+
+
+def run_verify_edit_impact(
+    filepath: str | None = None,
+    modified_lines: int | list[int] | str | None = None,
+    diff_text: str | None = None,
+    test_output: str = "",
+    failed_tests: list[str] | None = None,
+    passed_tests: list[str] | None = None,
+    record_calibration: bool = False,
+    repo_path: str | None = None,
+    cap: int = DEFAULT_CAP,
+    mcp_roots: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Synchronous implementation of ``verify_edit_impact``."""
+    try:
+        repo_root = resolve_repo_root(
+            repo_path, mcp_roots=mcp_roots, hint_filepath=filepath
+        )
+        graph, graph_warnings = ensure_graph(repo_root)
+        result = verify_edit_impact_result(
+            graph=graph,
+            repo_root=repo_root,
+            filepath=filepath,
+            modified_lines=modified_lines,
+            diff_text=diff_text,
+            test_output=test_output,
+            failed_tests=failed_tests,
+            passed_tests=passed_tests,
+            record_calibration=record_calibration,
+            cap=cap,
+        )
+    except (ValueError, OSError) as exc:
+        return canonicalize_dict({
+            "actual_changed_files": [],
+            "actual_failed_files": [],
+            "calibration_recorded": False,
+            "error": str(exc),
+            "file_precision": None,
+            "file_recall": None,
+            "hit_files": [],
+            "missed_diagnostics": [],
+            "missed_files": [],
+            "missed_test_files": [],
+            "passed_predicted_tests": [],
+            "predicted_test_hits": [],
+            "runner": "unknown",
+            "target_files": [],
+            "test_recall": None,
+            "truncated": False,
+            "unmodified_predicted_files": [],
+        })
+    merged_warnings = list(graph_warnings) + list(result.get("warnings", []))
+    if merged_warnings:
+        result["warnings"] = merged_warnings
+    return canonicalize_dict(result)
+
+
+def run_get_calibration_status(
+    repo_path: str | None = None,
+    mcp_roots: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Synchronous implementation of ``get_calibration_status``."""
+    try:
+        repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
+        result = get_calibration_status_result(repo_root)
+    except (ValueError, OSError) as exc:
+        return canonicalize_dict({
+            "active": False,
+            "calibrated_weights": {},
+            "confidence_stats": {},
+            "default_weights": {},
+            "error": str(exc),
+            "factor_stats": {},
+            "min_runs_required": 5,
+            "runs_count": 0,
+            "truncated": False,
+        })
     return canonicalize_dict(result)
 
 
@@ -594,6 +694,7 @@ async def assess_change_risk(
     filepath: str,
     modified_lines: int | list[int] | str,
     repo_path: str | None = None,
+    calibrated: bool = False,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
     """Score change risk (0-100) with explainable factors and hidden contracts."""
@@ -603,6 +704,7 @@ async def assess_change_risk(
         modified_lines=modified_lines,
         repo_path=repo_path,
         mcp_roots=roots,
+        calibrated=calibrated,
     )
 
 
@@ -618,6 +720,46 @@ async def get_hidden_contracts(
     return run_get_hidden_contracts(
         filepath=filepath,
         scope=scope,
+        repo_path=repo_path,
+        mcp_roots=roots,
+    )
+
+
+@mcp.tool(annotations=_CALIBRATION_WRITE_TOOL)
+async def verify_edit_impact(
+    filepath: str | None = None,
+    modified_lines: int | list[int] | str | None = None,
+    diff_text: str | None = None,
+    test_output: str = "",
+    failed_tests: list[str] | None = None,
+    passed_tests: list[str] | None = None,
+    record_calibration: bool = False,
+    repo_path: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Verify pre-edit predictions against diff and test output, optionally calibrating weights."""
+    roots = await _extract_mcp_roots(ctx) if repo_path is None else []
+    return run_verify_edit_impact(
+        filepath=filepath,
+        modified_lines=modified_lines,
+        diff_text=diff_text,
+        test_output=test_output,
+        failed_tests=failed_tests,
+        passed_tests=passed_tests,
+        record_calibration=record_calibration,
+        repo_path=repo_path,
+        mcp_roots=roots,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def get_calibration_status(
+    repo_path: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Return observed breakage calibration stats and adjusted factor weights."""
+    roots = await _extract_mcp_roots(ctx) if repo_path is None else []
+    return run_get_calibration_status(
         repo_path=repo_path,
         mcp_roots=roots,
     )

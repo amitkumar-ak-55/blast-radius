@@ -8,11 +8,11 @@ Published as an open-source GitHub repository ([`amitkumar-ak-55/blast-radius`](
 
 ## Current Status Snapshot
 
-- **Current version:** `0.4.0` on `main` (`v0.1.0` and `v0.2.0` tagged and released on GitHub)
-- **Completed:** `v0.1.0` (Python AST indexing + 3 core tools), `v0.2.0` (`tree-sitter` TypeScript/TSX/JS/JSX parser, `tsconfig.json` `baseUrl` + `paths` & barrel `index.ts` resolution, `trace_error` MCP tool, and pinned 8-task TypeScript OSS benchmark), **`v0.3.0` Architecture Views** (`get_architecture_view`), and **`v0.4.0` Hidden Contracts & Explainable Risk Scoring** (`get_hidden_contracts`, `assess_change_risk`, `_CACHE_VERSION = 4`)
-- **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`61 passed, 3 skipped`), `ruff check`, `mypy src` (`11` source files), `evals/run_evals.py` (`6/6` task evals, `12+12` trigger cases), and `scripts/install_check.py --stdio`
-- **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on `f9ae19f` and `6669298` (`ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`); re-verifying on the `v0.4.0` push
-- **Next feature milestone (post-v0.4.0):** **v0.5** — Pillar 3 post-edit verification (`git diff` + actual test outcomes calibration)
+- **Current version:** `0.5.0` on `main` (`v0.1.0` and `v0.2.0` tagged and released on GitHub)
+- **Completed:** `v0.1.0` (Python AST indexing + 3 core tools), `v0.2.0` (`tree-sitter` TypeScript/TSX/JS/JSX parser, `tsconfig.json` `baseUrl` + `paths` & barrel `index.ts` resolution, `trace_error` MCP tool, and pinned 8-task TypeScript OSS benchmark), `v0.3.0` Architecture Views (`get_architecture_view`), `v0.4.0` Hidden Contracts & Explainable Risk Scoring (`get_hidden_contracts`, `assess_change_risk`, `_CACHE_VERSION = 4`), and **`v0.5.0` Post-Edit Verification & Risk Calibration** (`verify_edit_impact`, `get_calibration_status`, `.blastradius/calibration.json`, opt-in `calibrated=True`)
+- **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`66 passed, 3 skipped`), `ruff check`, `mypy src` (`12` source files), `evals/run_evals.py` (`6/6` task evals, `12+12` trigger cases), and `scripts/install_check.py --stdio`
+- **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on `f9ae19f` and `6669298` (`ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`); re-verifying on the `v0.5.0` push
+- **Next feature milestone (post-v0.5.0):** **v0.5+ Evaluation & Benchmarks** — multi-file verification benchmark runs (`benchmarks/run.py`) and live `--mode agent` A/B runs once Codex/API quota is available
 
 ---
 
@@ -195,8 +195,9 @@ blastradius/
 │   ├── blast.py              # line-range mapping, reverse BFS, deterministic sort & cap
 │   ├── trace_error.py        # browser/Node/Python stack frame parser & caller mapper
 │   ├── architecture.py       # v0.3 graph-derived architecture views
-│   ├── risk.py               # (planned v0.4) hidden contracts & explainable risk scorer
-│   └── cache.py              # atomic SHA-256 cache under .blastradius/cache.json
+│   ├── risk.py               # v0.4 hidden contracts & explainable risk scorer
+│   ├── verify.py             # (planned v0.5) post-edit diff/test verifier & risk calibrator
+│   └── cache.py              # atomic SHA-256 cache & calibration store under .blastradius/
 ├── references/
 │   ├── limitations.md        # static AST limitations & completeness guarantee
 │   └── output-schema.md      # deterministic JSON schema for every tool
@@ -612,9 +613,295 @@ Create `tests/test_risk_and_contracts.py` covering every edge case required by `
 
 ---
 
-### Post-v0.4 Milestone (High-Level Gate)
+### v0.5 Detailed Implementation Blueprint: Pillar 3 — Post-Edit Verification & Calibration — CORE IMPLEMENTED (`0.5.0`)
 
-- **v0.5 (Pillar 3 — Post-edit verification):** compare pre-edit blast-radius predictions against `git diff` + actual test outcomes (`pytest` / `vitest`) to measure real hit rate and calibrate risk weights.
+**Goal:** Close the edit feedback loop by comparing pre-edit BlastRadius predictions (`get_blast_radius` / `assess_change_risk`) against actual changed files/lines (`diff_text` or read-only `git diff`) and actual test outcomes (`pytest` / `vitest` / `jest` output), reporting precision/recall/missed-breakage diagnostics and calibrating future risk-factor weights from observed project history.
+
+**Hard Constraints (must hold across every file below):**
+1. **Zero new runtime dependencies:** Python stdlib (`re`, `json`, `shutil`, `subprocess`, `dataclasses`, `pathlib`) + existing dependencies only.
+2. **Never execute arbitrary test runners or `git` write commands:** `verify_edit_impact` NEVER runs `pytest`, `vitest`, `npm`, or any mutating `git` subcommand (`AGENTS.md` §3). It only parses caller-supplied `test_output` / `failed_tests` / `passed_tests` and either parses `diff_text` or runs read-only `git diff --unified=0 HEAD`.
+3. **Write only inside `<repo_root>/.blastradius/`:** persist calibration aggregates exclusively in `<repo_root>/.blastradius/calibration.json` via atomic temp-file + `os.replace` (`cache._atomic_write_text`), preserving `.blastradius/.gitignore` (`*`). On `OSError` / read-only filesystem, continue in memory and return a `warnings` entry without crashing.
+4. **Zero timestamps, host paths, or non-determinism:** `calibration.json` and every JSON response must omit timestamps, absolute paths, and OS-specific values; sort all lists and dict keys via `canonicalize_dict`, apply `DEFAULT_CAP = 50` after sorting, and always include `truncated: bool`.
+5. **Backward compatibility with `v0.1`–`v0.4`:** default `assess_change_risk(..., calibrated=False)` preserves exact `v0.4.0` weights (`[35, 20, 15, 20, 10]`); `v0.5` calibration activates only when `calibrated=True` AND `runs_count >= 5`.
+6. **Strict typing & lint:** `mypy` (`disallow_untyped_defs = true`), `ruff` (`line-length <= 99`), `stderr`-only logging (`stdout` untouched).
+
+---
+
+#### Step 1: Bump Version & Add Calibration Store (`pyproject.toml`, `__init__.py`, `cache.py`)
+
+1. **`pyproject.toml` (line 7):** change `version = "0.4.0"` -> `version = "0.5.0"`.
+2. **`src/blastradius/__init__.py` (line 3):** change `__version__ = "0.4.0"` -> `__version__ = "0.5.0"`.
+3. **`src/blastradius/cache.py`:**
+   - Keep `_CACHE_VERSION = 4` for `cache.json` (`FileFacts` does not change in `v0.5.0`).
+   - Add calibration constants and deterministic default factory:
+     ```python
+     _CALIBRATION_FILE_NAME = "calibration.json"
+     _CALIBRATION_VERSION = 1
+
+     FACTOR_NAMES: tuple[str, ...] = (
+         "blast_radius",
+         "entry_exposure",
+         "hidden_contracts",
+         "static_uncertainty",
+         "test_coverage",
+     )
+
+
+     def default_calibration_data() -> dict[str, Any]:
+         """Return empty timestamp-free calibration store."""
+         return {
+             "_version": _CALIBRATION_VERSION,
+             "confidence_stats": {
+                 "direct": {"confirmed_hits": 0, "predicted_count": 0},
+                 "name-match-only": {"confirmed_hits": 0, "predicted_count": 0},
+                 "via-import": {"confirmed_hits": 0, "predicted_count": 0},
+             },
+             "factor_stats": {
+                 name: {"runs_with_breakage": 0, "triggered_runs": 0}
+                 for name in FACTOR_NAMES
+             },
+             "runs_count": 0,
+         }
+     ```
+   - Add `load_calibration(repo_root: Path) -> tuple[dict[str, Any], list[str]]`:
+     - Reads `<repo_root>/.blastradius/calibration.json` with `utf-8`.
+     - If missing: returns `(default_calibration_data(), [])`.
+     - If JSON is malformed, non-dict, or `_version != _CALIBRATION_VERSION`, logs to `sys.stderr`, returns `(default_calibration_data(), [warning_msg])`.
+     - Validates/normalizes missing keys in `factor_stats` / `confidence_stats` using `default_calibration_data()`.
+   - Add `save_calibration(repo_root: Path, data: dict[str, Any]) -> bool`:
+     - Reuses the exact `.blastradius/` directory + `.gitignore` (`*`) creation pattern and `_atomic_write_text(cal_path, json.dumps(data, indent=2, sort_keys=True) + "\n")` from `save_cache`.
+     - Returns `True` on success, `False` (printing a warning to `sys.stderr`) on `OSError`.
+     - Factor the shared directory + `.gitignore` preparation into a small helper `_ensure_cache_dir(repo_root: Path) -> Path` so `save_cache` and `save_calibration` do not duplicate logic (`AGENTS.md` §1).
+
+---
+
+#### Step 2: Implement `src/blastradius/verify.py`
+
+Create `src/blastradius/verify.py` with clean single-purpose helpers and dataclasses:
+
+1. **Dataclasses:**
+   ```python
+   @dataclass(frozen=True)
+   class DiffHunk:
+       """Parsed modified/added line locations for a single repository file."""
+
+       file: str
+       lines: list[int]
+       is_deleted: bool = False
+
+
+   @dataclass(frozen=True)
+   class TestOutcomeSummary:
+       """Parsed test pass/fail results grouped by file and full test ID."""
+
+       runner: str  # "pytest" | "vitest_or_jest" | "mixed" | "explicit" | "unknown"
+       passed_files: list[str]
+       failed_files: list[str]
+       passed_tests: list[str]
+       failed_tests: list[str]
+       warnings: list[str]
+   ```
+
+2. **Unified Diff Parsing & Read-Only Git Diff (`parse_unified_diff`, `collect_git_diff`):**
+   - Regexes:
+     - `_DIFF_PLUS_RE = re.compile(r"^\+\+\+\s+(?:b/)?(?P<path>.+)$")`
+     - `_DIFF_HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(?P<start>\d+)(?:,(?P<count>\d+))?\s+@@")`
+   - `parse_unified_diff(diff_text: str, repo_root: Path) -> tuple[list[DiffHunk], list[str]]`:
+     - Normalize `\r\n` / `\r` -> `\n`.
+     - Track `current_file: str | None = None`; skip `/dev/null` (mark deleted if `--- a/...` preceded `+++ /dev/null`—actually record deletion on `--- a/...` when `+++ /dev/null` appears so deleted files are not silently lost, or validate containment!).
+     - When `+++ b/<raw>` appears: validate path via `resolve_contained_path(raw.strip(), repo_root)` (from `blastradius.blast`) and store POSIX relative path `resolved.relative_to(repo_root.resolve()).as_posix()`. On `ValueError`/`OSError`, set `current_file = None` and append `"skipping diff path outside repo_root: ..."` warning (no host path).
+     - On `@@ ... +start[,count] @@` while `current_file` is active:
+       - If `count == 0` (pure deletion): append `max(1, start)` so `find_definitions_at_lines` maps the enclosing function around that line.
+       - Else (`count >= 1`): append `list(range(start, start + count))` (capped per hunk only if absurdly huge? No, keep exact lines; sorting/deduping per file).
+     - Aggregate lines per file into sorted `list[DiffHunk]`.
+   - `collect_git_diff(repo_root: Path) -> tuple[str, list[str]]`:
+     - Find `git_bin = shutil.which("git")`; if `None`, return `("", ["git executable not found; provide diff_text explicitly"])`.
+     - Run `subprocess.run([git_bin, "-C", str(repo_root), "diff", "--unified=0", "HEAD"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False)`.
+     - If `returncode != 0` (e.g., unborn `HEAD` or not a git repository), fall back once to `git diff --unified=0` (`--cached` + working tree); if still non-zero, return `("", [f"git diff unavailable (exit {proc.returncode}); provide diff_text explicitly"])`.
+
+3. **Test Output Parser (`parse_test_output`):**
+   - Regexes for **pytest**:
+     - `_PYTEST_STATUS_RE = re.compile(r"^(?P<status>PASSED|FAILED|ERROR)\s+(?P<nodeid>[^\s:]+\.py(?:::[^\s]+)*)")`
+     - `_PYTEST_FAIL_SHORT_RE = re.compile(r"^FAILED\s+(?P<nodeid>[^\s:]+\.py(?:::[^\s]+)*)")`
+     - `_PYTEST_COLLECT_ERR_RE = re.compile(r"^ERROR\s+(?:collecting\s+)?(?P<path>[^\s:]+\.py)")`
+   - Regexes for **vitest / jest**:
+     - `_JS_TEST_STATUS_RE = re.compile(r"^\s*(?P<status>PASS|FAIL|✓|×)\s+(?P<path>[^\s]+\.(?:[cm]?[jt]sx?))(?:\s|$)")`
+   - Normalize any matched raw file path through `resolve_contained_path(raw_path, repo_root)` -> POSIX relative path; ignore uncontained paths with warning.
+   - Also merge optional explicit `failed_tests: list[str] | None` and `passed_tests: list[str] | None` inputs (accepting either `"tests/test_a.py"` or `"tests/test_a.py::test_fn"` — extracting file prefix before `::` and normalizing through `resolve_contained_path`).
+   - Return sorted, deduplicated `TestOutcomeSummary`.
+
+4. **Calibration Math (`compute_calibration_weights`, `update_calibration_store`):**
+   - Constants:
+     ```python
+     DEFAULT_FACTOR_MAX_POINTS: dict[str, int] = {
+         "blast_radius": 35,
+         "entry_exposure": 15,
+         "hidden_contracts": 20,
+         "static_uncertainty": 10,
+         "test_coverage": 20,
+     }
+     MIN_CALIBRATION_RUNS = 5
+     ```
+   - `compute_calibration_weights(cal_data: dict[str, Any]) -> tuple[dict[str, int], bool]`:
+     - Reads `runs_count = int(cal_data.get("runs_count", 0))`.
+     - If `runs_count < MIN_CALIBRATION_RUNS`: returns `(dict(DEFAULT_FACTOR_MAX_POINTS), False)`.
+     - Otherwise, for each factor in `FACTOR_NAMES`:
+       - `trig = int(factor_stats[name]["triggered_runs"])`
+       - `brk = int(factor_stats[name]["runs_with_breakage"])`
+       - If `trig == 0`: `multiplier = 1.0`; else `rate = brk / trig`, `multiplier = min(1.5, max(0.5, 0.75 + 0.75 * rate))`.
+       - `raw_weight = DEFAULT_FACTOR_MAX_POINTS[name] * multiplier`.
+     - Normalize `raw_weight` entries to integer weights summing to **exact `100`** using largest-remainder apportionment (`floor(raw * 100 / total)` then distribute `100 - sum` one point at a time sorted by `(-remainder, factor_name)` for 100% deterministic tie-breaking). Clamp each factor minimum to `1`.
+     - Return `(normalized_weights, True)`.
+   - `update_calibration_store(cal_data: dict[str, Any], risk_result: dict[str, Any], hit_files: set[str], failed_test_files: set[str], all_affected: list[AffectedInfo]) -> dict[str, Any]`:
+     - Increments `runs_count += 1`.
+     - `had_breakage = len(failed_test_files) > 0`
+     - For each factor dict in `risk_result["factors"]`:
+       - If `int(factor["points"]) > 0`: increment `triggered_runs += 1`, and if `had_breakage` increment `runs_with_breakage += 1`.
+     - For each `AffectedInfo` in `all_affected`:
+       - Increment `confidence_stats[conf]["predicted_count"] += 1`.
+       - If `a.file in hit_files` or `a.file in failed_test_files`: increment `confidence_stats[conf]["confirmed_hits"] += 1`.
+     - Return updated `cal_data`.
+
+5. **Main Verifier & Status Functions (`verify_edit_impact_result`, `get_calibration_status_result`):**
+   - `verify_edit_impact_result(graph: BlastGraph, repo_root: Path, filepath: str | None = None, modified_lines: int | list[int] | str | None = None, diff_text: str | None = None, test_output: str = "", failed_tests: list[str] | None = None, passed_tests: list[str] | None = None, record_calibration: bool = False, cap: int = DEFAULT_CAP) -> dict[str, Any]`:
+     - Validate `cap >= 1`.
+     - Parse `diff_text` if provided (else `collect_git_diff(repo_root)` -> `parse_unified_diff`).
+     - Determine target `(target_file, target_lines)`:
+       - If `filepath` is given: normalize via `normalize_rel_filepath(filepath, repo_root)`; use `parse_modified_lines(modified_lines)` if given, else look up `diff_hunks` for `target_file` (or fall back to `1` with a warning if neither `modified_lines` nor diff hunk exists for `target_file`).
+       - If `filepath` is `None`: require at least one non-test hunk in `diff_hunks` (or first hunk if only tests changed); use the first target file + its modified lines, and treat other changed files as actual downstream edits! (Better yet: if multiple non-test files changed in the diff and `filepath` is `None`, evaluate the primary/first edited file in `diff_hunks` OR union predictions across all edited source files? **Clear, simple rule:** iterate each `(h.file, h.lines)` for all non-test hunks in `diff_hunks` if `filepath is None` and merge predicted `affected_objs`, `test_files`, and `factors`, OR pick each hunk file in sorted order. Merging `affected_objs` and `test_files` across all source hunks when `filepath is None` makes zero arbitrary guesses and directly compares "everything changed in this diff" against "everything predicted downstream"!)
+     - Compute predicted `affected_objs` and `test_files` using `_compute_blast_radius_full(...)` from `blastradius.blast` (and `assess_change_risk_result` when a single `(target_file, target_lines)` is targeted, or on the primary target).
+     - Compare predictions against `actual_changed_files` (`{h.file for h in diff_hunks} - target_files`) and `actual_failed_files` (`set(test_summary.failed_files)`):
+       - `predicted_affected_files = {a.file for a in affected_objs if not is_test_file(a.file)} - target_files`
+       - `hit_files = sorted(predicted_affected_files & actual_changed_files)`
+       - `missed_files = sorted(actual_changed_files - predicted_affected_files)`
+       - `unmodified_predicted_files = sorted(predicted_affected_files - actual_changed_files)`
+       - `predicted_test_file_set = {tf.file for tf in test_files}`
+       - `predicted_test_hits = sorted(predicted_test_file_set & actual_failed_files)`
+       - `missed_test_files = sorted(actual_failed_files - predicted_test_file_set)`
+       - `passed_predicted_tests = sorted(predicted_test_file_set & set(test_summary.passed_files))`
+     - Compute ratios cleanly (handling zero denominators -> `1.0` when both actual and predicted are empty? No: `None` or `0.0`—use `round(..., 4)` or `None` when denominator is `0` so metrics are never misleading! Specifically: `file_recall = round(len(hit_files) / len(actual_changed_files), 4) if actual_changed_files else None`, `file_precision = round(len(hit_files) / len(predicted_affected_files), 4) if predicted_affected_files else None`, `test_recall = round(len(predicted_test_hits) / len(actual_failed_files), 4) if actual_failed_files else None`).
+     - Annotate missed items (`missed_diagnostics`):
+       - For each file in `missed_files` or `missed_test_files`, classify `"reason": "not_statically_visible"` (if absent from uncapped static prediction) and include `"file"` and `"kind"` (`"source_file"` or `"test_file"`).
+     - If `record_calibration=True`: load `calibration.json`, update via `update_calibration_store(...)`, save atomically via `save_calibration(repo_root, cal_data)` (appending warning on write failure).
+     - Return deterministic dict capped at `cap` with `truncated: bool` and any merged `warnings`.
+   - `get_calibration_status_result(repo_root: Path) -> dict[str, Any]`:
+     - Calls `load_calibration(repo_root)` and `compute_calibration_weights(cal_data)`.
+     - Computes `observed_breakage_rate` per factor and `hit_rate` per confidence tier.
+     - Returns `{"active": active, "calibrated_weights": ..., "confidence_stats": ..., "default_weights": ..., "factor_stats": ..., "min_runs_required": MIN_CALIBRATION_RUNS, "runs_count": ..., "truncated": False}` (+ `warnings` if any).
+
+---
+
+#### Step 3: Wire Optional Calibrated Weights into `src/blastradius/risk.py`
+
+1. Update `assess_change_risk_result` signature:
+   ```python
+   def assess_change_risk_result(
+       file_path: str,
+       modified_lines: int | list[int] | str,
+       graph: BlastGraph,
+       cap: int = DEFAULT_CAP,
+       repo_root: Path | None = None,
+       calibrated: bool = False,
+   ) -> dict[str, Any]:
+   ```
+2. Default behavior (`calibrated=False`): **unchanged** from `v0.4.0` (exact same scores, factors, and schema; also set `"calibrated": False`).
+3. When `calibrated=True`:
+   - If `repo_root is None`: emit warning `"cannot load calibration without repo_root; using default weights"` and keep defaults.
+   - Else load `(cal_data, cal_warnings) = load_calibration(repo_root)` and `(weights, active) = compute_calibration_weights(cal_data)`.
+   - If `not active`: keep defaults, set `"calibrated": False`, append warning `f"calibration inactive: need at least {MIN_CALIBRATION_RUNS} verified runs (found {cal_data['runs_count']})"`.
+   - If `active`: scale each factor's `points` proportionally to `weights[name]` (`min(weights[name], round(default_pts * weights[name] / DEFAULT_FACTOR_MAX_POINTS[name]))`), set `max_points = weights[name]`, recompute `risk_score = min(100, sum(...))` and `risk_level`, and set `"calibrated": True`.
+4. Ensure `warnings` (if non-empty) are included cleanly in the returned dict and merged in `server.py`.
+
+---
+
+#### Step 4: Register MCP Tools in `src/blastradius/server.py`
+
+1. Define `_CALIBRATION_WRITE_TOOL` alongside `_READ_ONLY_TOOL` (lines 51–62):
+   - Same `ToolAnnotations.model_validate` pattern with `"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False` (used only when `verify_edit_impact` can persist `.blastradius/calibration.json`).
+2. Add synchronous helpers `run_verify_edit_impact(...)` and `run_get_calibration_status(...)` with `try ... except (ValueError, OSError)` structured error fallbacks:
+   - `run_verify_edit_impact` error payload:
+     ```python
+     {
+         "actual_changed_files": [],
+         "actual_failed_files": [],
+         "calibration_recorded": False,
+         "error": str(exc),
+         "file_precision": None,
+         "file_recall": None,
+         "hit_files": [],
+         "missed_diagnostics": [],
+         "missed_files": [],
+         "missed_test_files": [],
+         "passed_predicted_tests": [],
+         "predicted_test_hits": [],
+         "target_files": [],
+         "test_recall": None,
+         "truncated": False,
+         "unmodified_predicted_files": [],
+     }
+     ```
+   - `run_get_calibration_status` error payload:
+     ```python
+     {
+         "active": False,
+         "calibrated_weights": {},
+         "confidence_stats": {},
+         "default_weights": {},
+         "error": str(exc),
+         "factor_stats": {},
+         "min_runs_required": 5,
+         "runs_count": 0,
+         "truncated": False,
+     }
+     ```
+3. Register `@mcp.tool`:
+   - `@mcp.tool(annotations=_CALIBRATION_WRITE_TOOL)` `async def verify_edit_impact(...)`
+   - `@mcp.tool(annotations=_READ_ONLY_TOOL)` `async def get_calibration_status(repo_path: str | None = None, ctx: Context | None = None)`
+   - Update `assess_change_risk` wrapper to accept optional `calibrated: bool = False` (default `False`).
+
+---
+
+#### Step 5: Update Docs & Install Check (`output-schema.md`, `limitations.md`, `SKILL.md`, `README.md`, `install_check.py`)
+
+1. **`references/output-schema.md`:** Document full JSON schemas for `verify_edit_impact`, `get_calibration_status`, and the `"calibrated": bool` field on `assess_change_risk`.
+2. **`references/limitations.md`:** Note that `verify_edit_impact` parses unified diffs and `pytest`/`vitest`/`jest` text outputs statically without executing arbitrary tests, and that missed breakages caused by runtime dispatch or external state are flagged as `not_statically_visible` rather than inferred dynamically.
+3. **`SKILL.md`:** Add item 7 under `## When to Use These Tools` for post-edit verification (`verify_edit_impact`) and calibration inspection (`get_calibration_status`), keeping the YAML frontmatter `description` concise.
+4. **`README.md`:** Document `verify_edit_impact` and `get_calibration_status` under `## MCP Tools`.
+5. **`scripts/install_check.py`:** Add `"verify_edit_impact"` and `"get_calibration_status"` to `expected_tools` (line 94).
+
+---
+
+#### Step 6: Tests & Verification (`tests/test_verify_and_calibration.py`)
+
+Create `tests/test_verify_and_calibration.py` covering every requirement and edge case:
+1. **Unified diff parser & security containment:**
+   - Parses added, modified, and deletion-only (`+start,0`) hunks across CRLF and LF diffs.
+   - Rejects diff paths escaping `repo_root` (`+++ b/../../outside.py`) with a warning and zero host path leakage.
+2. **Read-only `git diff` integration:**
+   - Initialize a temporary git repo in `tmp_path`, commit baseline, edit two files, verify `verify_edit_impact` picks up the working-tree `git diff` cleanly without running any `git` write commands; also verify graceful warning on a non-git folder without `diff_text`.
+3. **Test output parsing (`pytest` & `vitest`/`jest`):**
+   - `FAILED tests/test_auth.py::test_login`, `PASSED ...`, and `FAIL src/App.test.tsx` / `PASS src/Util.test.ts` resolve cleanly and detect both predicted hits and missed dynamic failures (`missed_test_files`, `test_recall`).
+4. **Precision / recall & missed-breakage diagnostics:**
+   - Verify exact `hit_files`, `missed_files`, `unmodified_predicted_files`, `file_recall`, `file_precision`, `test_recall`, and `"not_statically_visible"` reasons in `missed_diagnostics`.
+5. **Calibration storage & weight normalization:**
+   - Verify `<repo_root>/.blastradius/calibration.json` contains `_version == 1`, zero timestamps, and `.blastradius/.gitignore` (`*`).
+   - Verify `runs_count < 5` keeps default weights (`active: False`) and `assess_change_risk(..., calibrated=True)` emits the inactive warning while preserving default scores.
+   - Record 5+ verifications with breakage signals -> verify `active: True`, `sum(calibrated_weights.values()) == 100`, every weight stays inside `[0.5x, 1.5x]` of default, `assess_change_risk(..., calibrated=True)` reflects adjusted weights while `calibrated=False` preserves `v0.4.0` scores.
+   - Verify atomic write failure / read-only mock falls back cleanly with a warning.
+6. **Determinism, truncation (`cap`), zero `stdout`, & MCP wiring:**
+   - Byte-identical JSON on repeated calls, `truncated: True` when `cap=1` on multiple hit/missed items, structured error on invalid `filepath`/`cap=0`, zero `stdout` via `_run_coro_sync` (`no asyncio.run`), and tool registration check.
+7. **Final verification command sequence:**
+   - `pytest -q`
+   - `ruff check --no-cache .`
+   - `mypy --cache-dir=$env:TEMP\mypy_cache src`
+   - `python evals/run_evals.py`
+   - `python scripts/install_check.py --stdio`
+
+---
+
+### Post-v0.5 Milestone (High-Level Gate)
+
+- **v0.5+ Evaluation & Benchmarks:** extend `benchmarks/run.py` to log real precision/recall across multi-file edit sessions on pinned repos and publish observed calibration deltas in `benchmarks/results/` before making any accuracy claims in `README.md`.
 
 ---
 
@@ -654,6 +941,6 @@ Repository [`amitkumar-ak-55/blast-radius`](https://github.com/amitkumar-ak-55/b
 
 ## 13. Immediate next steps
 
-1. **Verify `v0.4.0` CI & release tags:** confirm 6/6 GitHub Actions CI jobs pass on the `v0.4.0` push, tag `v0.4.0`, and publish the GitHub Release.
-2. **Plan & build `v0.5` (Pillar 3 — Post-edit verification):** compare pre-edit blast-radius/risk predictions against `git diff` + actual `pytest`/`vitest` test outcomes to measure real hit rate and calibrate weights.
+1. **Verify `v0.5.0` CI & release tags:** confirm 6/6 GitHub Actions CI jobs pass on the `v0.5.0` push, tag `v0.5.0` (and `v0.3.0`/`v0.4.0` if desired), and publish GitHub Releases.
+2. **Run post-edit benchmark calibration (`v0.5+`):** extend `benchmarks/run.py` to record real precision/recall across multi-file edit sessions on pinned repos and publish results under `benchmarks/results/`.
 3. *(Optional, once Codex/API quota is available)* Run `benchmarks/run.py --mode agent --runs 3 --workers 3`, commit raw `agent_eval.json`, and update `README.md`.

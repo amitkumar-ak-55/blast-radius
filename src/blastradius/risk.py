@@ -12,6 +12,12 @@ from blastradius.blast import (
     normalize_rel_filepath,
     normalize_scope,
 )
+from blastradius.cache import (
+    DEFAULT_FACTOR_MAX_POINTS,
+    MIN_CALIBRATION_RUNS,
+    compute_calibration_weights,
+    load_calibration,
+)
 from blastradius.graph import BlastGraph, ContractMatch
 
 
@@ -98,6 +104,7 @@ def assess_change_risk_result(
     graph: BlastGraph,
     cap: int = DEFAULT_CAP,
     repo_root: Path | None = None,
+    calibrated: bool = False,
 ) -> dict[str, Any]:
     """Compute explainable risk score, factor breakdown, and hidden contracts for an edit."""
     if cap < 1:
@@ -201,13 +208,37 @@ def assess_change_risk_result(
     ]
     factors = sorted(raw_factors, key=lambda f: str(f["name"]))
 
+    warnings: list[str] = []
+    calibrated_applied = False
+    if calibrated:
+        if repo_root is None:
+            warnings.append("cannot load calibration without repo_root; using default weights")
+        else:
+            cal_data, cal_warnings = load_calibration(repo_root)
+            warnings.extend(cal_warnings)
+            weights, active = compute_calibration_weights(cal_data)
+            if active:
+                calibrated_applied = True
+                for factor in factors:
+                    fname = str(factor["name"])
+                    default_max = DEFAULT_FACTOR_MAX_POINTS[fname]
+                    cal_max = weights[fname]
+                    scaled_pts = min(cal_max, round(int(factor["points"]) * cal_max / default_max))
+                    factor["points"] = scaled_pts
+                    factor["max_points"] = cal_max
+            else:
+                warnings.append(
+                    f"calibration inactive: need at least {MIN_CALIBRATION_RUNS} verified runs "
+                    f"(found {cal_data['runs_count']})"
+                )
+
     risk_score = min(100, sum(int(f["points"]) for f in factors))
     total_contracts = len(contracts)
     truncated = (
         total_affected > cap or num_tests > cap or total_contracts > cap
     )
 
-    return {
+    result: dict[str, Any] = {
         "affected": [
             {
                 "confidence": a.confidence,
@@ -217,6 +248,7 @@ def assess_change_risk_result(
             }
             for a in affected_objs[:cap]
         ],
+        "calibrated": calibrated_applied,
         "factors": factors,
         "hidden_contracts": [_contract_to_dict(c) for c in contracts[:cap]],
         "risk_level": _risk_level_for_score(risk_score),
@@ -234,3 +266,6 @@ def assess_change_risk_result(
         "total_contracts": total_contracts,
         "truncated": truncated,
     }
+    if warnings:
+        result["warnings"] = warnings
+    return result
