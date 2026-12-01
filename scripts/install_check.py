@@ -96,6 +96,7 @@ def _verify_stdio_mcp(repo_root: Path, sample_repo: Path) -> bool:
         "get_blast_radius",
         "get_type_definition",
         "trace_error",
+        "get_architecture_view",
     }
     if not expected_tools.issubset(tools):
         print(f"ERROR: stdio tools/list missing {expected_tools - tools}", file=sys.stderr)
@@ -151,6 +152,7 @@ def main() -> int:
         "get_blast_radius",
         "get_type_definition",
         "trace_error",
+        "get_architecture_view",
     }
     if tool_names and not expected_tools.issubset(tool_names):
         print(f"ERROR: missing MCP tools: {expected_tools - tool_names}", file=sys.stderr)

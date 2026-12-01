@@ -22,6 +22,7 @@ Call BlastRadius before modifying a shared Python, TypeScript, TSX, or JS/JSX sy
 2. Before renaming or auditing usages of a specific symbol -> call `get_symbol_callers(symbol_name)` (accepts `module.Class.method`, `Class.method`, or a bare name).
 3. When you only need a function, class, interface, or type contract without reading the whole file -> call `get_type_definition(symbol)` for its signature, decorators, parameter/return annotations, and first docstring line.
 4. When a developer pastes a browser, React, Node.js, or Python stack trace -> call `trace_error(traceback_text)` to map in-repo frames to their enclosing definitions, direct callers, and affected tests without reading full files.
+5. When planning structural refactors or inspecting codebase architecture -> call `get_architecture_view(view="summary")` (or `"entry_points"`, `"core_modules"`, `"shared_utilities"`, `"critical_paths"`, `"module_boundaries"`, `"circular_dependencies"`, `"layers"`).
 
 Skip BlastRadius for purely local edits inside a single function (for example, renaming a local variable, adding a log line, or fixing an internal branch that does not alter parameters, return value, or raised exceptions).
 

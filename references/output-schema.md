@@ -166,6 +166,72 @@ Notes:
 - External frames (`node_modules`, stdlib, `<anonymous>`, or paths outside `repo_root`) are counted in `external_frames` and never read or exposed as host paths.
 - `column` is omitted when the stack frame has no column number (for example, Python tracebacks).
 
+## `get_architecture_view`
+
+Returns read-only structural views derived from the dependency graph (`view` defaults to `"summary"`; valid values: `"summary"`, `"entry_points"`, `"core_modules"`, `"shared_utilities"`, `"critical_paths"`, `"module_boundaries"`, `"circular_dependencies"`, `"layers"`).
+
+### `view="summary"`
+
+```json
+{
+  "counts": {
+    "circular_dependencies": 0,
+    "core_modules": 10,
+    "critical_paths": 3,
+    "entry_points": 4,
+    "layer_violations": 0,
+    "layers": 3,
+    "module_boundaries": 2,
+    "shared_utilities": 5
+  },
+  "scope": "repo",
+  "sections": {
+    "circular_dependencies": [],
+    "core_modules": [],
+    "critical_paths": [],
+    "entry_points": [],
+    "layer_violations": [],
+    "layers": [],
+    "module_boundaries": [],
+    "shared_utilities": []
+  },
+  "truncated": false,
+  "view": "summary"
+}
+```
+
+### Specific views (`entry_points`, `core_modules`, `shared_utilities`, `critical_paths`, `module_boundaries`, `circular_dependencies`)
+
+```json
+{
+  "items": [],
+  "scope": "repo",
+  "total": 0,
+  "truncated": false,
+  "view": "entry_points"
+}
+```
+
+### `view="layers"`
+
+```json
+{
+  "configured": false,
+  "layers": [
+    {
+      "files": ["routes.py"],
+      "layer": 2
+    }
+  ],
+  "scope": "repo",
+  "total_layers": 1,
+  "total_violations": 0,
+  "truncated": false,
+  "view": "layers",
+  "violations": []
+}
+```
+
 ## Confidence levels
 
 Results are sorted by confidence (`direct` -> `via-import` -> `name-match-only`), then file path, then line number, **before** truncation:

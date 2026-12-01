@@ -120,6 +120,10 @@ Returns the signature, first docstring line, decorators, parameter annotations, 
 
 Parses pasted browser, React, Node.js, or Python stack traces, safely maps in-repo frames inside `repo_root` (ignoring `node_modules`, stdlib, and external paths), resolves enclosing definitions, and returns their direct callers and affected test files.
 
+### `get_architecture_view(view="summary", scope="repo", repo_path=None, layer_rules=None)`
+
+Returns read-only structural views derived from the dependency graph: `"summary"`, `"entry_points"`, `"core_modules"`, `"shared_utilities"`, `"critical_paths"`, `"module_boundaries"`, `"circular_dependencies"`, or `"layers"` (with optional `layer_rules={"order": [...]}`).
+
 ### Confidence Tags & Output Contract
 
 Every tool returns deterministic JSON containing `truncated: bool` and relative POSIX paths only (never absolute paths or timestamps). If `repo_root` resolution, path containment, or input validation fails, the response includes an `error: str` field with `truncated: false`. Matches are sorted deterministically before applying the default 50-item cap:

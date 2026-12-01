@@ -8,11 +8,11 @@ Published as an open-source GitHub repository ([`amitkumar-ak-55/blast-radius`](
 
 ## Current Status Snapshot
 
-- **Current version:** `0.2.0` on `main` (cross-platform CI verified on `f9ae19f`; `v0.1.0` tagged at `eb198af`)
-- **Completed:** `v0.1.0` (Phases 0–4 + `AGENTS.md` hardening + 6-job CI matrix + clean wheel verification + `v0.1.0` tag) and **`v0.2.0` engineering + benchmarks** (`tree-sitter` TypeScript/TSX/JS/JSX parser, `tsconfig.json` `baseUrl` + `paths` & barrel `index.ts` resolution, `trace_error` MCP tool, and pinned 8-task TypeScript OSS benchmark across `sindresorhus/ky` and `immerjs/immer`)
-- **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`50 passed, 3 skipped`), `ruff check`, `mypy src` (`9` source files), `evals/run_evals.py` (`6/6` task evals, `12+12` trigger cases), `scripts/install_check.py --stdio`, and static benchmarks (`18` Python tasks in `static_eval.json` + `8` TypeScript tasks in `static_eval_ts.json`, `n = 3` runs/task)
-- **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on `f9ae19f` and `6669298` (run `46518403168`: `ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`)
-- **Next feature milestone (post-v0.2.0):** **v0.3** — Architecture views derived from the existing graph
+- **Current version:** `0.3.0` on `main` (`v0.1.0` and `v0.2.0` tagged and released on GitHub)
+- **Completed:** `v0.1.0` (Python AST indexing + 3 core tools), `v0.2.0` (`tree-sitter` TypeScript/TSX/JS/JSX parser, `tsconfig.json` `baseUrl` + `paths` & barrel `index.ts` resolution, `trace_error` MCP tool, and pinned 8-task TypeScript OSS benchmark), and **`v0.3.0` Architecture Views** (`get_architecture_view` tool covering entry points, core modules, shared utilities, critical paths, module boundaries, circular dependencies, and inferred/configured architectural layers)
+- **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`57 passed, 3 skipped`), `ruff check`, `mypy src` (`10` source files), `evals/run_evals.py` (`6/6` task evals, `12+12` trigger cases), and `scripts/install_check.py --stdio`
+- **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on `f9ae19f` and `6669298` (`ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`); re-verifying on the `v0.3.0` push
+- **Next feature milestone (post-v0.3.0):** **v0.4** — Pillar 2 prediction (hidden contracts and explainable risk scoring)
 
 ---
 
@@ -324,7 +324,15 @@ blastradius/
 - [x] Added mixed Python+TS monorepo tests, error-trace containment tests, CRLF/BOM TS tests, `12+12` trigger eval cases in `evals/trigger-evals/cases.json`, and `evals/trace-error-user-card/` (`6/6` task evals passing).
 - [x] Verified green GitHub Actions CI across Linux/macOS/Windows (`6/6` jobs on `f9ae19f`) and added pinned TypeScript OSS repo benchmark suite (`benchmarks/repos_ts.json`, `benchmarks/tasks/tasks_ts.json`, `benchmarks/results/static_eval_ts.json` across `sindresorhus/ky` and `immerjs/immer`, `8` tasks × `3` runs).
 - [x] Verified green CI on the benchmark + `.js` TSX-grammar update commit (`6669298`, run `46518403168`).
-- [ ] Push annotated tag `v0.2.0` and publish GitHub Release.
+- [x] Push annotated tag `v0.2.0` and publish GitHub Release.
+
+---
+
+### v0.3 Plan: Architecture Views (`get_architecture_view`) — CORE IMPLEMENTED
+
+- [x] **Graph-derived views (`architecture.py`):** implemented `get_architecture_view_result` with `"summary"`, `"entry_points"`, `"core_modules"`, `"shared_utilities"`, `"critical_paths"`, `"module_boundaries"`, `"circular_dependencies"`, and `"layers"` (condensation DAG depth + optional `layer_rules`).
+- [x] **MCP tool & schema (`server.py`, `references/output-schema.md`, `SKILL.md`, `README.md`, `scripts/install_check.py`):** registered read-only `get_architecture_view` over stdio with `repo_root` / `scope` containment, deterministic sorting, and `50`-item truncation cap.
+- [x] **Tests (`tests/test_architecture.py`):** verified Python & TypeScript summary views, decorator precision, self-recursion guards, circular dependencies, boundary aggregation, configured layer violations, error/cap handling, zero stdout, and MCP registration.
 
 ---
 

@@ -44,6 +44,7 @@ from blastradius.graph import BlastGraph, build_graph
 from blastradius.indexer import FileFacts, iter_source_files, parse_file, posix_rel
 from blastradius.resolver import resolve_references
 from blastradius.trace_error import trace_error_result
+from blastradius.architecture import get_architecture_view_result
 
 logger = logging.getLogger("blastradius")
 mcp = MCPServer("BlastRadius")
@@ -400,6 +401,40 @@ def run_trace_error(
     return canonicalize_dict(result)
 
 
+def run_get_architecture_view(
+    view: str = "summary",
+    scope: str = "repo",
+    repo_path: str | None = None,
+    layer_rules: dict[str, Any] | None = None,
+    cap: int = DEFAULT_CAP,
+    mcp_roots: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Synchronous implementation of ``get_architecture_view``."""
+    try:
+        repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
+        graph, warnings = ensure_graph(repo_root)
+        result = get_architecture_view_result(
+            graph,
+            view=view,
+            scope=scope,
+            repo_root=repo_root,
+            cap=cap,
+            layer_rules=layer_rules,
+        )
+    except (ValueError, OSError) as exc:
+        return canonicalize_dict({
+            "error": str(exc),
+            "items": [],
+            "scope": scope or "repo",
+            "total": 0,
+            "truncated": False,
+            "view": (view or "summary").strip().lower(),
+        })
+    if warnings:
+        result["warnings"] = warnings
+    return canonicalize_dict(result)
+
+
 @mcp.tool(annotations=_READ_ONLY_TOOL)
 async def get_symbol_callers(
     symbol_name: str,
@@ -460,6 +495,25 @@ async def trace_error(
     return run_trace_error(
         traceback_text=traceback_text,
         repo_path=repo_path,
+        mcp_roots=roots,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def get_architecture_view(
+    view: str = "summary",
+    scope: str = "repo",
+    repo_path: str | None = None,
+    layer_rules: dict[str, Any] | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Return read-only architecture views derived from the dependency graph."""
+    roots = await _extract_mcp_roots(ctx) if repo_path is None else []
+    return run_get_architecture_view(
+        view=view,
+        scope=scope,
+        repo_path=repo_path,
+        layer_rules=layer_rules,
         mcp_roots=roots,
     )
 
