@@ -124,6 +124,14 @@ Parses pasted browser, React, Node.js, or Python stack traces, safely maps in-re
 
 Returns read-only structural views derived from the dependency graph: `"summary"`, `"entry_points"`, `"core_modules"`, `"shared_utilities"`, `"critical_paths"`, `"module_boundaries"`, `"circular_dependencies"`, or `"layers"` (with optional `layer_rules={"order": [...]}`).
 
+### `get_hidden_contracts(filepath=None, scope="repo", repo_path=None)`
+
+Surfaces non-obvious static coupling across the repository: shared environment/config keys (`os.environ`, `os.getenv`, `process.env`, `import.meta.env`), mutated module-level globals/state, and matched HTTP/RPC endpoint contracts.
+
+### `assess_change_risk(filepath, modified_lines, repo_path=None)`
+
+Scores a planned change (`0–100`, `"low"` to `"critical"`) using five explainable factors (`blast_radius`, `test_coverage`, `entry_exposure`, `hidden_contracts`, `static_uncertainty`) alongside affected callers, tests, and hidden contracts without hiding low-confidence candidates.
+
 ### Confidence Tags & Output Contract
 
 Every tool returns deterministic JSON containing `truncated: bool` and relative POSIX paths only (never absolute paths or timestamps). If `repo_root` resolution, path containment, or input validation fails, the response includes an `error: str` field with `truncated: false`. Matches are sorted deterministically before applying the default 50-item cap:

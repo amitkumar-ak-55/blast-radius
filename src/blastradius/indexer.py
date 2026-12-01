@@ -10,6 +10,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 PYTHON_EXTENSIONS: tuple[str, ...] = (".py",)
 TS_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".js", ".jsx")
@@ -90,6 +91,43 @@ class Assignment:
 
 
 @dataclass
+class EnvKeyRef:
+    """An environment or config key read/write extracted from AST."""
+
+    key: str
+    file: str
+    line: int
+    enclosing_function: str
+    access_kind: str  # "read" | "write"
+    snippet: str = ""
+
+
+@dataclass
+class StateAccess:
+    """An in-function read/mutation of module-level state."""
+
+    symbol_name: str
+    file: str
+    line: int
+    enclosing_function: str
+    access_kind: str  # "global_stmt" | "mutated_global"
+    snippet: str = ""
+
+
+@dataclass
+class ContractEndpoint:
+    """An HTTP/RPC route handler or outbound client endpoint reference."""
+
+    protocol: str  # "http" | "rpc"
+    role: str  # "server" | "client"
+    method: str  # "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "ANY" | "RPC"
+    path: str
+    symbol: str
+    file: str
+    line: int
+
+
+@dataclass
 class FileFacts:
     """All facts extracted from a single source file."""
 
@@ -100,6 +138,9 @@ class FileFacts:
     calls: list[CallSite] = field(default_factory=list)
     type_refs: list[TypeRef] = field(default_factory=list)
     assignments: list[Assignment] = field(default_factory=list)
+    env_refs: list[EnvKeyRef] = field(default_factory=list)
+    state_accesses: list[StateAccess] = field(default_factory=list)
+    contract_endpoints: list[ContractEndpoint] = field(default_factory=list)
     string_refs: list[tuple[str, int, str]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     language: str = "python"
@@ -498,16 +539,201 @@ def _extract_type_names(annotation: ast.expr | None) -> list[str]:
     return names
 
 
+_MUTATING_METHODS: frozenset[str] = frozenset({
+    "add",
+    "append",
+    "clear",
+    "discard",
+    "extend",
+    "insert",
+    "pop",
+    "remove",
+    "setdefault",
+    "update",
+})
+_HTTP_VERBS: frozenset[str] = frozenset({"get", "post", "put", "patch", "delete"})
+
+
+def _collect_py_module_globals(tree: ast.Module) -> set[str]:
+    """Collect names assigned at module top level so forward-referenced mutations resolve."""
+    names: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            names.add(stmt.target.id)
+    return names
+
+
+def _first_str_arg(node: ast.Call, kw_name: str = "key") -> str | None:
+    """Return first constant string argument or named keyword string argument."""
+    if node.args and isinstance(node.args[0], ast.Constant):
+        val = node.args[0].value
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for kw in node.keywords:
+        if kw.arg == kw_name and isinstance(kw.value, ast.Constant):
+            val = kw.value.value
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _extract_env_key_from_call(node: ast.Call) -> tuple[str, str] | None:
+    """Return (env_key, access_kind) for os.getenv / os.environ.* calls."""
+    raw = _expr_name(node.func)
+    if raw in ("os.getenv", "os.environ.get"):
+        key = _first_str_arg(node, "key")
+        return (key, "read") if key else None
+    if raw in ("os.environ.setdefault", "os.environ.pop"):
+        key = _first_str_arg(node, "key")
+        return (key, "write") if key else None
+    return None
+
+
+def _extract_env_key_from_subscript(node: ast.Subscript) -> tuple[str, str] | None:
+    """Return (env_key, access_kind) for os.environ['KEY'] reads/writes."""
+    if _expr_name(node.value) != "os.environ":
+        return None
+    if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+        key = node.slice.value.strip()
+        if not key:
+            return None
+        kind = "write" if isinstance(node.ctx, (ast.Store, ast.Del)) else "read"
+        return key, kind
+    return None
+
+
+def _normalize_url_path(raw_path: str) -> str | None:
+    """Extract normalized path if raw_path is an API route path or URL."""
+    cleaned = raw_path.strip()
+    if cleaned.startswith(("http://", "https://")):
+        parsed = urlparse(cleaned)
+        return parsed.path or "/"
+    if cleaned.startswith("/"):
+        return cleaned.split("?", 1)[0]
+    return None
+
+
+def _extract_py_route_endpoints(
+    decorators: list[ast.expr],
+    symbol_qn: str,
+    func_name: str,
+    posix_file: str,
+    line: int,
+) -> list[ContractEndpoint]:
+    """Extract HTTP/RPC server endpoints from Python function decorators."""
+    endpoints: list[ContractEndpoint] = []
+    for dec in decorators:
+        if not isinstance(dec, ast.Call):
+            continue
+        raw = _expr_name(dec.func)
+        if not raw:
+            continue
+        suffix = raw.rsplit(".", 1)[-1].lower()
+        if suffix == "tool":
+            endpoints.append(
+                ContractEndpoint(
+                    protocol="rpc",
+                    role="server",
+                    method="RPC",
+                    path=func_name,
+                    symbol=symbol_qn,
+                    file=posix_file,
+                    line=line,
+                )
+            )
+            continue
+        if suffix not in _HTTP_VERBS and suffix != "route":
+            continue
+        raw_path = _first_str_arg(dec, "path")
+        if not raw_path:
+            continue
+        norm_path = _normalize_url_path(raw_path)
+        if not norm_path:
+            continue
+        methods = [suffix.upper()] if suffix in _HTTP_VERBS else ["ANY"]
+        if suffix == "route":
+            for kw in dec.keywords:
+                if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple)):
+                    extracted = [
+                        elt.value.strip().upper()
+                        for elt in kw.value.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    ]
+                    if extracted:
+                        methods = extracted
+        for meth in methods:
+            endpoints.append(
+                ContractEndpoint(
+                    protocol="http",
+                    role="server",
+                    method=meth,
+                    path=norm_path,
+                    symbol=symbol_qn,
+                    file=posix_file,
+                    line=line,
+                )
+            )
+    return endpoints
+
+
+def _extract_py_client_endpoint(
+    node: ast.Call,
+    symbol_qn: str,
+    posix_file: str,
+) -> ContractEndpoint | None:
+    """Extract outbound HTTP client call endpoints such as requests.get('/api/...')."""
+    raw = _expr_name(node.func)
+    if not raw or "." not in raw:
+        return None
+    suffix = raw.rsplit(".", 1)[-1].lower()
+    if suffix not in _HTTP_VERBS and suffix != "request":
+        return None
+    if suffix == "request":
+        if len(node.args) < 2 or not isinstance(node.args[0], ast.Constant):
+            return None
+        if not isinstance(node.args[0].value, str) or not isinstance(node.args[1], ast.Constant):
+            return None
+        if not isinstance(node.args[1].value, str):
+            return None
+        method = node.args[0].value.strip().upper()
+        norm_path = _normalize_url_path(node.args[1].value)
+    else:
+        method = suffix.upper()
+        raw_path = _first_str_arg(node, "url")
+        norm_path = _normalize_url_path(raw_path) if raw_path else None
+    if not norm_path:
+        return None
+    return ContractEndpoint(
+        protocol="http",
+        role="client",
+        method=method,
+        path=norm_path,
+        symbol=symbol_qn,
+        file=posix_file,
+        line=node.lineno,
+    )
+
+
 class _FactExtractor(ast.NodeVisitor):
     """AST visitor extracting definitions, imports, calls, and local type hints."""
 
-    def __init__(self, file_posix: str, lines: list[str]) -> None:
+    def __init__(
+        self,
+        file_posix: str,
+        lines: list[str],
+        module_globals: set[str] | None = None,
+    ) -> None:
         self.file = file_posix
         self._lines = lines
         self.facts = FileFacts(file=file_posix, line_count=len(lines))
         self._scope_stack: list[str] = []
         self._kind_stack: list[str] = []
         self._local_types_stack: list[dict[str, str]] = [{}]
+        self._module_globals: set[str] = set(module_globals or ())
 
     @property
     def _current_scope(self) -> str:
@@ -571,6 +797,15 @@ class _FactExtractor(ast.NodeVisitor):
 
         # Decorators execute in the enclosing scope when the function is defined.
         self._record_decorators(node.decorator_list, self._current_scope)
+        self.facts.contract_endpoints.extend(
+            _extract_py_route_endpoints(
+                node.decorator_list,
+                qname,
+                node.name,
+                self.file,
+                node.lineno,
+            )
+        )
 
         self.facts.definitions.append(
             Definition(
@@ -696,7 +931,24 @@ class _FactExtractor(ast.NodeVisitor):
                     if isinstance(target, ast.Name):
                         self._current_locals[target.id] = callee
 
-        if not self._scope_stack:
+        if self._scope_stack:
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Subscript)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id in self._module_globals
+                ):
+                    self.facts.state_accesses.append(
+                        StateAccess(
+                            symbol_name=target.value.id,
+                            file=self.file,
+                            line=node.lineno,
+                            enclosing_function=self._current_scope,
+                            access_kind="mutated_global",
+                            snippet=_snippet_at(self._lines, node.lineno),
+                        )
+                    )
+        else:
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     try:
@@ -717,6 +969,59 @@ class _FactExtractor(ast.NodeVisitor):
                     )
         self.generic_visit(node)
 
+    def visit_Global(self, node: ast.Global) -> None:
+        if self._scope_stack:
+            for name in node.names:
+                self.facts.state_accesses.append(
+                    StateAccess(
+                        symbol_name=name,
+                        file=self.file,
+                        line=node.lineno,
+                        enclosing_function=self._current_scope,
+                        access_kind="global_stmt",
+                        snippet=_snippet_at(self._lines, node.lineno),
+                    )
+                )
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        if self._scope_stack:
+            var_name: str | None = None
+            if isinstance(node.target, ast.Name):
+                var_name = node.target.id
+            elif isinstance(node.target, ast.Subscript) and isinstance(
+                node.target.value, ast.Name
+            ):
+                var_name = node.target.value.id
+            if var_name and var_name in self._module_globals:
+                self.facts.state_accesses.append(
+                    StateAccess(
+                        symbol_name=var_name,
+                        file=self.file,
+                        line=node.lineno,
+                        enclosing_function=self._current_scope,
+                        access_kind="mutated_global",
+                        snippet=_snippet_at(self._lines, node.lineno),
+                    )
+                )
+        self.generic_visit(node)
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        env_hit = _extract_env_key_from_subscript(node)
+        if env_hit is not None:
+            key, kind = env_hit
+            self.facts.env_refs.append(
+                EnvKeyRef(
+                    key=key,
+                    file=self.file,
+                    line=node.lineno,
+                    enclosing_function=self._current_scope,
+                    access_kind=kind,
+                    snippet=_snippet_at(self._lines, node.lineno),
+                )
+            )
+        self.generic_visit(node)
+
     def visit_Call(self, node: ast.Call) -> None:
         raw = _expr_name(node.func)
         if raw is not None:
@@ -733,6 +1038,41 @@ class _FactExtractor(ast.NodeVisitor):
                     receiver_type=receiver_type,
                 )
             )
+        env_hit = _extract_env_key_from_call(node)
+        if env_hit is not None:
+            key, kind = env_hit
+            self.facts.env_refs.append(
+                EnvKeyRef(
+                    key=key,
+                    file=self.file,
+                    line=node.lineno,
+                    enclosing_function=self._current_scope,
+                    access_kind=kind,
+                    snippet=_snippet_at(self._lines, node.lineno),
+                )
+            )
+        if (
+            self._scope_stack
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in self._module_globals
+            and node.func.attr in _MUTATING_METHODS
+        ):
+            self.facts.state_accesses.append(
+                StateAccess(
+                    symbol_name=node.func.value.id,
+                    file=self.file,
+                    line=node.lineno,
+                    enclosing_function=self._current_scope,
+                    access_kind="mutated_global",
+                    snippet=_snippet_at(self._lines, node.lineno),
+                )
+            )
+        mod_prefix = module_path_for_file(self.file)
+        sym_qn = f"{mod_prefix}.{self._current_scope}" if self._current_scope else mod_prefix
+        client_ep = _extract_py_client_endpoint(node, sym_qn, self.file)
+        if client_ep is not None:
+            self.facts.contract_endpoints.append(client_ep)
         self.generic_visit(node)
 
     def visit_Constant(self, node: ast.Constant) -> None:
@@ -827,7 +1167,8 @@ def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
         return FileFacts(file=posix, language="python", warnings=[msg])
 
-    extractor = _FactExtractor(posix, lines)
+    mod_globals = _collect_py_module_globals(tree)
+    extractor = _FactExtractor(posix, lines, module_globals=mod_globals)
     extractor.visit(tree)
 
     # Filter out @overload stubs when a concrete implementation exists in the same file.

@@ -14,15 +14,18 @@ from typing import Any
 from blastradius.indexer import (
     Assignment,
     CallSite,
+    ContractEndpoint,
     Definition,
+    EnvKeyRef,
     FileFacts,
     ImportInfo,
+    StateAccess,
     TypeRef,
 )
 
 _CACHE_DIR_NAME = ".blastradius"
 _CACHE_FILE_NAME = "cache.json"
-_CACHE_VERSION = 3
+_CACHE_VERSION = 4
 _GITIGNORE_CONTENT = "*\n"
 
 
@@ -151,6 +154,11 @@ def deserialize_file_facts(data: dict[str, Any]) -> FileFacts:
         calls=[CallSite(**c) for c in data.get("calls", [])],
         type_refs=[TypeRef(**t) for t in data.get("type_refs", [])],
         assignments=[Assignment(**a) for a in data.get("assignments", [])],
+        env_refs=[EnvKeyRef(**e) for e in data.get("env_refs", [])],
+        state_accesses=[StateAccess(**s) for s in data.get("state_accesses", [])],
+        contract_endpoints=[
+            ContractEndpoint(**c) for c in data.get("contract_endpoints", [])
+        ],
         string_refs=[
             (str(s[0]), int(s[1]), str(s[2]))
             for s in data.get("string_refs", [])

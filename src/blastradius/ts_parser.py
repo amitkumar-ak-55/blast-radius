@@ -11,9 +11,12 @@ import tree_sitter_typescript
 from blastradius.indexer import (
     Assignment,
     CallSite,
+    ContractEndpoint,
     Definition,
+    EnvKeyRef,
     FileFacts,
     ImportInfo,
+    StateAccess,
     TypeRef,
     module_path_for_file,
     parse_file,
@@ -83,7 +86,14 @@ def _strip_quotes(text: str) -> str:
 def _extract_callee_name(node: tree_sitter.Node, src_bytes: bytes) -> str | None:
     """Convert identifier, super.attr, or member_expression into a dotted name."""
     ntype = node.type
-    if ntype in ("identifier", "type_identifier", "property_identifier", "this", "super"):
+    if ntype in (
+        "identifier",
+        "type_identifier",
+        "property_identifier",
+        "meta_property",
+        "this",
+        "super",
+    ):
         return _node_text(node, src_bytes)
     if ntype in ("member_expression", "nested_identifier", "nested_type_identifier"):
         obj = node.child_by_field_name("object") or (
@@ -219,16 +229,63 @@ def _decorator_names(
     return names
 
 
+_TS_MUTATING_METHODS: frozenset[str] = frozenset({
+    "add",
+    "clear",
+    "delete",
+    "pop",
+    "push",
+    "set",
+    "splice",
+    "unshift",
+})
+_TS_HTTP_VERBS: frozenset[str] = frozenset({"get", "post", "put", "patch", "delete"})
+_TS_SERVER_RECEIVERS: frozenset[str] = frozenset({"app", "router", "fastify", "server"})
+_TS_CLIENT_RECEIVERS: frozenset[str] = frozenset({"axios", "api", "http", "client"})
+
+
+def _collect_ts_module_globals(root: tree_sitter.Node, src_bytes: bytes) -> set[str]:
+    """Collect non-function top-level variable names in a TS/JS module."""
+    names: set[str] = set()
+    for stmt in root.named_children:
+        target = stmt
+        if stmt.type == "export_statement":
+            decl = stmt.child_by_field_name("declaration")
+            if decl is None:
+                continue
+            target = decl
+        if target.type not in ("lexical_declaration", "variable_declaration"):
+            continue
+        for ch in target.named_children:
+            if ch.type != "variable_declarator":
+                continue
+            name_node = ch.child_by_field_name("name")
+            val_node = ch.child_by_field_name("value")
+            if name_node is None or name_node.type != "identifier":
+                continue
+            if val_node is not None and val_node.type in ("arrow_function", "function_expression"):
+                continue
+            names.add(_node_text(name_node, src_bytes))
+    return names
+
+
 class _TsFactExtractor:
     """Tree-sitter walker producing normalized FileFacts for TS/TSX/JS/JSX."""
 
-    def __init__(self, file_posix: str, source: str, lines: list[str]) -> None:
+    def __init__(
+        self,
+        file_posix: str,
+        source: str,
+        lines: list[str],
+        module_globals: set[str] | None = None,
+    ) -> None:
         self.file = file_posix
         self.src_bytes = source.encode("utf-8")
         self._lines = lines
         self.facts = FileFacts(file=file_posix, line_count=len(lines), language="typescript")
         self._scope_stack: list[str] = []
         self._local_types_stack: list[dict[str, str]] = [{}]
+        self._module_globals: set[str] = set(module_globals or ())
 
     @property
     def _current_scope(self) -> str:
@@ -770,15 +827,17 @@ class _TsFactExtractor:
                     self.facts.exported_names.append(var_name)
                 if value_node.type in ("identifier", "member_expression"):
                     rhs_name = _extract_callee_name(value_node, self.src_bytes)
-                    if rhs_name:
-                        self.facts.assignments.append(
-                            Assignment(
-                                name=var_name,
-                                file=self.file,
-                                line=_line_of(ch),
-                                value_source=rhs_name,
-                            )
+                else:
+                    rhs_name = _node_text(value_node, self.src_bytes)[:120]
+                if rhs_name:
+                    self.facts.assignments.append(
+                        Assignment(
+                            name=var_name,
+                            file=self.file,
+                            line=_line_of(ch),
+                            value_source=rhs_name,
                         )
+                    )
 
             self._visit_node(value_node)
 
@@ -820,6 +879,104 @@ class _TsFactExtractor:
         )
         return True
 
+    def _record_ts_env_node(
+        self,
+        node: tree_sitter.Node,
+        *,
+        access_kind: str = "read",
+    ) -> bool:
+        """Record process.env.KEY / import.meta.env.KEY reads/writes if node matches."""
+        key: str | None = None
+        if node.type == "member_expression":
+            dotted = _extract_callee_name(node, self.src_bytes)
+            if dotted:
+                for prefix in ("process.env.", "import.meta.env."):
+                    if dotted.startswith(prefix):
+                        tail = dotted[len(prefix) :]
+                        if tail and "." not in tail:
+                            key = tail
+                        break
+        elif node.type == "subscript_expression":
+            obj = node.child_by_field_name("object")
+            idx = node.child_by_field_name("index")
+            if obj is not None and idx is not None and idx.type == "string":
+                obj_name = _extract_callee_name(obj, self.src_bytes)
+                if obj_name in ("process.env", "import.meta.env"):
+                    key = _strip_quotes(_node_text(idx, self.src_bytes)).strip()
+        if not key:
+            return False
+        ln = _line_of(node)
+        self.facts.env_refs.append(
+            EnvKeyRef(
+                key=key,
+                file=self.file,
+                line=ln,
+                enclosing_function=self._current_scope,
+                access_kind=access_kind,
+                snippet=snippet_at(self._lines, ln),
+            )
+        )
+        return True
+
+    def _record_ts_endpoint_call(
+        self,
+        raw: str,
+        call_node: tree_sitter.Node,
+        ln: int,
+    ) -> None:
+        """Record fetch() and router/axios HTTP endpoint references."""
+        args = call_node.child_by_field_name("arguments")
+        if args is None or not args.named_children:
+            return
+        first_arg = args.named_children[0]
+        if first_arg.type not in ("string", "template_string"):
+            return
+        raw_arg = _strip_quotes(_node_text(first_arg, self.src_bytes)).strip()
+        if not raw_arg.startswith("/"):
+            return
+        clean_path = raw_arg.split("?", 1)[0]
+        mod_prefix = module_path_for_file(self.file)
+        sym_qn = f"{mod_prefix}.{self._current_scope}" if self._current_scope else mod_prefix
+
+        if raw == "fetch":
+            self.facts.contract_endpoints.append(
+                ContractEndpoint(
+                    protocol="http",
+                    role="client",
+                    method="ANY",
+                    path=clean_path,
+                    symbol=sym_qn,
+                    file=self.file,
+                    line=ln,
+                )
+            )
+            return
+
+        if "." not in raw:
+            return
+        recv, verb = raw.rsplit(".", 1)
+        verb_lower = verb.lower()
+        if verb_lower not in _TS_HTTP_VERBS:
+            return
+        recv_head = recv.split(".", 1)[0].lower()
+        if recv_head in _TS_SERVER_RECEIVERS:
+            role = "server"
+        elif recv_head in _TS_CLIENT_RECEIVERS:
+            role = "client"
+        else:
+            return
+        self.facts.contract_endpoints.append(
+            ContractEndpoint(
+                protocol="http",
+                role=role,
+                method=verb_lower.upper(),
+                path=clean_path,
+                symbol=sym_qn,
+                file=self.file,
+                line=ln,
+            )
+        )
+
     def _visit_node(self, node: tree_sitter.Node) -> None:
         ntype = node.type
         if ntype == "import_statement":
@@ -839,6 +996,40 @@ class _TsFactExtractor:
             "variable_declaration",
         ):
             self._visit_declaration(node)
+            return
+        if ntype in ("assignment_expression", "augmented_assignment_expression"):
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if left is not None:
+                if not self._record_ts_env_node(left, access_kind="write"):
+                    if self._scope_stack:
+                        root_var: str | None = None
+                        if left.type == "identifier":
+                            root_var = _node_text(left, self.src_bytes)
+                        elif left.type in ("member_expression", "subscript_expression"):
+                            obj = left.child_by_field_name("object")
+                            if obj is not None and obj.type == "identifier":
+                                root_var = _node_text(obj, self.src_bytes)
+                        if root_var and root_var in self._module_globals:
+                            ln = _line_of(node)
+                            self.facts.state_accesses.append(
+                                StateAccess(
+                                    symbol_name=root_var,
+                                    file=self.file,
+                                    line=ln,
+                                    enclosing_function=self._current_scope,
+                                    access_kind="mutated_global",
+                                    snippet=snippet_at(self._lines, ln),
+                                )
+                            )
+                    self._visit_node(left)
+            if right is not None:
+                self._visit_node(right)
+            return
+        if ntype in ("member_expression", "subscript_expression"):
+            if self._record_ts_env_node(node, access_kind="read"):
+                return
+            self._visit_children(node)
             return
         if ntype == "call_expression":
             fn = node.child_by_field_name("function")
@@ -860,6 +1051,24 @@ class _TsFactExtractor:
                             receiver_type=receiver_type,
                         )
                     )
+                    if self._scope_stack and "." in raw:
+                        head, method = raw.split(".", 1)
+                        if (
+                            "." not in method
+                            and head in self._module_globals
+                            and method in _TS_MUTATING_METHODS
+                        ):
+                            self.facts.state_accesses.append(
+                                StateAccess(
+                                    symbol_name=head,
+                                    file=self.file,
+                                    line=ln,
+                                    enclosing_function=self._current_scope,
+                                    access_kind="mutated_global",
+                                    snippet=snippet_at(self._lines, ln),
+                                )
+                            )
+                    self._record_ts_endpoint_call(raw, node, ln)
             self._visit_children(node)
             return
         if ntype == "new_expression":
@@ -911,7 +1120,8 @@ def parse_ts_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     # Parse .js with TSX grammar so React/CRA files with JSX in .js parse without errors.
     parser = _TSX_PARSER if posix.endswith((".tsx", ".jsx", ".js")) else _TS_PARSER
     tree = parser.parse(source.encode("utf-8"))
-    extractor = _TsFactExtractor(posix, source, lines)
+    mod_globals = _collect_ts_module_globals(tree.root_node, source.encode("utf-8"))
+    extractor = _TsFactExtractor(posix, source, lines, module_globals=mod_globals)
     if tree.root_node.has_error:
         msg = f"syntax error in {posix} (partial TS parse)"
         print(f"[blastradius] warning: {msg}", file=sys.stderr)

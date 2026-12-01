@@ -43,6 +43,7 @@ from blastradius.cache import (
 from blastradius.graph import BlastGraph, build_graph
 from blastradius.indexer import FileFacts, iter_source_files, parse_file, posix_rel
 from blastradius.resolver import resolve_references
+from blastradius.risk import assess_change_risk_result, get_hidden_contracts_result
 from blastradius.trace_error import trace_error_result
 from blastradius.architecture import get_architecture_view_result
 
@@ -435,6 +436,76 @@ def run_get_architecture_view(
     return canonicalize_dict(result)
 
 
+def run_assess_change_risk(
+    filepath: str,
+    modified_lines: int | list[int] | str,
+    repo_path: str | None = None,
+    cap: int = DEFAULT_CAP,
+    mcp_roots: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Synchronous implementation of ``assess_change_risk``."""
+    try:
+        repo_root = resolve_repo_root(
+            repo_path, mcp_roots=mcp_roots, hint_filepath=filepath
+        )
+        rel_filepath = normalize_rel_filepath(filepath, repo_root)
+        parsed_lines = parse_modified_lines(modified_lines)
+        graph, warnings = ensure_graph(repo_root)
+        result = assess_change_risk_result(
+            rel_filepath, parsed_lines, graph, cap=cap, repo_root=repo_root
+        )
+    except (ValueError, OSError) as exc:
+        return canonicalize_dict({
+            "affected": [],
+            "error": str(exc),
+            "factors": [],
+            "hidden_contracts": [],
+            "risk_level": "low",
+            "risk_score": 0,
+            "source_definitions": [],
+            "test_files": [],
+            "total_affected": 0,
+            "total_contracts": 0,
+            "truncated": False,
+        })
+    if warnings:
+        result["warnings"] = warnings
+    return canonicalize_dict(result)
+
+
+def run_get_hidden_contracts(
+    filepath: str | None = None,
+    scope: str = "repo",
+    repo_path: str | None = None,
+    cap: int = DEFAULT_CAP,
+    mcp_roots: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Synchronous implementation of ``get_hidden_contracts``."""
+    try:
+        repo_root = resolve_repo_root(
+            repo_path, mcp_roots=mcp_roots, hint_filepath=filepath
+        )
+        graph, warnings = ensure_graph(repo_root)
+        result = get_hidden_contracts_result(
+            graph,
+            filepath=filepath,
+            scope=scope,
+            repo_root=repo_root,
+            cap=cap,
+        )
+    except (ValueError, OSError) as exc:
+        return canonicalize_dict({
+            "contracts": [],
+            "error": str(exc),
+            "scope": scope or "repo",
+            "total_contracts": 0,
+            "truncated": False,
+        })
+    if warnings:
+        result["warnings"] = warnings
+    return canonicalize_dict(result)
+
+
 @mcp.tool(annotations=_READ_ONLY_TOOL)
 async def get_symbol_callers(
     symbol_name: str,
@@ -514,6 +585,40 @@ async def get_architecture_view(
         scope=scope,
         repo_path=repo_path,
         layer_rules=layer_rules,
+        mcp_roots=roots,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def assess_change_risk(
+    filepath: str,
+    modified_lines: int | list[int] | str,
+    repo_path: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Score change risk (0-100) with explainable factors and hidden contracts."""
+    roots = await _extract_mcp_roots(ctx) if repo_path is None else []
+    return run_assess_change_risk(
+        filepath=filepath,
+        modified_lines=modified_lines,
+        repo_path=repo_path,
+        mcp_roots=roots,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def get_hidden_contracts(
+    filepath: str | None = None,
+    scope: str = "repo",
+    repo_path: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Return shared env keys, mutable module globals, and HTTP/RPC contracts."""
+    roots = await _extract_mcp_roots(ctx) if repo_path is None else []
+    return run_get_hidden_contracts(
+        filepath=filepath,
+        scope=scope,
+        repo_path=repo_path,
         mcp_roots=roots,
     )
 

@@ -144,16 +144,13 @@ def find_definitions_at_lines(
     return matched
 
 
-def compute_blast_radius(
+def _compute_blast_radius_full(
     file_path: str,
     modified_lines: int | list[int] | str,
     graph: BlastGraph,
-    cap: int = DEFAULT_CAP,
     repo_root: Path | None = None,
-) -> dict[str, Any]:
-    """Compute the transitive blast radius for modified lines in a file."""
-    if cap < 1:
-        raise ValueError(f"cap must be >= 1, got {cap}")
+) -> tuple[str, list[str], list[dict[str, Any]], list[Any], list[Any]]:
+    """Compute uncapped blast radius entities for reuse by query and risk tools."""
     posix_file = normalize_rel_filepath(file_path, repo_root)
     source_defs = find_definitions_at_lines(posix_file, modified_lines, graph, repo_root)
 
@@ -189,6 +186,23 @@ def compute_blast_radius(
             a.function or "",
         )
     )
+    test_files = graph.find_test_files(source_defs, affected_objs)
+    return posix_file, source_defs, source_definitions, affected_objs, test_files
+
+
+def compute_blast_radius(
+    file_path: str,
+    modified_lines: int | list[int] | str,
+    graph: BlastGraph,
+    cap: int = DEFAULT_CAP,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Compute the transitive blast radius for modified lines in a file."""
+    if cap < 1:
+        raise ValueError(f"cap must be >= 1, got {cap}")
+    _, _, source_definitions, affected_objs, test_files = _compute_blast_radius_full(
+        file_path, modified_lines, graph, repo_root=repo_root
+    )
 
     total_affected = len(affected_objs)
     truncated = total_affected > cap
@@ -202,7 +216,6 @@ def compute_blast_radius(
         for a in affected_objs[:cap]
     ]
 
-    test_files = graph.find_test_files(source_defs, affected_objs)
     total_test_files = len(test_files)
     truncated = truncated or total_test_files > cap
     test_file_dicts = [

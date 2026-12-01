@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -11,7 +12,7 @@ import networkx as nx
 from blastradius.indexer import module_path_for_file
 
 if TYPE_CHECKING:
-    from blastradius.indexer import FileFacts
+    from blastradius.indexer import ContractEndpoint, EnvKeyRef, FileFacts, StateAccess
     from blastradius.resolver import ResolutionResult, ResolvedEdge
 
 CONFIDENCE_ORDER: dict[str, int] = {
@@ -72,6 +73,27 @@ class TestFileInfo:
     confidence: str
 
 
+@dataclass
+class ContractMatch:
+    """A hidden coupling contract linking two or more repository sites."""
+
+    kind: str  # "shared_env" | "shared_state" | "api_contract"
+    name: str  # env key, state symbol, or "METHOD /path"
+    confidence: str  # "direct" | "name-match-only"
+    sites: list[dict[str, Any]]  # sorted [{"file", "line", "role", "symbol"}]
+
+
+_PATH_PARAM_RE = re.compile(r"(?:\$\{[^}]+\}|\{[^}]+\}|:[A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _normalize_contract_path(path: str) -> tuple[str, bool]:
+    """Normalize dynamic URL path segments to '{}' and report if parameterized."""
+    norm = _PATH_PARAM_RE.sub("{}", path.strip())
+    if norm != "/" and norm.endswith("/"):
+        norm = norm[:-1]
+    return norm, "{}" in norm
+
+
 def is_test_file(posix_path: str) -> bool:
     """Return True if a POSIX relative path follows Python or TS/JS test conventions."""
     parts = posix_path.split("/")
@@ -121,6 +143,10 @@ class BlastGraph:
 
         self._populate_nodes(file_facts)
         self._populate_edges(resolution.edges)
+        self._env_by_key: dict[str, list[EnvKeyRef]] = {}
+        self._state_by_key: dict[tuple[str, str], list[StateAccess]] = {}
+        self._endpoints_by_norm_path: dict[str, list[tuple[ContractEndpoint, bool]]] = {}
+        self._populate_contracts(file_facts)
 
     def _populate_nodes(self, file_facts: dict[str, FileFacts]) -> None:
         """Add module nodes and definition nodes."""
@@ -447,6 +473,178 @@ class BlastGraph:
         ]
         results.sort(key=lambda t: (CONFIDENCE_ORDER.get(t.confidence, 99), t.file))
         return results
+
+    @staticmethod
+    def _build_contract_site(
+        posix_file: str,
+        line: int,
+        role: str,
+        enclosing_function: str,
+    ) -> dict[str, Any]:
+        symbol = (
+            f"{module_path_for_file(posix_file)}.{enclosing_function}"
+            if enclosing_function
+            else module_path_for_file(posix_file)
+        )
+        return {
+            "file": posix_file,
+            "line": line,
+            "role": role,
+            "symbol": symbol,
+        }
+
+    def _populate_contracts(self, file_facts: dict[str, FileFacts]) -> None:
+        """Index env keys, mutable module globals, and HTTP/RPC endpoints."""
+        top_assigns: dict[str, set[str]] = {
+            posix_file: {a.name for a in facts.assignments}
+            for posix_file, facts in file_facts.items()
+        }
+        mod_to_file: dict[str, str] = {
+            module_path_for_file(posix_file): posix_file
+            for posix_file in file_facts
+        }
+
+        for posix_file, facts in file_facts.items():
+            for env_ref in facts.env_refs:
+                self._env_by_key.setdefault(env_ref.key, []).append(env_ref)
+
+            for sa in facts.state_accesses:
+                decl_file = posix_file if sa.symbol_name in top_assigns.get(posix_file, ()) else ""
+                if not decl_file:
+                    for imp in facts.imports:
+                        mod_key = imp.module.lstrip("./").replace("/", ".")
+                        candidate = mod_to_file.get(imp.module) or mod_to_file.get(mod_key, "")
+                        if not candidate:
+                            continue
+                        for orig, alias in imp.names:
+                            local = alias or orig
+                            if local == sa.symbol_name and orig in top_assigns.get(candidate, ()):
+                                decl_file = candidate
+                                break
+                        if decl_file:
+                            break
+                self._state_by_key.setdefault((decl_file, sa.symbol_name), []).append(sa)
+
+            for ep in facts.contract_endpoints:
+                norm_path, is_param = _normalize_contract_path(ep.path)
+                self._endpoints_by_norm_path.setdefault(norm_path, []).append((ep, is_param))
+
+    def get_hidden_contracts(
+        self,
+        scope: str = "repo",
+        filepath: str | None = None,
+    ) -> list[ContractMatch]:
+        """Return deterministic hidden contracts filtered by optional scope and filepath."""
+        matches: list[ContractMatch] = []
+
+        # 1. Shared env/config keys
+        for key, refs in self._env_by_key.items():
+            non_test_env = [r for r in refs if not is_test_file(r.file)]
+            if not non_test_env:
+                continue
+            distinct_files = {r.file for r in non_test_env}
+            distinct_funcs = {(r.file, r.enclosing_function) for r in non_test_env}
+            has_write = any(r.access_kind == "write" for r in non_test_env)
+            if len(distinct_files) < 2 and not (has_write and len(distinct_funcs) >= 2):
+                continue
+            sites = sorted(
+                (
+                    self._build_contract_site(r.file, r.line, r.access_kind, r.enclosing_function)
+                    for r in non_test_env
+                ),
+                key=lambda s: (s["file"], s["line"], s["role"], s["symbol"]),
+            )
+            matches.append(
+                ContractMatch(
+                    kind="shared_env",
+                    name=key,
+                    confidence="direct",
+                    sites=sites,
+                )
+            )
+
+        # 2. Shared mutable module state
+        for (decl_file, sym_name), accesses in self._state_by_key.items():
+            non_test_state = [a for a in accesses if not is_test_file(a.file)]
+            if not non_test_state:
+                continue
+            distinct_funcs = {(a.file, a.enclosing_function) for a in non_test_state}
+            if len(distinct_funcs) < 2 and not any(
+                a.access_kind == "mutated_global" for a in non_test_state
+            ):
+                continue
+            conf = "direct" if decl_file else "name-match-only"
+            sites = sorted(
+                (
+                    self._build_contract_site(a.file, a.line, a.access_kind, a.enclosing_function)
+                    for a in non_test_state
+                ),
+                key=lambda s: (s["file"], s["line"], s["role"], s["symbol"]),
+            )
+            label = f"{module_path_for_file(decl_file)}.{sym_name}" if decl_file else sym_name
+            matches.append(
+                ContractMatch(
+                    kind="shared_state",
+                    name=label,
+                    confidence=conf,
+                    sites=sites,
+                )
+            )
+
+        # 3. API / RPC endpoint contracts
+        for norm_path, ep_items in self._endpoints_by_norm_path.items():
+            non_test_eps = [(ep, p) for ep, p in ep_items if not is_test_file(ep.file)]
+            servers = [ep for ep, _ in non_test_eps if ep.role == "server"]
+            clients = [ep for ep, _ in non_test_eps if ep.role == "client"]
+            if not ((servers and clients) or len(servers) >= 2):
+                continue
+            any_param = any(p for _, p in non_test_eps)
+            srv_methods = {ep.method for ep in servers}
+            cli_methods = {ep.method for ep in clients}
+            methods_match = bool(
+                not clients
+                or "ANY" in srv_methods
+                or "ANY" in cli_methods
+                or (srv_methods & cli_methods)
+            )
+            conf = "direct" if (not any_param and methods_match) else "name-match-only"
+            method_label = sorted(srv_methods)[0] if len(srv_methods) == 1 else "ANY"
+            sites = sorted(
+                (
+                    {
+                        "file": ep.file,
+                        "line": ep.line,
+                        "role": f"{ep.role}:{ep.method}",
+                        "symbol": ep.symbol,
+                    }
+                    for ep, _ in non_test_eps
+                ),
+                key=lambda s: (s["file"], s["line"], s["role"], s["symbol"]),
+            )
+            matches.append(
+                ContractMatch(
+                    kind="api_contract",
+                    name=f"{method_label} {norm_path}",
+                    confidence=conf,
+                    sites=sites,
+                )
+            )
+
+        filtered: list[ContractMatch] = []
+        for m in matches:
+            if filepath and not any(s["file"] == filepath for s in m.sites):
+                continue
+            if scope != "repo" and not any(
+                s["file"] == scope or s["file"].startswith(f"{scope}/")
+                for s in m.sites
+            ):
+                continue
+            filtered.append(m)
+
+        filtered.sort(
+            key=lambda m: (CONFIDENCE_ORDER.get(m.confidence, 99), m.kind, m.name)
+        )
+        return filtered
 
     def file_symbols(self, posix_file: str) -> list[str]:
         """Return qualified names of all non-module definitions in posix_file."""

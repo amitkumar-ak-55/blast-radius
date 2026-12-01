@@ -232,6 +232,90 @@ Returns read-only structural views derived from the dependency graph (`view` def
 }
 ```
 
+## `get_hidden_contracts`
+
+Returns shared environment/config keys, mutated module-level globals, and matched HTTP/RPC route-client contracts.
+
+```json
+{
+  "contracts": [
+    {
+      "confidence": "direct",
+      "kind": "shared_env",
+      "name": "JWT_SECRET",
+      "sites": [
+        {
+          "file": "auth.py",
+          "line": 12,
+          "role": "read",
+          "symbol": "auth.create_token"
+        }
+      ]
+    }
+  ],
+  "scope": "repo",
+  "total_contracts": 1,
+  "truncated": false
+}
+```
+
+## `assess_change_risk`
+
+Computes an explainable `0–100` risk score (`"low"` `<25`, `"medium"` `25–49`, `"high"` `50–74`, `"critical"` `>=75`) from five deterministic factors alongside full blast-radius and hidden-contract results.
+
+```json
+{
+  "affected": [
+    {
+      "confidence": "direct",
+      "file": "routes.py",
+      "function": "handle_register",
+      "line": 18
+    }
+  ],
+  "factors": [
+    {
+      "max_points": 35,
+      "name": "blast_radius",
+      "points": 16,
+      "reason": "2 direct callers, 5 total affected symbols"
+    },
+    {
+      "max_points": 15,
+      "name": "entry_exposure",
+      "points": 5,
+      "reason": "crosses package boundary"
+    },
+    {
+      "max_points": 20,
+      "name": "hidden_contracts",
+      "points": 5,
+      "reason": "1 shared state, 0 shared env, 0 API contract(s)"
+    },
+    {
+      "max_points": 10,
+      "name": "static_uncertainty",
+      "points": 0,
+      "reason": "0 name-match-only candidates"
+    },
+    {
+      "max_points": 20,
+      "name": "test_coverage",
+      "points": 10,
+      "reason": "1 affected test file found"
+    }
+  ],
+  "hidden_contracts": [],
+  "risk_level": "medium",
+  "risk_score": 36,
+  "source_definitions": [],
+  "test_files": [],
+  "total_affected": 5,
+  "total_contracts": 0,
+  "truncated": false
+}
+```
+
 ## Confidence levels
 
 Results are sorted by confidence (`direct` -> `via-import` -> `name-match-only`), then file path, then line number, **before** truncation:

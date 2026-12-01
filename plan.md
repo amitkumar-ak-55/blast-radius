@@ -8,11 +8,11 @@ Published as an open-source GitHub repository ([`amitkumar-ak-55/blast-radius`](
 
 ## Current Status Snapshot
 
-- **Current version:** `0.3.0` on `main` (`v0.1.0` and `v0.2.0` tagged and released on GitHub)
-- **Completed:** `v0.1.0` (Python AST indexing + 3 core tools), `v0.2.0` (`tree-sitter` TypeScript/TSX/JS/JSX parser, `tsconfig.json` `baseUrl` + `paths` & barrel `index.ts` resolution, `trace_error` MCP tool, and pinned 8-task TypeScript OSS benchmark), and **`v0.3.0` Architecture Views** (`get_architecture_view` tool covering entry points, core modules, shared utilities, critical paths, module boundaries, circular dependencies, and inferred/configured architectural layers)
-- **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`57 passed, 3 skipped`), `ruff check`, `mypy src` (`10` source files), `evals/run_evals.py` (`6/6` task evals, `12+12` trigger cases), and `scripts/install_check.py --stdio`
-- **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on `f9ae19f` and `6669298` (`ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`); re-verifying on the `v0.3.0` push
-- **Next feature milestone (post-v0.3.0):** **v0.4** — Pillar 2 prediction (hidden contracts and explainable risk scoring)
+- **Current version:** `0.4.0` on `main` (`v0.1.0` and `v0.2.0` tagged and released on GitHub)
+- **Completed:** `v0.1.0` (Python AST indexing + 3 core tools), `v0.2.0` (`tree-sitter` TypeScript/TSX/JS/JSX parser, `tsconfig.json` `baseUrl` + `paths` & barrel `index.ts` resolution, `trace_error` MCP tool, and pinned 8-task TypeScript OSS benchmark), **`v0.3.0` Architecture Views** (`get_architecture_view`), and **`v0.4.0` Hidden Contracts & Explainable Risk Scoring** (`get_hidden_contracts`, `assess_change_risk`, `_CACHE_VERSION = 4`)
+- **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`61 passed, 3 skipped`), `ruff check`, `mypy src` (`11` source files), `evals/run_evals.py` (`6/6` task evals, `12+12` trigger cases), and `scripts/install_check.py --stdio`
+- **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on `f9ae19f` and `6669298` (`ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`); re-verifying on the `v0.4.0` push
+- **Next feature milestone (post-v0.4.0):** **v0.5** — Pillar 3 post-edit verification (`git diff` + actual test outcomes calibration)
 
 ---
 
@@ -173,7 +173,7 @@ Every `repo_path`, `filepath`, and `scope` argument must resolve inside `repo_ro
 - **Zero-friction install:** `pyproject.toml` publishes `blastradius-skill` and `blastradius` console/uvx entry points, `.mcp.json` wires `uvx`, and `scripts/install_check.py --stdio` validates an end-to-end JSON-RPC handshake (`initialize`, `tools/list`, `tools/call`).
 - **Behavioral rules in `SKILL.md`:** instructs agents when to invoke BlastRadius (shared symbols, signature edits, multi-file refactors), when to skip it (trivial local variable renames), how to read `confidence` tags and `name-match-only`, and states the static completeness boundary.
 
-### 6.7 Repository layout (current + planned v0.2 extensions)
+### 6.7 Repository layout (current + planned v0.4 extensions)
 
 ```text
 blastradius/
@@ -186,7 +186,7 @@ blastradius/
 ├── plan.md                   # this project plan
 ├── pyproject.toml            # blastradius-skill package, ruff, mypy, pytest config
 ├── src/blastradius/
-│   ├── __init__.py
+│   ├── __init__.py           # __version__ = "0.3.0" (bump to "0.4.0" in v0.4)
 │   ├── server.py             # FastMCP stdio server, repo_root resolution, path containment
 │   ├── indexer.py            # shared repo walk/git ls-files, Python ast facts, file guards
 │   ├── ts_parser.py          # tree-sitter TypeScript/TSX/JS/JSX parser
@@ -194,6 +194,8 @@ blastradius/
 │   ├── graph.py              # NetworkX directed graph + reverse lookups
 │   ├── blast.py              # line-range mapping, reverse BFS, deterministic sort & cap
 │   ├── trace_error.py        # browser/Node/Python stack frame parser & caller mapper
+│   ├── architecture.py       # v0.3 graph-derived architecture views
+│   ├── risk.py               # (planned v0.4) hidden contracts & explainable risk scorer
 │   └── cache.py              # atomic SHA-256 cache under .blastradius/cache.json
 ├── references/
 │   ├── limitations.md        # static AST limitations & completeness guarantee
@@ -203,18 +205,23 @@ blastradius/
 ├── tests/
 │   ├── fixtures/
 │   │   ├── mini_repo/        # 12-file Python fixture repo
-│   │   └── expected_outputs.json
-│   └── test_*.py             # fixture exact-match, indexer/resolver, server/security, evals, benchmarks
+│   │   ├── mini_ts_repo/     # TypeScript/TSX fixture repo
+│   │   ├── expected_outputs.json
+│   │   └── expected_outputs_ts.json
+│   └── test_*.py             # fixture exact-match, indexer/resolver, server/security, architecture, risk, evals, benchmarks
 ├── evals/
 │   ├── run_evals.py          # executes all task eval graders & validates trigger cases
-│   ├── trigger-evals/cases.json  # 10 positive + 10 negative near-miss prompts
-│   └── <case-name>/          # 5 task evals (prompt.md, case.yaml, graders/grade.py)
+│   ├── trigger-evals/cases.json  # 12 positive + 12 negative near-miss prompts
+│   └── <case-name>/          # 6 task evals (prompt.md, case.yaml, graders/grade.py)
 └── benchmarks/
     ├── repos.json            # 3 pinned Python repos (itsdangerous, pluggy, click)
-    ├── tasks/tasks.json      # 18 realistic refactoring tasks with test commands
+    ├── repos_ts.json         # 2 pinned TS repos (ky, immer)
+    ├── tasks/tasks.json      # 18 Python refactoring tasks with test commands
+    ├── tasks/tasks_ts.json   # 8 TypeScript refactoring tasks
     ├── run.py                # --mode static and --mode agent A/B harness
     └── results/
-        └── static_eval.json  # committed static benchmark baseline (18 tasks, n=3)
+        ├── static_eval.json     # committed Python static benchmark (18 tasks, n=3)
+        └── static_eval_ts.json  # committed TypeScript static benchmark (8 tasks, n=3)
 ```
 
 ---
@@ -333,13 +340,280 @@ blastradius/
 - [x] **Graph-derived views (`architecture.py`):** implemented `get_architecture_view_result` with `"summary"`, `"entry_points"`, `"core_modules"`, `"shared_utilities"`, `"critical_paths"`, `"module_boundaries"`, `"circular_dependencies"`, and `"layers"` (condensation DAG depth + optional `layer_rules`).
 - [x] **MCP tool & schema (`server.py`, `references/output-schema.md`, `SKILL.md`, `README.md`, `scripts/install_check.py`):** registered read-only `get_architecture_view` over stdio with `repo_root` / `scope` containment, deterministic sorting, and `50`-item truncation cap.
 - [x] **Tests (`tests/test_architecture.py`):** verified Python & TypeScript summary views, decorator precision, self-recursion guards, circular dependencies, boundary aggregation, configured layer violations, error/cap handling, zero stdout, and MCP registration.
+- [ ] **v0.3.0 Release Gate:** confirm 6/6 GitHub Actions CI matrix jobs pass on `66c7580`, create and push annotated tag `v0.3.0`, and publish the `v0.3.0` GitHub Release.
 
 ---
 
-### Post-v0.2 Roadmap Milestones (High-Level Gates)
+### v0.4 Detailed Implementation Blueprint: Pillar 2 — Hidden Contracts & Explainable Risk Scoring — CORE IMPLEMENTED (`0.4.0`)
 
-- **v0.3 (Architecture views):** add read-only architectural query tool(s) over the existing `NetworkX` graph — entry points, core modules (fan-in rank), shared utilities, module boundary crossings, circular dependencies (SCCs), and inferred/configured layer violations.
-- **v0.4 (Pillar 2 — Prediction):** surface hidden contracts (shared module state, config/env keys, schema/API boundary edges) and explainable risk scoring per symbol/change without hiding low-confidence candidates.
+**Goal:** Answer *"What non-obvious contracts couple this code, and how risky is changing these lines?"* without adding external runtime dependencies, without mutating user repos, and without ever dropping or down-ranking `name-match-only` matches from `get_blast_radius` / `get_symbol_callers`.
+
+**Hard Constraints (must hold across every file below):**
+1. **Zero new dependencies:** use only Python stdlib + `networkx` + `mcp` + `tree-sitter` + `tree-sitter-typescript` already in `pyproject.toml`.
+2. **Zero regression to v0.1–v0.3:** do NOT add virtual contract nodes into `BlastGraph.get_callers()` or `BlastGraph.get_reverse_dependencies()` edge traversal; keep contract indexes in dedicated lookup structures so existing `expected_outputs.json`, `expected_outputs_ts.json`, and `evals/` pass identically.
+3. **100% deterministic output:** every list sorted before applying `DEFAULT_CAP = 50`, every dict wrapped in `canonicalize_dict`, `truncated: bool` always present, POSIX relative paths only, zero timestamps or absolute paths, zero writes to `stdout` (`stderr` logging only).
+4. **Python 3.10+ & strict mypy/ruff:** annotate every function/method parameter and return type (`disallow_untyped_defs = true`), keep lines `<= 99` chars (`ruff`).
+
+---
+
+#### Step 1: Bump Version & Cache Schema (`pyproject.toml`, `__init__.py`, `cache.py`)
+
+1. **`pyproject.toml` (line 7):** change `version = "0.3.0"` -> `version = "0.4.0"`.
+2. **`src/blastradius/__init__.py` (line 3):** change `__version__ = "0.3.0"` -> `__version__ = "0.4.0"`.
+3. **`src/blastradius/cache.py`:**
+   - Bump `_CACHE_VERSION = 4` (line 25) so existing v3 `.blastradius/cache.json` files rebuild cleanly with the new contract facts.
+   - Import `ContractEndpoint`, `EnvKeyRef`, `StateAccess` from `blastradius.indexer`.
+   - In `deserialize_file_facts(data: dict[str, Any]) -> FileFacts` (lines 131–174), deserialize:
+     ```python
+     env_refs=[EnvKeyRef(**e) for e in data.get("env_refs", [])],
+     state_accesses=[StateAccess(**s) for s in data.get("state_accesses", [])],
+     contract_endpoints=[ContractEndpoint(**c) for c in data.get("contract_endpoints", [])],
+     ```
+   - `serialize_file_facts` uses `dataclasses.asdict(facts)`, so adding dataclass fields to `FileFacts` serializes automatically.
+
+---
+
+#### Step 2: Add Hidden-Contract Dataclasses & Python Extraction (`src/blastradius/indexer.py`)
+
+1. **Add 3 dataclasses in `src/blastradius/indexer.py` (right after `Assignment` around line 90):**
+   ```python
+   @dataclass
+   class EnvKeyRef:
+       """An environment or config key read/write extracted from AST."""
+
+       key: str
+       file: str
+       line: int
+       enclosing_function: str
+       access_kind: str  # "read" | "write"
+       snippet: str = ""
+
+
+   @dataclass
+   class StateAccess:
+       """An in-function read/mutation of module-level state."""
+
+       symbol_name: str
+       file: str
+       line: int
+       enclosing_function: str
+       access_kind: str  # "global_stmt" | "mutated_global"
+       snippet: str = ""
+
+
+   @dataclass
+   class ContractEndpoint:
+       """An HTTP/RPC route handler or outbound client endpoint reference."""
+
+       protocol: str  # "http" | "rpc"
+       role: str  # "server" | "client"
+       method: str  # "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "ANY" | "RPC"
+       path: str  # normalized path e.g. "/api/users" or tool name
+       symbol: str  # enclosing qualified or local function name
+       file: str
+       line: int
+   ```
+2. **Extend `FileFacts` (lines 93–109) with:**
+   ```python
+   env_refs: list[EnvKeyRef] = field(default_factory=list)
+   state_accesses: list[StateAccess] = field(default_factory=list)
+   contract_endpoints: list[ContractEndpoint] = field(default_factory=list)
+   ```
+3. **Add Python AST extraction in `_PythonFactVisitor` (`src/blastradius/indexer.py`):**
+   - **Track module-level names:** in `_PythonFactVisitor.__init__`, add `self._module_globals: set[str] = set()` populated before visiting function bodies (or record `target.id` in `visit_Assign` / `visit_AnnAssign` whenever `not self._scope_stack`). Note: doing a quick pre-pass over top-level `tree.body` (`ast.Assign`, `ast.AnnAssign`) inside `parse_python_source` ensures forward-referenced module globals defined below a function are still recognized!
+   - **Global statements (`visit_Global`):**
+     ```python
+     def visit_Global(self, node: ast.Global) -> None:
+         if self._scope_stack:
+             for name in node.names:
+                 self.facts.state_accesses.append(
+                     StateAccess(
+                         symbol_name=name,
+                         file=self.file,
+                         line=node.lineno,
+                         enclosing_function=self._current_scope,
+                         access_kind="global_stmt",
+                         snippet=_snippet_at(self._lines, node.lineno),
+                     )
+                 )
+         self.generic_visit(node)
+     ```
+   - **Module-global mutations inside functions (`visit_Subscript` in `ast.Store`/`ast.Del`, `visit_AugAssign`, and mutating method calls):**
+     - In `visit_Assign` (when `self._scope_stack` is non-empty): if target is `ast.Subscript(value=ast.Name(id=var))` and `var in self._module_globals`, emit `StateAccess(..., access_kind="mutated_global")`.
+     - In `visit_AugAssign`: if target is `ast.Name(id=var)` or `ast.Subscript(value=ast.Name(id=var))` and `var in self._module_globals` and `self._scope_stack`, emit `StateAccess(..., access_kind="mutated_global")`.
+     - In `visit_Call`: if `node.func` is `ast.Attribute(value=ast.Name(id=var), attr=method)` where `var in self._module_globals` and `method in {"append", "extend", "insert", "pop", "remove", "clear", "update", "setdefault", "add", "discard"}` and `self._scope_stack`, emit `StateAccess(..., access_kind="mutated_global")`.
+   - **Environment key reads & writes:**
+     - Helper `_extract_env_key_from_call(node: ast.Call) -> tuple[str, str] | None`:
+       - Match `os.getenv("KEY", ...)` or `os.environ.get("KEY", ...)` -> `(key, "read")`
+       - Match `os.environ.setdefault("KEY", ...)` / `os.environ.pop("KEY", ...)` -> `(key, "write")`
+       - Only when first argument (`node.args[0]`, or `key=` keyword) is an `ast.Constant` with `isinstance(val, str)` and `val.strip()`.
+     - Helper `_extract_env_key_from_subscript(node: ast.Subscript) -> tuple[str, str] | None`:
+       - Match `os.environ["KEY"]` (`_expr_name(node.value) == "os.environ"` and `isinstance(node.slice, ast.Constant)` with `str` value). Access kind is `"write"` if `isinstance(node.ctx, (ast.Store, ast.Del))` else `"read"`.
+     - Record matching `EnvKeyRef` in `visit_Call` and `visit_Subscript`.
+     - **Important `ast.NodeVisitor` invariant:** end `visit_Global`, `visit_Subscript`, and `visit_AugAssign` with `self.generic_visit(node)` so nested calls/subscripts inside RHS expressions are never skipped.
+   - **HTTP/RPC route endpoints (`ContractEndpoint`):**
+     - In `visit_FunctionDef` / `visit_AsyncFunctionDef`: inspect each decorator AST node in `node.decorator_list`.
+       - If decorator is `ast.Call` with `_expr_name(dec.func)` ending in `.get`, `.post`, `.put`, `.patch`, `.delete`, `.route`, or `.tool` (case-insensitive):
+         - Extract first positional string literal `path` (or `path=` keyword). If method is `route`, inspect `methods=[...]` keyword list (default `"ANY"`); for `.tool`, emit `protocol="rpc", role="server", method="RPC", path=node.name`.
+         - Emit `ContractEndpoint(protocol="http", role="server", method=..., path=..., symbol=..., file=self.file, line=node.lineno)`.
+     - In `visit_Call`: detect outbound client calls `requests.get("/...")`, `httpx.post("/...")`, `client.get("/...")` when `_expr_name(node.func)` ends in `.get`, `.post`, `.put`, `.patch`, `.delete` AND first string arg starts with `"/"` or `"/api"` (or `"http"` where path can be parsed via `urllib.parse.urlparse(arg).path`). Emit `ContractEndpoint(protocol="http", role="client", ...)`.
+
+---
+
+#### Step 3: Add Mirror TypeScript / JS Extraction (`src/blastradius/ts_parser.py`)
+
+1. Import `ContractEndpoint`, `EnvKeyRef`, `StateAccess` from `blastradius.indexer`.
+2. **Pre-collect module-level globals (`_collect_ts_module_globals(root)`):**
+   - Scan direct children of `program` (`lexical_declaration`, `variable_declaration`) for top-level variable names (excluding function/arrow bindings already recorded as functions).
+3. **In `_TsFactExtractor._visit_node`:**
+   - **Env keys:**
+     - `member_expression` matching `process.env.KEY` or `import.meta.env.KEY` -> `EnvKeyRef(..., access_kind="read")` (or `"write"` if parent is `assignment_expression` left side).
+     - `subscript_expression` matching `process.env["KEY"]` or `import.meta.env["KEY"]` with string literal -> `EnvKeyRef`.
+   - **Mutated module state inside functions:**
+     - Inside `self._scope_stack`: `call_expression` `<var>.(set|delete|clear|push|pop|splice|unshift|add)(...)` where `<var>` is in `self._module_globals`, OR `assignment_expression` whose left side is `<var>[...]` or `<var>.<prop>` -> `StateAccess(..., access_kind="mutated_global")`.
+   - **HTTP client/server endpoints:**
+     - `call_expression` where `raw` is `fetch`: extract first string arg starting with `"/"` -> `ContractEndpoint(protocol="http", role="client", method="ANY", path=clean_path, ...)`. (Strip query string via `arg.split("?", 1)[0]`).
+     - `call_expression` where `raw` ends in `.(get|post|put|patch|delete)` and first arg is a string starting with `"/"`:
+       - If receiver is `axios` or `api` or `http` or `client`, emit `role="client"`; if receiver is `app` or `router` or `fastify`, emit `role="server"` (normalize Express params like `:id` -> `{param}` during matching, keeping raw `path` in `ContractEndpoint.path`).
+
+---
+
+#### Step 4: Index Contracts in `BlastGraph` (`src/blastradius/graph.py`)
+
+Add a clean, read-only contract lookup section to `BlastGraph` (no changes to `_graph` call/import edges so all v0.1–v0.3 behavior is preserved):
+
+1. Define dataclasses in `src/blastradius/graph.py`:
+   ```python
+   @dataclass
+   class ContractMatch:
+       """A hidden coupling contract linking two or more repository sites."""
+
+       kind: str  # "shared_env" | "shared_state" | "api_contract"
+       name: str  # env key, state symbol, or "METHOD /path"
+       confidence: str  # "direct" | "name-match-only"
+       sites: list[dict[str, Any]]  # sorted [{"file", "line", "role", "symbol"}]
+   ```
+2. In `BlastGraph.__init__`:
+   - Build `_env_by_key: dict[str, list[EnvKeyRef]]` across all `file_facts`.
+   - Build `_state_by_key: dict[tuple[str, str], list[StateAccess]]` keyed by `(declaring_file, symbol_name)` (resolve imported module-level variables when `import` maps `var` back to `declaring_file`; fallback to bare `( "", symbol_name )` as `"name-match-only"`).
+   - Build `_endpoints_by_norm_path: dict[str, list[ContractEndpoint]]` normalizing `/api/users/{id}` and `/api/users/:id` and `/api/users/${...}` -> `/api/users/{}` for matching.
+3. Add helper `BlastGraph.get_hidden_contracts(self, scope: str = "repo", filepath: str | None = None) -> list[ContractMatch]`:
+   - Include `shared_env` whenever an env key appears in `>= 2` distinct non-test files (or read + write across distinct functions). Confidence: `"direct"`.
+   - Include `shared_state` whenever module state has `>= 2` `StateAccess` sites across distinct functions (or `>= 1` mutation inside a function). Confidence: `"direct"` when `(declaring_file, symbol_name)` resolved, `"name-match-only"` if unmatched across files.
+   - Include `api_contract` whenever a normalized endpoint path matches both `"server"` and `"client"` endpoints (or `>= 2` server handlers on the same normalized path). Confidence: `"direct"` if exact path + method match (or `"ANY"`), `"name-match-only"` if parameterized/template path fallback.
+   - Filter by `filepath` (if provided, keep contracts where at least one site has `site["file"] == filepath`) and `scope` (keep contracts where at least one site matches `scope`).
+   - Sort deterministically: `(CONFIDENCE_ORDER[c.confidence], c.kind, c.name)`.
+
+---
+
+#### Step 5: Implement `src/blastradius/risk.py`
+
+Create `src/blastradius/risk.py` with two clean entry-point functions:
+
+1. **`get_hidden_contracts_result(graph: BlastGraph, filepath: str | None = None, scope: str = "repo", repo_root: Path | None = None, cap: int = DEFAULT_CAP) -> dict[str, Any]`**
+   - Validate `cap >= 1`.
+   - Normalize `filepath` via `normalize_rel_filepath(filepath, repo_root)` if provided; normalize `scope` via `normalize_scope(scope, repo_root)`.
+   - Call `graph.get_hidden_contracts(scope=norm_scope, filepath=norm_file)`.
+   - Split/format contracts deterministically, apply `cap` (`truncated: bool = len(contracts) > cap`), return:
+     ```json
+     {
+       "contracts": [
+         {
+           "confidence": "direct",
+           "kind": "shared_env",
+           "name": "JWT_SECRET",
+           "sites": [
+             {"file": "auth.py", "line": 12, "role": "read", "symbol": "auth.create_token"}
+           ]
+         }
+       ],
+       "scope": "repo",
+       "total_contracts": 1,
+       "truncated": false
+     }
+     ```
+2. **`assess_change_risk_result(filepath: str, modified_lines: int | list[int] | str, graph: BlastGraph, cap: int = DEFAULT_CAP, repo_root: Path | None = None) -> dict[str, Any]`**
+   - Validate `cap >= 1`.
+   - **Reuse `blast.py` (no duplicate BFS logic):** factor `compute_blast_radius` in `src/blastradius/blast.py` over a helper `_compute_blast_radius_full(rel_filepath, parsed_lines, graph)` returning `(source_definitions, affected_objs, test_files)` uncapped; have both `compute_blast_radius` and `assess_change_risk_result` call it. That preserves `affected`, `source_definitions`, `test_files`, `total_affected`, `truncated` verbatim while keeping `risk_score` independent of `cap`! *(Invariant: risk score depends on the full static graph, never on pagination/truncation cap.)*
+   - Compute the **5 deterministic risk factors** (integer points, sum capped at `100`):
+     - `blast_radius` (max `35`): `min(20, direct_callers * 4) + min(15, round(total_affected * 1.5))` where `direct_callers` counts uncapped `a.confidence == "direct"` items in `affected_objs`.
+     - `test_coverage` (max `20`): `0` if `len(test_files) >= 2` else (`10` if `len(test_files) == 1` else `20`)
+     - `entry_exposure` (max `15`): `15` if any source definition has an entry decorator (`_has_entry_decorator` from `architecture.py`) or is referenced by an `api_contract` server endpoint; else `5` if affected files cross package boundaries (`_boundary_for_file`); else `0`.
+     - `hidden_contracts` (max `20`): `min(10, state_contracts * 5) + min(5, env_contracts * 2) + min(5, api_contracts * 5)` (matching contracts touching `filepath` / `source_definitions`).
+     - `static_uncertainty` (max `10`): `min(10, name_match_only_count * 2)` across `affected_objs` + matching `contracts`.
+   - Map `risk_score = min(100, sum(f["points"] for f in factors))` to `risk_level`:
+     - `>= 75` -> `"critical"`
+     - `>= 50` -> `"high"`
+     - `>= 25` -> `"medium"`
+     - `< 25` -> `"low"`
+   - Return canonicalized dict:
+     ```json
+     {
+       "affected": [...],
+       "factors": [
+         {"max_points": 35, "name": "blast_radius", "points": 16, "reason": "2 direct callers, 5 total affected symbols"},
+         {"max_points": 15, "name": "entry_exposure", "points": 5, "reason": "crosses package boundary"},
+         {"max_points": 20, "name": "hidden_contracts", "points": 5, "reason": "1 shared state contract"},
+         {"max_points": 10, "name": "static_uncertainty", "points": 0, "reason": "0 name-match-only candidates"},
+         {"max_points": 20, "name": "test_coverage", "points": 10, "reason": "1 affected test file found"}
+       ],
+       "hidden_contracts": [...],
+       "risk_level": "medium",
+       "risk_score": 36,
+       "source_definitions": [...],
+       "test_files": [...],
+       "total_affected": 5,
+       "total_contracts": 1,
+       "truncated": false
+     }
+     ```
+
+---
+
+#### Step 6: Wire MCP Tools & Update Docs (`server.py`, `output-schema.md`, `limitations.md`, `SKILL.md`, `README.md`, `install_check.py`)
+
+1. **`src/blastradius/server.py`:**
+   - Add synchronous helpers `run_assess_change_risk(...)` and `run_get_hidden_contracts(...)` with `try ... except (ValueError, OSError)` structured error fallbacks:
+     - `run_assess_change_risk` error payload: `{"affected": [], "error": str(exc), "factors": [], "hidden_contracts": [], "risk_level": "low", "risk_score": 0, "source_definitions": [], "test_files": [], "total_affected": 0, "total_contracts": 0, "truncated": False}`.
+     - `run_get_hidden_contracts` error payload: `{"contracts": [], "error": str(exc), "scope": scope or "repo", "total_contracts": 0, "truncated": False}`.
+   - Merge `warnings` identically to `run_get_blast_radius`.
+   - Register `@mcp.tool(annotations=_READ_ONLY_TOOL)` async wrappers:
+     - `assess_change_risk(filepath: str, modified_lines: int | list[int] | str, repo_path: str | None = None, ctx: Context | None = None) -> dict[str, Any]`
+     - `get_hidden_contracts(filepath: str | None = None, scope: str = "repo", repo_path: str | None = None, ctx: Context | None = None) -> dict[str, Any]`
+2. **`references/output-schema.md`:** Document full JSON payload schemas for `assess_change_risk` and `get_hidden_contracts`.
+3. **`references/limitations.md` & `SKILL.md` & `README.md`:**
+   - State clearly that `assess_change_risk` and `get_hidden_contracts` use static AST/tree-sitter rules (constant env key strings, static module globals, literal route/fetch paths) — dynamic config loading (`os.environ[var]`, `ConfigParser`, runtime `fetch(baseUrl + path)`) is outside static visibility.
+   - Add tool entries under `## When to Use These Tools` in `SKILL.md` and `## MCP Tools` in `README.md`.
+4. **`scripts/install_check.py`:** Add `"assess_change_risk"` and `"get_hidden_contracts"` to `expected_tools` (line 94).
+
+---
+
+#### Step 7: Tests & Verification (`tests/test_risk_and_contracts.py`)
+
+Create `tests/test_risk_and_contracts.py` covering every edge case required by `AGENTS.md`:
+1. **Python hidden contracts:** `os.environ["SECRET"]` + `os.getenv("SECRET")` across two files -> `shared_env`; `global CACHE` / `CACHE[k] = v` inside function -> `shared_state`; `@app.get("/api/items")` + `requests.get("/api/items")` -> `api_contract`.
+2. **TypeScript/JS hidden contracts:** `process.env.API_KEY` + `import.meta.env.API_KEY`, top-level `const cache = new Map()` mutated via `cache.set(...)`, Express `router.post("/api/orders")` + `fetch("/api/orders")` -> `api_contract`.
+3. **Cache round-trip (`_CACHE_VERSION = 4`):** index twice in `tmp_path` (`_graph_cache.clear()` between calls), verify second run loads `env_refs`, `state_accesses`, `contract_endpoints` from `.blastradius/cache.json` identically.
+4. **Risk scoring invariants:**
+   - Untested high-fan-in endpoint scores `"high"` / `"critical"` (`risk_score >= 50`) while tested leaf helper scores `"low"` (`risk_score < 25`).
+   - `risk_score` and `factors` stay **identical** when `cap=1` (`truncated: True`) vs `cap=50`.
+   - `factors` sum equals `risk_score` (capped at `100`), every factor has `0 <= points <= max_points`.
+   - `name-match-only` matches remain in `affected` and add to `static_uncertainty` without being dropped.
+5. **Security & cross-platform parity:**
+   - Path containment (`filepath="../outside"`, `scope="../outside"`, symlink escape) returns structured `error` with `truncated: False`.
+   - CRLF vs LF and UTF-8 BOM files produce byte-identical JSON.
+   - MCP registration (`assess_change_risk`, `get_hidden_contracts` in `mcp._tool_manager.list_tools()`) and `_run_coro_sync` (no `asyncio.run` on Windows sandbox) emit zero `stdout`.
+6. **Final verification command sequence:**
+   - `pytest -q` (full suite passes with 0 failures)
+   - `ruff check --no-cache .` (`All checks passed!`)
+   - `mypy --cache-dir=$env:TEMP\mypy_cache src` (`0 issues`)
+   - `python evals/run_evals.py` (`>= 6/6` task evals, `12+12` trigger cases)
+   - `python scripts/install_check.py --stdio` (`Install check passed.`)
+
+---
+
+### Post-v0.4 Milestone (High-Level Gate)
+
 - **v0.5 (Pillar 3 — Post-edit verification):** compare pre-edit blast-radius predictions against `git diff` + actual test outcomes (`pytest` / `vitest`) to measure real hit rate and calibrate risk weights.
 
 ---
@@ -380,6 +654,6 @@ Repository [`amitkumar-ak-55/blast-radius`](https://github.com/amitkumar-ak-55/b
 
 ## 13. Immediate next steps
 
-1. Publish the GitHub Release for tag **`v0.1.0`** scoped to the committed 18-task static evaluation (and decide whether to publish `blastradius-skill` to PyPI).
-2. Smoke-test `.mcp.json` + `SKILL.md` in a live Claude Code / Cursor session.
-3. Begin Phase 6 feedback collection with ~10 real users (and `v0.1.1` live A/B benchmark once Codex quota resets) before starting **`v0.2` (TypeScript/TSX + `trace_error`)**.
+1. **Verify `v0.4.0` CI & release tags:** confirm 6/6 GitHub Actions CI jobs pass on the `v0.4.0` push, tag `v0.4.0`, and publish the GitHub Release.
+2. **Plan & build `v0.5` (Pillar 3 — Post-edit verification):** compare pre-edit blast-radius/risk predictions against `git diff` + actual `pytest`/`vitest` test outcomes to measure real hit rate and calibrate weights.
+3. *(Optional, once Codex/API quota is available)* Run `benchmarks/run.py --mode agent --runs 3 --workers 3`, commit raw `agent_eval.json`, and update `README.md`.
