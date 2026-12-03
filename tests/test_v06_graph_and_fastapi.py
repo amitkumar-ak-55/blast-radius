@@ -327,3 +327,149 @@ def test_fastapi_router_depends_closure_pydantic_and_cross_stack_multihop(tmp_pa
     resp_blast = run_get_blast_radius("backend/schemas.py", "8-9", repo_path=str(tmp_path))
     resp_files = {a["file"] for a in resp_blast["affected"]}
     assert {"backend/routes.py", "frontend/api.ts", "frontend/AdminPage.tsx"} <= resp_files
+
+
+def test_fastapi_three_level_router_chain_and_router_dependencies(tmp_path: Path) -> None:
+    """Verify 3-level nested APIRouter prefixes (/api/b/c/endpoint) and router dependencies."""
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='routers'\n", encoding="utf-8")
+    (tmp_path / "app_pkg").mkdir()
+    (tmp_path / "app_pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app_pkg" / "deps.py").write_text(
+        "def verify_api_key() -> str:\n    return 'ok'\n", encoding="utf-8"
+    )
+    (tmp_path / "app_pkg" / "leaf_b.py").write_text(
+        "from fastapi import APIRouter\n\n"
+        "router = APIRouter(prefix='/c')\n\n"
+        "@router.get('/endpoint')\n"
+        "def get_leaf() -> dict[str, str]:\n"
+        "    return {'ok': 'yes'}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app_pkg" / "mid_a.py").write_text(
+        "from fastapi import APIRouter, Depends\n"
+        "from app_pkg.deps import verify_api_key\n"
+        "from app_pkg.leaf_b import router as b_router\n\n"
+        "router = APIRouter(prefix='/b', dependencies=[Depends(verify_api_key)])\n"
+        "router.include_router(b_router)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app_pkg" / "main.py").write_text(
+        "from fastapi import FastAPI\n"
+        "from app_pkg.mid_a import router as a_router\n\n"
+        "app = FastAPI()\n"
+        "app.include_router(a_router, prefix='/api')\n",
+        encoding="utf-8",
+    )
+
+    _graph_cache.clear()
+    facts = index_repo(tmp_path)
+    res = resolve_references(facts, tmp_path)
+    route_eps = res.resolved_routes[("app_pkg/leaf_b.py", 6, "app_pkg.leaf_b.get_leaf")]
+    assert [ep.path for ep in route_eps] == ["/api/b/c/endpoint"]
+
+    graph = BlastGraph(res, facts)
+    assert any(
+        e.source_name == "app_pkg.leaf_b.get_leaf"
+        and e.target_name == "app_pkg.deps.verify_api_key"
+        and e.edge_type == "depends_inject"
+        for e in res.edges
+    )
+    assert any(
+        ep.symbol == "app_pkg.leaf_b.get_leaf"
+        for ep, _ in graph._endpoints_by_norm_path["/api/b/c/endpoint"]
+    )
+
+    dep_blast = run_get_blast_radius("app_pkg/deps.py", 1, repo_path=str(tmp_path))
+    assert any(
+        a["file"] == "app_pkg/leaf_b.py"
+        and a["function"] == "get_leaf"
+        and a["confidence"] == "direct"
+        for a in dep_blast["affected"]
+    )
+
+
+def test_cross_module_closure_factory_and_unresolved_dynamic_negative_case(
+    tmp_path: Path,
+) -> None:
+    """Cross-module require_role closure edges, inner dep depths, and dynamic factory negative."""
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='di'\n", encoding="utf-8")
+    (tmp_path / "app_pkg").mkdir()
+    (tmp_path / "app_pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app_pkg" / "deps.py").write_text(
+        "def get_current_user() -> str:\n    return 'u-1'\n\n"
+        "def require_role(role: str):\n"
+        "    def checker(user: str = Depends(get_current_user)) -> str:\n"
+        "        return f'{role}:{user}'\n"
+        "    return checker\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app_pkg" / "routes.py").write_text(
+        "import importlib\n"
+        "from fastapi import APIRouter, Depends\n"
+        "from app_pkg.deps import require_role\n\n"
+        "router = APIRouter()\n"
+        "dyn_deps = importlib.import_module('app_pkg.deps')\n"
+        "factory_registry: dict[str, object] = {}\n\n"
+        "@router.get('/admin')\n"
+        "def admin_leaf(user: str = Depends(require_role('admin'))):\n"
+        "    return {'user': user}\n\n"
+        "@router.get('/dynamic')\n"
+        "def dynamic_leaf(user: str = Depends(dyn_deps.require_role('admin'))):\n"
+        "    return {'user': user}\n\n"
+        "@router.get('/subscript')\n"
+        "def subscript_leaf(user: str = Depends(factory_registry['role']())):\n"
+        "    return {'user': user}\n",
+        encoding="utf-8",
+    )
+
+    _graph_cache.clear()
+    facts = index_repo(tmp_path)
+    res = resolve_references(facts, tmp_path)
+
+    # Cross-module leaf -> deps.require_role.<locals>.checker edge exists with direct confidence
+    assert any(
+        e.source_name == "app_pkg.routes.admin_leaf"
+        and e.target_name == "app_pkg.deps.require_role.<locals>.checker"
+        and e.edge_type == "depends_inject"
+        and e.confidence == "direct"
+        for e in res.edges
+    )
+
+    # require_role -> admin_leaf at depth 1 (direct); dynamic_leaf via name-match-only (no drop!)
+    graph = BlastGraph(res, facts)
+    role_deps = {
+        a.qualified_name: a
+        for a in graph.get_reverse_dependencies("app_pkg.deps.require_role")
+    }
+    assert role_deps["app_pkg.routes.admin_leaf"].depth == 1
+    assert role_deps["app_pkg.routes.admin_leaf"].confidence == "direct"
+    assert role_deps["app_pkg.routes.dynamic_leaf"].confidence == "name-match-only"
+
+    role_blast = run_get_blast_radius("app_pkg/deps.py", 4, repo_path=str(tmp_path))
+    by_fn = {a["function"]: a for a in role_blast["affected"] if a["file"] == "app_pkg/routes.py"}
+    assert by_fn["admin_leaf"]["confidence"] == "direct"
+    assert by_fn["dynamic_leaf"]["confidence"] == "name-match-only"
+
+    # Dependency inside checker (get_current_user) reaches checker (depth 1) & admin_leaf (depth 2)
+    user_deps = {
+        a.qualified_name: a
+        for a in graph.get_reverse_dependencies("app_pkg.deps.get_current_user")
+    }
+    assert user_deps["app_pkg.deps.require_role.<locals>.checker"].depth == 1
+    assert user_deps["app_pkg.routes.admin_leaf"].depth == 2
+    assert user_deps["app_pkg.routes.admin_leaf"].confidence == "via-import"
+
+    user_blast = run_get_blast_radius("app_pkg/deps.py", 1, repo_path=str(tmp_path))
+    by_user_fn = {(a["file"], a["function"]): a for a in user_blast["affected"]}
+    checker_hit = by_user_fn[("app_pkg/deps.py", "require_role.<locals>.checker")]
+    assert checker_hit["confidence"] == "direct"
+    assert by_user_fn[("app_pkg/routes.py", "admin_leaf")]["confidence"] == "via-import"
+
+    # Negative case: dynamic factory sites surface explicit blind spots instead of silent drops
+    dyn_blast = run_get_blast_radius("app_pkg/routes.py", 14, repo_path=str(tmp_path))
+    dyn_kinds = {b["kind"] for b in dyn_blast["blind_spots"]}
+    assert "dynamic_import" in dyn_kinds
+    assert "unresolved_depends_factory" in dyn_kinds
+
+    sub_blast = run_get_blast_radius("app_pkg/routes.py", 18, repo_path=str(tmp_path))
+    assert any(b["kind"] == "unresolved_depends_factory" for b in sub_blast["blind_spots"])

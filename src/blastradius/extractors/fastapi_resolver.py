@@ -201,6 +201,12 @@ def resolve_fastapi_pydantic(
                 )
             )
 
+    bare_defs_index: dict[str, list[tuple[str, str]]] = {}
+    for posix_file, facts in sorted(file_facts.items()):
+        for defn in facts.definitions:
+            if defn.kind in ("function", "method", "class"):
+                bare_defs_index.setdefault(defn.name, []).append((defn.qualified_name, posix_file))
+
     def _emit_depends(
         caller_file: str,
         caller_qn: str,
@@ -209,6 +215,34 @@ def resolve_fastapi_pydantic(
     ) -> None:
         resolved = resolve_symbol(dep.target_expr, dep_origin_file)
         if resolved is None:
+            if dep.is_factory_call:
+                bare = dep.target_expr.rsplit(".", 1)[-1]
+                for cand_qn, cand_file in bare_defs_index.get(bare, ()):
+                    if cand_qn in factory_returns_map:
+                        for closure_qn, closure_file in factory_returns_map[cand_qn]:
+                            edges.append(
+                                ResolvedEdge(
+                                    source_file=caller_file,
+                                    source_name=caller_qn,
+                                    source_line=dep.line,
+                                    target_file=closure_file,
+                                    target_name=closure_qn,
+                                    edge_type="depends_inject",
+                                    confidence="name-match-only",
+                                )
+                            )
+                    else:
+                        edges.append(
+                            ResolvedEdge(
+                                source_file=caller_file,
+                                source_name=caller_qn,
+                                source_line=dep.line,
+                                target_file=cand_file,
+                                target_name=cand_qn,
+                                edge_type="depends_inject",
+                                confidence="name-match-only",
+                            )
+                        )
             return
         tgt_qn, tgt_file, conf = resolved
         if dep.is_factory_call and tgt_qn in factory_returns_map:

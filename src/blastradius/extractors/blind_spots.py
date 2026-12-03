@@ -67,6 +67,7 @@ class _PyBlindSpotVisitor(ast.NodeVisitor):
         self._scope_stack: list[str] = []
         self._kind_stack: list[str] = []
         self._kwarg_names_stack: list[str | None] = [None]
+        self._dynamic_names: set[str] = set()
         self.spots: list[BlindSpot] = []
 
     @property
@@ -118,6 +119,14 @@ class _PyBlindSpotVisitor(ast.NodeVisitor):
         self._kind_stack.append(kind)
         kwarg_name = node.args.kwarg.arg if node.args.kwarg else None
         self._kwarg_names_stack.append(kwarg_name)
+        for dec in node.decorator_list:
+            self.visit(dec)
+        for arg_node in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+            if arg_node.annotation is not None:
+                self.visit(arg_node.annotation)
+        for default_expr in (*node.args.defaults, *node.args.kw_defaults):
+            if default_expr is not None:
+                self.visit(default_expr)
         for stmt in node.body:
             self.visit(stmt)
         self._kwarg_names_stack.pop()
@@ -125,6 +134,20 @@ class _PyBlindSpotVisitor(ast.NodeVisitor):
         self._scope_stack.pop()
         if pushed_locals:
             self._scope_stack.pop()
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        val = node.value
+        if isinstance(val, ast.Call):
+            callee = _py_expr_name(val.func) or ""
+            short = callee.rsplit(".", 1)[-1]
+            if callee in ("importlib.import_module", "import_module") or short in (
+                "__import__",
+                "getattr",
+            ):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        self._dynamic_names.add(tgt.id)
+        self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
         callee = _py_expr_name(node.func) or ""
@@ -136,6 +159,16 @@ class _PyBlindSpotVisitor(ast.NodeVisitor):
             self._add_spot(node.lineno, "dynamic_eval", "high")
         elif callee in ("importlib.import_module", "import_module") or short == "__import__":
             self._add_spot(node.lineno, "dynamic_import", "high")
+        elif short in ("Depends", "Security"):
+            dep_arg = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg == "dependency"),
+                None,
+            )
+            if isinstance(dep_arg, ast.Call):
+                dep_name = _py_expr_name(dep_arg.func)
+                root_name = dep_name.split(".", 1)[0] if dep_name else ""
+                if dep_name is None or root_name in self._dynamic_names:
+                    self._add_spot(node.lineno, "unresolved_depends_factory", "medium")
 
         # **kwargs pass-through inside function accepting **kwargs
         cur_kwarg = self._kwarg_names_stack[-1]
