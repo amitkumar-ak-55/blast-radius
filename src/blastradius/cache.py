@@ -2,15 +2,33 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
 import sys
 import tempfile
+import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+from blastradius.extractors.models import (
+    AttrAccessRef,
+    BlindSpot,
+    FactoryReturn,
+    HttpClientCall,
+    HttpClientDef,
+    JsxPropRef,
+    MockRef,
+    NextRewrite,
+    deserialize_component_prop_spec,
+    deserialize_depends_ref,
+    deserialize_pydantic_model,
+    deserialize_route_declaration,
+    deserialize_router_init,
+    deserialize_router_mount,
+)
 from blastradius.indexer import (
     Assignment,
     CallSite,
@@ -25,10 +43,15 @@ from blastradius.indexer import (
 
 _CACHE_DIR_NAME = ".blastradius"
 _CACHE_FILE_NAME = "cache.json"
-_CACHE_VERSION = 4
+_CACHE_VERSION = 6
 _CALIBRATION_FILE_NAME = "calibration.json"
 _CALIBRATION_VERSION = 1
+_ACTIVE_SESSION_FILE_NAME = "active_session.json"
+_SESSIONS_DIR_NAME = "sessions"
+_SESSION_VERSION = 1
 _GITIGNORE_CONTENT = "*\n"
+_REGISTERED_SESSION_ROOTS: set[Path] = set()
+_ATEXIT_REGISTERED = False
 
 FACTOR_NAMES: tuple[str, ...] = (
     "blast_radius",
@@ -78,6 +101,7 @@ def load_cache(repo_root: Path) -> dict[str, Any]:
 def _atomic_write_text(target: Path, text: str) -> None:
     """Atomically write text via a same-directory temp file and os.replace."""
     tmp_path: Path | None = None
+    retry_delays = (0.02, 0.06, 0.18)
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -90,7 +114,14 @@ def _atomic_write_text(target: Path, text: str) -> None:
         ) as tmp_file:
             tmp_file.write(text)
             tmp_path = Path(tmp_file.name)
-        os.replace(tmp_path, target)
+        for attempt in range(len(retry_delays) + 1):
+            try:
+                os.replace(tmp_path, target)
+                break
+            except PermissionError:
+                if attempt >= len(retry_delays):
+                    raise
+                time.sleep(retry_delays[attempt])
     except OSError:
         if tmp_path is not None:
             try:
@@ -330,8 +361,37 @@ def deserialize_file_facts(data: dict[str, Any]) -> FileFacts:
             )
             for i in data.get("reexports", [])
         ],
+        parse_status=_parse_status_value(data.get("parse_status")),
+        parse_error=None if data.get("parse_error") is None else str(data.get("parse_error")),
+        depends_refs=[deserialize_depends_ref(d) for d in data.get("depends_refs", [])],
+        router_inits=[deserialize_router_init(r) for r in data.get("router_inits", [])],
+        router_mounts=[deserialize_router_mount(m) for m in data.get("router_mounts", [])],
+        route_declarations=[
+            deserialize_route_declaration(rd) for rd in data.get("route_declarations", [])
+        ],
+        factory_returns=[FactoryReturn(**fr) for fr in data.get("factory_returns", [])],
+        pydantic_models=[
+            deserialize_pydantic_model(pm) for pm in data.get("pydantic_models", [])
+        ],
+        attr_accesses=[AttrAccessRef(**a) for a in data.get("attr_accesses", [])],
+        is_client_component=bool(data.get("is_client_component", False)),
+        is_server_module=bool(data.get("is_server_module", False)),
+        app_router_role=str(data.get("app_router_role", "")),
+        jsx_props=[JsxPropRef(**j) for j in data.get("jsx_props", [])],
+        component_props=[
+            deserialize_component_prop_spec(cp) for cp in data.get("component_props", [])
+        ],
+        http_client_defs=[HttpClientDef(**hd) for hd in data.get("http_client_defs", [])],
+        http_client_calls=[HttpClientCall(**hc) for hc in data.get("http_client_calls", [])],
+        mock_refs=[MockRef(**m) for m in data.get("mock_refs", [])],
+        next_rewrites=[NextRewrite(**nr) for nr in data.get("next_rewrites", [])],
+        blind_spots=[BlindSpot(**bs) for bs in data.get("blind_spots", [])],
         warnings=[str(w) for w in data.get("warnings", [])],
     )
+
+
+def _parse_status_value(raw: Any) -> Literal["ok", "parse_error_stale"]:
+    return "parse_error_stale" if raw == "parse_error_stale" else "ok"
 
 
 def build_cache_entry(file_hash: str, facts: FileFacts) -> dict[str, Any]:
@@ -340,3 +400,153 @@ def build_cache_entry(file_hash: str, facts: FileFacts) -> dict[str, Any]:
         "hash": file_hash,
         "facts": serialize_file_facts(facts),
     }
+
+
+def _cleanup_all_sessions() -> None:
+    """Remove per-PID session files created by this process on exit."""
+    pid = os.getpid()
+    for root in list(_REGISTERED_SESSION_ROOTS):
+        cleanup_session_state(root, pid=pid)
+
+
+def cleanup_session_state(repo_root: Path, pid: int | None = None) -> None:
+    """Remove the process-scoped session file for repo_root."""
+    use_pid = os.getpid() if pid is None else pid
+    session_path = repo_root / _CACHE_DIR_NAME / _SESSIONS_DIR_NAME / f"session_{use_pid}.json"
+    try:
+        session_path.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"[blastradius] warning: cannot clean up session file: {exc}", file=sys.stderr)
+
+
+def _session_file_for_pid(repo_root: Path, pid: int | None = None) -> Path:
+    use_pid = os.getpid() if pid is None else pid
+    return repo_root / _CACHE_DIR_NAME / _SESSIONS_DIR_NAME / f"session_{use_pid}.json"
+
+
+def _load_session_dict(session_path: Path) -> dict[str, Any]:
+    if not session_path.is_file():
+        return {
+            "_version": _SESSION_VERSION,
+            "high_fan_in_files": [],
+            "pid": os.getpid(),
+            "queried_files": [],
+            "snapshots": {},
+        }
+    try:
+        raw = json.loads(session_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and raw.get("_version") == _SESSION_VERSION:
+            return raw
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        print(f"[blastradius] warning: cannot read session state: {exc}", file=sys.stderr)
+    return {
+        "_version": _SESSION_VERSION,
+        "high_fan_in_files": [],
+        "pid": os.getpid(),
+        "queried_files": [],
+        "snapshots": {},
+    }
+
+
+def record_pre_edit_snapshot(
+    repo_root: Path,
+    posix_file: str,
+    file_hash: str,
+    facts: FileFacts,
+    *,
+    modified_lines: list[int],
+    change_type: str,
+    mutation_kind: str,
+    edit_scope: dict[str, Any] | None = None,
+    high_fan_in_files: list[str] | None = None,
+    pid: int | None = None,
+) -> bool:
+    """Persist per-PID pre-edit snapshot and atomic active_session pointer."""
+    global _ATEXIT_REGISTERED
+    try:
+        cache_dir = _ensure_cache_dir(repo_root)
+        sessions_dir = cache_dir / _SESSIONS_DIR_NAME
+        sessions_dir.mkdir(exist_ok=True)
+        use_pid = os.getpid() if pid is None else pid
+        session_path = _session_file_for_pid(repo_root, pid=use_pid)
+        data = _load_session_dict(session_path)
+        data["pid"] = use_pid
+
+        queried = set(data.get("queried_files", []))
+        queried.add(posix_file)
+        data["queried_files"] = sorted(queried)
+
+        if high_fan_in_files is not None:
+            data["high_fan_in_files"] = sorted(set(high_fan_in_files))
+
+        snapshots = data.setdefault("snapshots", {})
+        snapshots[posix_file] = {
+            "change_type": change_type,
+            "edit_scope": edit_scope,
+            "facts": serialize_file_facts(facts),
+            "modified_lines": sorted(modified_lines),
+            "mutation_kind": mutation_kind,
+            "sha256": file_hash,
+        }
+        _atomic_write_text(session_path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+        pointer = {
+            "_version": _SESSION_VERSION,
+            "pid": use_pid,
+            "session_file": f"{_SESSIONS_DIR_NAME}/session_{use_pid}.json",
+        }
+        pointer_path = cache_dir / _ACTIVE_SESSION_FILE_NAME
+        _atomic_write_text(pointer_path, json.dumps(pointer, indent=2, sort_keys=True) + "\n")
+
+        _REGISTERED_SESSION_ROOTS.add(repo_root.resolve())
+        if not _ATEXIT_REGISTERED:
+            atexit.register(_cleanup_all_sessions)
+            _ATEXIT_REGISTERED = True
+        return True
+    except OSError as exc:
+        print(f"[blastradius] warning: cannot write session snapshot: {exc}", file=sys.stderr)
+        return False
+
+
+def load_pre_edit_snapshot(
+    repo_root: Path,
+    posix_file: str,
+    pid: int | None = None,
+) -> dict[str, Any] | None:
+    """Load pre-edit FileFacts snapshot for posix_file from current or active session."""
+    cache_dir = (repo_root / _CACHE_DIR_NAME).resolve()
+    candidates: list[Path] = [_session_file_for_pid(repo_root, pid=pid)]
+    pointer_path = cache_dir / _ACTIVE_SESSION_FILE_NAME
+    if pointer_path.is_file():
+        try:
+            ptr = json.loads(pointer_path.read_text(encoding="utf-8"))
+            if isinstance(ptr, dict) and isinstance(ptr.get("session_file"), str):
+                target = (cache_dir / ptr["session_file"]).resolve()
+                if target.is_relative_to(cache_dir) and target not in candidates:
+                    candidates.append(target)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            print(
+                f"[blastradius] warning: cannot read active session pointer: {exc}",
+                file=sys.stderr,
+            )
+
+    for sess_path in candidates:
+        if not sess_path.is_file():
+            continue
+        data = _load_session_dict(sess_path)
+        snaps = data.get("snapshots")
+        if isinstance(snaps, dict) and posix_file in snaps:
+            snap = snaps[posix_file]
+            if isinstance(snap, dict) and isinstance(snap.get("facts"), dict):
+                try:
+                    return {
+                        "change_type": str(snap.get("change_type", "signature")),
+                        "edit_scope": snap.get("edit_scope"),
+                        "facts": deserialize_file_facts(snap["facts"]),
+                        "modified_lines": list(snap.get("modified_lines", [])),
+                        "mutation_kind": str(snap.get("mutation_kind", "breaking_change")),
+                        "sha256": str(snap.get("sha256", "")),
+                    }
+                except (KeyError, TypeError, ValueError):
+                    return None
+    return None

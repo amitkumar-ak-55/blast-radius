@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
+import json
+import math
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from blastradius.graph import CONFIDENCE_ORDER, BlastGraph
+from blastradius.graph import CONFIDENCE_ORDER, AffectedInfo, BlastGraph
 from blastradius.indexer import module_path_for_file
 
 DEFAULT_CAP = 50
+DEFAULT_MAX_TOKENS = 3500
+VALID_CHANGE_TYPES: tuple[str, ...] = (
+    "internal_body",
+    "signature",
+    "return_type",
+    "schema_or_dto",
+    "jsx_prop",
+    "rename",
+    "delete",
+)
+VALID_MUTATION_KINDS: tuple[str, ...] = ("additive_compatible", "breaking_change")
+_SEVERITY_RANK: dict[str, int] = {"high": 0, "medium": 1, "low": 2}
 
 
 def canonicalize_output(value: Any) -> Any:
@@ -144,15 +158,142 @@ def find_definitions_at_lines(
     return matched
 
 
+def _estimate_tokens(payload: Any) -> int:
+    """Estimate JSON token count deterministically using ceil(chars / 3.8)."""
+    raw = json.dumps(payload, sort_keys=True)
+    return math.ceil(len(raw) / 3.8)
+
+
+def _read_lines_contained(
+    repo_root: Path | None,
+    posix_file: str,
+    cache: dict[str, list[str]],
+) -> list[str]:
+    """Read lines of a contained repo file safely for snippet extraction."""
+    if posix_file in cache:
+        return cache[posix_file]
+    if repo_root is None:
+        cache[posix_file] = []
+        return []
+    try:
+        resolved = resolve_contained_path(posix_file, repo_root)
+        text = resolved.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+        lines = text.splitlines()
+    except (OSError, UnicodeDecodeError, ValueError):
+        lines = []
+    cache[posix_file] = lines
+    return lines
+
+
+def _compact_ast_snippet(
+    repo_root: Path | None,
+    posix_file: str,
+    line_num: int,
+    line_cache: dict[str, list[str]],
+) -> str:
+    """Return a compact <=5-line AST-centered snippet around line_num."""
+    if line_num < 1 or repo_root is None:
+        return ""
+    lines = _read_lines_contained(repo_root, posix_file, line_cache)
+    if not lines or line_num > len(lines):
+        return ""
+    start = max(1, line_num - 2)
+    end = min(len(lines), line_num + 2)
+    return "\n".join(lines[start - 1 : end])
+
+
+def _module_bucket(posix_file: str) -> str:
+    """Return directory/module bucket key for Layer 2 hub grouping."""
+    parent = PurePosixPath(posix_file).parent.as_posix()
+    return posix_file if parent in ("", ".") else parent
+
+
+def _max_depth_for_change(change_type: str, mutation_kind: str) -> int:
+    """Route graph traversal depth based on change_type and mutation_kind."""
+    if change_type == "internal_body" or mutation_kind == "additive_compatible":
+        return 2
+    return 6
+
+
+def _collect_lexical_rename_hits(
+    graph: BlastGraph,
+    posix_file: str,
+    source_defs: list[str],
+    merged: dict[tuple[str, str | None, int], Any],
+) -> None:
+    """Add scoped string-ref and mock matches for rename/delete queries."""
+    short_names = {qn.rsplit(".", 1)[-1] for qn in source_defs}
+    file_stem = posix_file.rsplit(".", 1)[0]
+    for fpath, facts in sorted(graph._file_facts.items()):
+        mod_prefix = module_path_for_file(fpath)
+        for sval, sln, enclosing in facts.string_refs:
+            tail = sval.rsplit(".", 1)[-1]
+            if sval in source_defs or tail in short_names:
+                key = (fpath, enclosing or None, sln)
+                if key not in merged:
+                    qn = f"{mod_prefix}.{enclosing}" if enclosing else mod_prefix
+                    merged[key] = AffectedInfo(
+                        file=fpath,
+                        function=enclosing or None,
+                        qualified_name=qn,
+                        line=sln,
+                        depth=1,
+                        confidence="name-match-only",
+                        best_depth=1,
+                        edge_type="string_ref",
+                        callsite_file=fpath,
+                        callsite_line=sln,
+                    )
+        for mock in facts.mock_refs:
+            if mock.target_module.lstrip("./") in (file_stem, posix_file) or any(
+                mock.target_module.endswith("/" + file_stem.rsplit("/", 1)[-1])
+                for _ in (0,)
+            ):
+                key = (fpath, mock.enclosing_function or None, mock.line)
+                if key not in merged:
+                    qn = (
+                        f"{mod_prefix}.{mock.enclosing_function}"
+                        if mock.enclosing_function
+                        else mod_prefix
+                    )
+                    merged[key] = AffectedInfo(
+                        file=fpath,
+                        function=mock.enclosing_function or None,
+                        qualified_name=qn,
+                        line=mock.line,
+                        depth=1,
+                        confidence="via-import",
+                        best_depth=1,
+                        edge_type="call",
+                        callsite_file=fpath,
+                        callsite_line=mock.line,
+                        is_mock=True,
+                    )
+
+
 def _compute_blast_radius_full(
     file_path: str,
     modified_lines: int | list[int] | str,
     graph: BlastGraph,
     repo_root: Path | None = None,
+    change_type: str = "signature",
+    mutation_kind: str = "breaking_change",
 ) -> tuple[str, list[str], list[dict[str, Any]], list[Any], list[Any]]:
     """Compute uncapped blast radius entities for reuse by query and risk tools."""
+    if change_type not in VALID_CHANGE_TYPES:
+        raise ValueError(
+            f"Unsupported change_type {change_type!r}; "
+            f"expected one of {', '.join(VALID_CHANGE_TYPES)}"
+        )
+    if mutation_kind not in VALID_MUTATION_KINDS:
+        raise ValueError(
+            f"Unsupported mutation_kind {mutation_kind!r}; "
+            f"expected one of {', '.join(VALID_MUTATION_KINDS)}"
+        )
+
     posix_file = normalize_rel_filepath(file_path, repo_root)
     source_defs = find_definitions_at_lines(posix_file, modified_lines, graph, repo_root)
+    max_depth = _max_depth_for_change(change_type, mutation_kind)
 
     source_definitions: list[dict[str, Any]] = []
     for qn in source_defs:
@@ -169,13 +310,16 @@ def _compute_blast_radius_full(
     # Merge reverse dependencies across all source definitions, keeping best confidence.
     merged: dict[tuple[str, str | None, int], Any] = {}
     for qn in source_defs:
-        for dep in graph.get_reverse_dependencies(qn):
+        for dep in graph.get_reverse_dependencies(qn, max_depth=max_depth):
             key = (dep.file, dep.function, dep.line)
             existing = merged.get(key)
             if existing is None or CONFIDENCE_ORDER.get(dep.confidence, 99) < CONFIDENCE_ORDER.get(
                 existing.confidence, 99
             ):
                 merged[key] = dep
+
+    if change_type in ("rename", "delete"):
+        _collect_lexical_rename_hits(graph, posix_file, source_defs, merged)
 
     affected_objs = list(merged.values())
     affected_objs.sort(
@@ -190,49 +334,309 @@ def _compute_blast_radius_full(
     return posix_file, source_defs, source_definitions, affected_objs, test_files
 
 
+def _build_edit_scope(
+    posix_file: str,
+    source_defs: list[str],
+    graph: BlastGraph,
+) -> dict[str, Any] | None:
+    """Return AST-scoped edit window when target is a single def inside a larger file."""
+    if len(source_defs) != 1:
+        return None
+    qn = source_defs[0]
+    data = graph.get_node_data(qn)
+    if not data or data.get("kind") == "module":
+        return None
+    start = int(data.get("line_start", 0))
+    end = int(data.get("line_end", 0))
+    facts = graph._file_facts.get(posix_file)
+    file_total_lines = facts.line_count if facts is not None else end
+    symbol_loc = max(1, end - start + 1)
+    if file_total_lines <= symbol_loc + 20:
+        return None
+    return {
+        "advisory": f"Restrict edits to lines {start}-{end} and top-level imports.",
+        "editable_line_span": [start, end],
+        "file": posix_file,
+        "file_total_lines": file_total_lines,
+        "target_symbol": qn,
+    }
+
+
+def _collect_scoped_blind_spots(
+    posix_file: str,
+    source_defs: list[str],
+    affected_objs: list[Any],
+    graph: BlastGraph,
+) -> list[dict[str, Any]]:
+    """Collect explicit blind spots in target file and Layer 1 affected files."""
+    layer1_files = {a.file for a in affected_objs if getattr(a, "depth", 1) == 1}
+    scoped_files = {posix_file} | layer1_files
+    src_set = set(source_defs)
+    mod_qn = module_path_for_file(posix_file)
+
+    spots: list[Any] = []
+    for fpath in sorted(scoped_files):
+        facts = graph._file_facts.get(fpath)
+        if facts is None:
+            continue
+        for sp in facts.blind_spots:
+            if fpath == posix_file and src_set and mod_qn not in src_set:
+                if sp.enclosing_symbol not in src_set and sp.enclosing_symbol != mod_qn:
+                    # Keep module-level spots or spots inside targeted symbols.
+                    continue
+            spots.append(sp)
+
+    spots.sort(
+        key=lambda s: (
+            _SEVERITY_RANK.get(s.severity, 9),
+            s.file,
+            s.line,
+            s.kind,
+            s.enclosing_symbol,
+        )
+    )
+    return [
+        {
+            "enclosing_symbol": s.enclosing_symbol,
+            "file": s.file,
+            "kind": s.kind,
+            "line": s.line,
+            "severity": s.severity,
+            "snippet": s.snippet,
+        }
+        for s in spots
+    ]
+
+
+def _collect_boundary_violations(
+    posix_file: str,
+    affected_objs: list[Any],
+    graph: BlastGraph,
+) -> list[dict[str, Any]]:
+    """Collect Next.js 'use client' -> server-only boundary violations relevant to the edit."""
+    relevant = {posix_file} | {a.file for a in affected_objs}
+    items: list[dict[str, Any]] = []
+    for bv in graph._boundary_violations:
+        if bv.client_file in relevant or bv.server_file in relevant:
+            items.append({
+                "client_file": bv.client_file,
+                "import_chain": list(bv.import_chain),
+                "reason": bv.reason,
+                "server_file": bv.server_file,
+                "severity": bv.severity,
+            })
+    return items
+
+
+def _affected_entry(
+    a: Any,
+    *,
+    snippet: str = "",
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "confidence": a.confidence,
+        "file": a.file,
+        "function": a.function,
+        "line": a.line,
+    }
+    if snippet:
+        item["snippet"] = snippet
+    return item
+
+
+def _pack_two_tier_affected(
+    affected_objs: list[Any],
+    cap: int,
+    max_tokens: int,
+    base_payload: dict[str, Any],
+    repo_root: Path | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Pack Layer 1 direct sites with compact snippets + Layer 2 directory groups under budget."""
+    line_cache: dict[str, list[str]] = {}
+    base_tokens = _estimate_tokens(base_payload)
+
+    def _snippet_for(a: Any) -> str:
+        ln = getattr(a, "callsite_line", 0) or a.line
+        f = getattr(a, "callsite_file", "") or a.file
+        return _compact_ast_snippet(repo_root, f, ln, line_cache)
+
+    # Fast path when everything fits under cap and max_tokens cleanly
+    if len(affected_objs) <= cap:
+        bare_list = [_affected_entry(a) for a in affected_objs]
+        if _estimate_tokens({**base_payload, "affected": bare_list}) <= max_tokens:
+            # Attach compact 5-line snippets on Layer 1 items while staying under max_tokens
+            enriched: list[dict[str, Any]] = []
+            for a in affected_objs:
+                snip = _snippet_for(a) if getattr(a, "depth", 1) == 1 else ""
+                enriched.append(_affected_entry(a, snippet=snip))
+            if _estimate_tokens({**base_payload, "affected": enriched}) <= max_tokens:
+                return enriched, [], False
+            return bare_list, [], False
+
+    # 2-tier hub packing: prioritize Layer 1 (depth == 1) before Layer 2 (depth >= 2)
+    layer1 = [a for a in affected_objs if getattr(a, "depth", 1) == 1]
+    layer2 = [a for a in affected_objs if getattr(a, "depth", 1) >= 2]
+    prioritized = [*layer1, *layer2]
+
+    packed: list[dict[str, Any]] = []
+    packed_ids: set[int] = set()
+    used_tokens = base_tokens
+
+    for a in prioritized:
+        if len(packed) >= cap:
+            break
+        snip = _snippet_for(a) if getattr(a, "depth", 1) == 1 else ""
+        with_snip = _affected_entry(a, snippet=snip)
+        cost_snip = _estimate_tokens(with_snip) + 1
+        bare = _affected_entry(a)
+        cost_bare = _estimate_tokens(bare) + 1
+
+        if used_tokens + cost_snip <= max_tokens:
+            packed.append(with_snip)
+            packed_ids.add(id(a))
+            used_tokens += cost_snip
+        elif getattr(a, "depth", 1) == 1 and used_tokens + cost_bare <= max_tokens:
+            packed.append(bare)
+            packed_ids.add(id(a))
+            used_tokens += cost_bare
+        elif len(packed) == 0:
+            packed.append(bare)
+            packed_ids.add(id(a))
+            used_tokens += cost_bare
+            break
+        else:
+            break
+
+    overflow = [a for a in prioritized if id(a) not in packed_ids]
+    # Re-sort packed cleanly for deterministic output
+    packed.sort(
+        key=lambda d: (
+            CONFIDENCE_ORDER.get(d["confidence"], 99),
+            d["file"],
+            d["line"],
+            d["function"] or "",
+        )
+    )
+
+    groups: dict[str, list[Any]] = {}
+    for a in overflow:
+        groups.setdefault(_module_bucket(a.file), []).append(a)
+
+    layer_2_modules = [
+        {
+            "count": len(items),
+            "edge_types": sorted({getattr(i, "edge_type", "") or "call" for i in items}),
+            "module": mod,
+            "sample_symbols": sorted({i.qualified_name for i in items})[:5],
+        }
+        for mod, items in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    ]
+    while layer_2_modules and _estimate_tokens(
+        {**base_payload, "affected": packed, "layer_2_modules": layer_2_modules}
+    ) > max_tokens:
+        if len(layer_2_modules) > 1:
+            layer_2_modules.pop()
+        else:
+            break
+
+    return packed, layer_2_modules, bool(overflow)
+
+
 def compute_blast_radius(
     file_path: str,
     modified_lines: int | list[int] | str,
     graph: BlastGraph,
     cap: int = DEFAULT_CAP,
     repo_root: Path | None = None,
+    change_type: str = "signature",
+    mutation_kind: str = "breaking_change",
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    file_facts: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute the transitive blast radius for modified lines in a file."""
+    """Compute the transitive blast radius with change routing, edit_scope, and 2-tier packing."""
     if cap < 1:
         raise ValueError(f"cap must be >= 1, got {cap}")
-    _, _, source_definitions, affected_objs, test_files = _compute_blast_radius_full(
-        file_path, modified_lines, graph, repo_root=repo_root
+    if max_tokens < 1:
+        raise ValueError(f"max_tokens must be >= 1, got {max_tokens}")
+
+    posix_file, source_defs, source_definitions, affected_objs, test_files = (
+        _compute_blast_radius_full(
+            file_path,
+            modified_lines,
+            graph,
+            repo_root=repo_root,
+            change_type=change_type,
+            mutation_kind=mutation_kind,
+        )
     )
 
-    total_affected = len(affected_objs)
-    truncated = total_affected > cap
-    capped_affected = [
-        {
-            "file": a.file,
-            "function": a.function,
-            "line": a.line,
-            "confidence": a.confidence,
-        }
-        for a in affected_objs[:cap]
-    ]
+    if repo_root is not None and file_facts is not None:
+        from blastradius.coverage_map import merge_runtime_coverage_tests
 
+        test_files = merge_runtime_coverage_tests(
+            repo_root,
+            file_facts,
+            source_defs,
+            [a.qualified_name for a in affected_objs if a.qualified_name],
+            test_files,
+        )
+
+    total_affected = len(affected_objs)
     total_test_files = len(test_files)
-    truncated = truncated or total_test_files > cap
     test_file_dicts = [
         {
             "file": tf.file,
             "references": tf.references,
             "confidence": tf.confidence,
+            "source": tf.source,
         }
         for tf in test_files[:cap]
     ]
 
-    result: dict[str, Any] = {
-        "affected": capped_affected,
+    edit_scope = _build_edit_scope(posix_file, source_defs, graph)
+    blind_spots = _collect_scoped_blind_spots(posix_file, source_defs, affected_objs, graph)
+    boundary_violations = _collect_boundary_violations(posix_file, affected_objs, graph)
+
+    affected_file_count = len({a.file for a in affected_objs})
+    migration_advisory = (
+        f"Breaking change touches {affected_file_count} files; prefer an expand-and-contract "
+        "rollout (add compatible param/field, migrate callers by module, then remove legacy)."
+        if (
+            mutation_kind == "breaking_change"
+            and change_type != "internal_body"
+            and affected_file_count > 15
+        )
+        else None
+    )
+
+    base_payload: dict[str, Any] = {
+        "blind_spots": blind_spots,
+        "boundary_violations": boundary_violations,
+        "change_type": change_type,
+        "mutation_kind": mutation_kind,
         "source_definitions": source_definitions,
         "test_files": test_file_dicts,
         "total_affected": total_affected,
-        "truncated": truncated,
+        "truncated": total_test_files > cap,
+    }
+    if edit_scope is not None:
+        base_payload["edit_scope"] = edit_scope
+    if migration_advisory is not None:
+        base_payload["migration_advisory"] = migration_advisory
+
+    packed_affected, layer_2_modules, aff_truncated = _pack_two_tier_affected(
+        affected_objs,
+        cap=cap,
+        max_tokens=max_tokens,
+        base_payload=base_payload,
+        repo_root=repo_root,
+    )
+
+    result: dict[str, Any] = {
+        **base_payload,
+        "affected": packed_affected,
+        "layer_2_modules": layer_2_modules,
+        "truncated": aff_truncated or (total_test_files > cap),
     }
     return canonicalize_dict(result)
 
@@ -356,5 +760,69 @@ def get_type_definition_result(
         "definitions": def_dicts,
         "symbol": symbol_name,
         "truncated": truncated,
+    }
+    return canonicalize_dict(result)
+
+
+def get_symbol_context_result(
+    symbol: str,
+    graph: BlastGraph,
+    scope: str = "repo",
+    include_body: bool = False,
+    cap: int = DEFAULT_CAP,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Return signature, schema/JSX props, optional body, and callers for a symbol."""
+    if not symbol or not symbol.strip():
+        raise ValueError("symbol must not be empty")
+    if cap < 1:
+        raise ValueError(f"cap must be >= 1, got {cap}")
+
+    callers_res = get_symbol_callers_result(
+        symbol, graph, scope=scope, cap=cap, repo_root=repo_root
+    )
+    typedef_res = get_type_definition_result(symbol, graph, cap=cap)
+    line_cache: dict[str, list[str]] = {}
+
+    enriched_defs: list[dict[str, Any]] = []
+    for d in typedef_res["definitions"]:
+        entry = dict(d)
+        qn = str(entry["qualified_name"])
+        if qn in graph._pydantic_models:
+            pm = graph._pydantic_models[qn]
+            entry["pydantic_fields"] = [
+                {
+                    "alias": f.alias,
+                    "annotation": f.annotation,
+                    "has_default": f.has_default,
+                    "line": f.line,
+                    "name": f.name,
+                }
+                for f in pm.fields
+            ]
+            entry["from_attributes"] = pm.from_attributes
+        if qn in graph._component_props:
+            cp = graph._component_props[qn]
+            entry["jsx_props"] = list(cp.prop_names)
+            if cp.props_type:
+                entry["jsx_props_type"] = cp.props_type
+        if include_body and repo_root is not None:
+            node_data = graph.get_node_data(qn)
+            if node_data:
+                lines = _read_lines_contained(repo_root, entry["file"], line_cache)
+                ls = max(1, int(node_data.get("line_start", 1)))
+                le = min(len(lines), int(node_data.get("line_end", ls)))
+                if lines and ls <= len(lines):
+                    entry["body"] = "\n".join(lines[ls - 1 : le])
+        enriched_defs.append(entry)
+
+    result: dict[str, Any] = {
+        "ambiguous": callers_res["ambiguous"],
+        "callers": callers_res["callers"],
+        "definitions": enriched_defs,
+        "grouped_callers": callers_res["grouped_callers"],
+        "symbol": symbol,
+        "total_callers": callers_res["total_callers"],
+        "truncated": bool(callers_res["truncated"] or typedef_res["truncated"]),
     }
     return canonicalize_dict(result)

@@ -11,10 +11,10 @@ from typing import Any
 from blastradius.cache import _CACHE_VERSION, load_cache
 from blastradius.server import (
     _graph_cache,
-    assess_change_risk as mcp_assess_change_risk,
-    get_hidden_contracts as mcp_get_hidden_contracts,
+    get_blast_radius as mcp_get_blast_radius,
     mcp,
     run_assess_change_risk,
+    run_get_blast_radius,
     run_get_hidden_contracts,
 )
 
@@ -70,9 +70,9 @@ def test_python_hidden_contracts_and_cache_roundtrip(tmp_path: Path) -> None:
     assert ("shared_state", "auth.TOKEN_CACHE") in kinds
     assert ("api_contract", "GET /api/items") in kinds
 
-    # Cache round-trip at _CACHE_VERSION == 4
+    # Cache round-trip at _CACHE_VERSION == 6
     cache_raw = json.loads((tmp_path / ".blastradius" / "cache.json").read_text(encoding="utf-8"))
-    assert cache_raw["_version"] == _CACHE_VERSION == 4
+    assert cache_raw["_version"] == _CACHE_VERSION == 6
     assert len(load_cache(tmp_path)) >= 4
 
     _graph_cache.clear()
@@ -223,11 +223,14 @@ def test_crlf_bom_containment_and_mcp_wiring(tmp_path: Path) -> None:
 
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        mcp_c = _run_coro_sync(mcp_get_hidden_contracts(repo_path=str(lf_repo)))
-        mcp_r = _run_coro_sync(mcp_assess_change_risk("a.py", 3, repo_path=str(lf_repo)))
+        mcp_b = _run_coro_sync(mcp_get_blast_radius("a.py", 3, repo_path=str(lf_repo)))
     assert buf.getvalue() == ""
-    assert mcp_c["total_contracts"] == 1
-    assert "risk_score" in mcp_r
+    assert mcp_b["total_contracts"] == 1
+    assert "risk_score" in mcp_b
+    assert "contracts" in mcp_b
+
+    sync_b = run_get_blast_radius("a.py", 3, repo_path=str(lf_repo))
+    assert sync_b["total_contracts"] == 1
 
     tool_names = {t.name for t in mcp._tool_manager.list_tools()}
-    assert {"assess_change_risk", "get_hidden_contracts"}.issubset(tool_names)
+    assert "get_blast_radius" in tool_names

@@ -10,7 +10,7 @@ Published as an open-source GitHub repository ([`amitkumar-ak-55/blast-radius`](
 
 - **Current version:** `0.5.0` on `main` (`v0.1.0` and `v0.2.0` tagged and released on GitHub)
 - **Completed:** `v0.1.0` (Python AST indexing + 3 core tools), `v0.2.0` (`tree-sitter` TypeScript/TSX/JS/JSX parser, `tsconfig.json` `baseUrl` + `paths` & barrel `index.ts` resolution, `trace_error` MCP tool, and pinned 8-task TypeScript OSS benchmark), `v0.3.0` Architecture Views (`get_architecture_view`), `v0.4.0` Hidden Contracts & Explainable Risk Scoring (`get_hidden_contracts`, `assess_change_risk`, `_CACHE_VERSION = 4`), and **`v0.5.0` Post-Edit Verification & Risk Calibration** (`verify_edit_impact`, `get_calibration_status`, `.blastradius/calibration.json`, opt-in `calibrated=True`)
-- **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`66 passed, 3 skipped`), `ruff check`, `mypy src` (`12` source files), `evals/run_evals.py` (`6/6` task evals, `12+12` trigger cases), and `scripts/install_check.py --stdio`
+- **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`66 passed, 3 skipped`), `ruff check`, `mypy src` (`12` source files), `evals/run_evals.py` (`6/6` task evals, `14+14` trigger cases), and `scripts/install_check.py --stdio`
 - **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on `f9ae19f` and `6669298` (`ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`); re-verifying on the `v0.5.0` push
 - **Next feature milestone (post-v0.5.0):** **v0.5+ Evaluation & Benchmarks** — multi-file verification benchmark runs (`benchmarks/run.py`) and live `--mode agent` A/B runs once Codex/API quota is available
 
@@ -90,7 +90,7 @@ v0.1 is deliberately narrow. It proves Pillar 1 on Python and ships as a usable 
 - [x] **Graph & cache:** per-file AST facts cached atomically (`os.replace`) under `<repo_root>/.blastradius/cache.json` keyed by SHA-256 content hash (with `.blastradius/.gitignore` containing `*`), plus in-memory resolved `NetworkX` graphs keyed by `repo_root` and read-only fallback.
 - [x] **Server & distribution:** local FastMCP server over stdio (`blastradius-skill` / `blastradius` scripts in `pyproject.toml`), drop-in `.mcp.json`, and `scripts/install_check.py --stdio`.
 - [x] **Skill & references:** `SKILL.md`, `references/output-schema.md`, and `references/limitations.md`.
-- [x] **Evals:** `10` positive + `10` negative trigger evals (`evals/trigger-evals/cases.json`), `5` task evals on the fixture repo, and `evals/run_evals.py`.
+- [x] **Evals:** `14` positive + `14` negative trigger evals (`evals/trigger-evals/cases.json`), `5` task evals on the fixture repo, and `evals/run_evals.py`.
 - [x] **Benchmark:** `18` edit tasks across `3` pinned Python repos (`pallets/itsdangerous`, `pytest-dev/pluggy`, `pallets/click`), `--mode static` (`n = 3` runs/task) committed to `benchmarks/results/static_eval.json`, plus `--mode agent` A/B harness in `benchmarks/run.py`.
 - [ ] **Publishing & verification:** confirm cross-platform GitHub Actions CI green, run `--mode agent` benchmark when quota permits, verify clean `uvx`/wheel install, tag `v0.1.0`, and publish GitHub release.
 
@@ -229,7 +229,7 @@ blastradius/
 
 ## 7. Evaluation
 
-- [x] **Trigger evals (`evals/trigger-evals/cases.json`):** `10` positive prompts and `10` negative near-misses validated by `evals/run_evals.py` and `tests/test_evals.py`.
+- [x] **Trigger evals (`evals/trigger-evals/cases.json`):** `14` positive prompts and `14` negative near-misses validated by `evals/run_evals.py` and `tests/test_evals.py`.
 - [x] **Task evals (`evals/*/graders/grade.py`):** `5` automated task eval cases on `tests/fixtures/mini_repo/` checking exact caller lists, confidence order before truncation, decorator edits, and signature/contract queries (`5/5` passing).
 - [x] **Static benchmark (`benchmarks/results/static_eval.json`):** `18` edit tasks (`6` each across `itsdangerous`, `pluggy`, `click`, `n = 3` runs/task) — median caller-file recall `1.000`, median confirmed precision `1.000`, median test-file recall `1.000` (`17/18` at `1.000`), median cold query `454.3 ms`, median warm query `238.8 ms`.
 - [ ] **Live agent A/B benchmark (`benchmarks/run.py --mode agent`):** run all `18` tasks × `3` runs per condition (`without_tools` vs `with_tools`) once API/Codex quota is available, measuring turns, tokens, wall time, false-positive impact, and test pass rate.
@@ -329,7 +329,7 @@ blastradius/
 
 #### v0.2 Phase C: Verification & Benchmarks
 - [x] Added `tests/fixtures/mini_ts_repo/` (React/TS components, barrel `index.ts`, `tsconfig.json` `@/` paths, `.test.ts`/`.test.tsx`) + `expected_outputs_ts.json` and `tests/test_ts_and_trace_error.py`.
-- [x] Added mixed Python+TS monorepo tests, error-trace containment tests, CRLF/BOM TS tests, `12+12` trigger eval cases in `evals/trigger-evals/cases.json`, and `evals/trace-error-user-card/` (`6/6` task evals passing).
+- [x] Added mixed Python+TS monorepo tests, error-trace containment tests, CRLF/BOM TS tests, `14+14` trigger eval cases in `evals/trigger-evals/cases.json`, and `evals/trace-error-user-card/` (`6/6` task evals passing).
 - [x] Verified green GitHub Actions CI across Linux/macOS/Windows (`6/6` jobs on `f9ae19f`) and added pinned TypeScript OSS repo benchmark suite (`benchmarks/repos_ts.json`, `benchmarks/tasks/tasks_ts.json`, `benchmarks/results/static_eval_ts.json` across `sindresorhus/ky` and `immerjs/immer`, `8` tasks × `3` runs).
 - [x] Verified green CI on the benchmark + `.js` TSX-grammar update commit (`6669298`, run `46518403168`).
 - [x] Push annotated tag `v0.2.0` and publish GitHub Release.
@@ -608,7 +608,7 @@ Create `tests/test_risk_and_contracts.py` covering every edge case required by `
    - `pytest -q` (full suite passes with 0 failures)
    - `ruff check --no-cache .` (`All checks passed!`)
    - `mypy --cache-dir=$env:TEMP\mypy_cache src` (`0 issues`)
-   - `python evals/run_evals.py` (`>= 6/6` task evals, `12+12` trigger cases)
+   - `python evals/run_evals.py` (`>= 6/6` task evals, `14+14` trigger cases)
    - `python scripts/install_check.py --stdio` (`Install check passed.`)
 
 ---
@@ -939,8 +939,30 @@ Repository [`amitkumar-ak-55/blast-radius`](https://github.com/amitkumar-ak-55/b
 
 ---
 
-## 13. Immediate next steps
+## 13. Immediate next steps (historical `v0.5.0` gate)
 
 1. **Verify `v0.5.0` CI & release tags:** confirm 6/6 GitHub Actions CI jobs pass on the `v0.5.0` push, tag `v0.5.0` (and `v0.3.0`/`v0.4.0` if desired), and publish GitHub Releases.
 2. **Run post-edit benchmark calibration (`v0.5+`):** extend `benchmarks/run.py` to record real precision/recall across multi-file edit sessions on pinned repos and publish results under `benchmarks/results/`.
 3. *(Optional, once Codex/API quota is available)* Run `benchmarks/run.py --mode agent --runs 3 --workers 3`, commit raw `agent_eval.json`, and update `README.md`.
+
+---
+
+## 14. Completed `v0.6.0 -> v1.0.0` Milestones
+
+### `v0.6.0` — Core Graph Correctness & FastAPI / Pydantic Extraction
+- Replaced naive state-merging reverse BFS in `src/blastradius/graph.py` with Pareto-optimal `(depth, confidence)` traversal tracking exact winning `TraversalRecord` paths, `min_depth`, `best_confidence`, bounded transparent hops (`max_transparent_hops = 6` for `re_export`/`depends_factory`), and cross-stack `api_contract` edges.
+- Added Last-Known-Good (`LKG`) cache preservation in `src/blastradius/cache.py`, `src/blastradius/indexer.py`, `src/blastradius/ts_parser.py`, and `src/blastradius/server.py` (`parse_status="parse_error_stale"` without overwriting valid hashes on syntax errors; surfaced via `stale_files`).
+- Implemented collision-free lexical `<locals>` scope IDs in Python and TS/TSX (`React.memo`/`forwardRef` unwrapping, `<module>.default`, TS overload merging) plus modular `src/blastradius/extractors/fastapi_pydantic.py` and `fastapi_resolver.py` (`APIRouter` prefixes, nested `include_router`, `Depends`/closures, `BaseModel` fields/`from_attributes`).
+
+### `v0.7.0` — Next.js / React, Blind Spots, Diff Containment & 5-Tool Consolidation
+- Consolidated 9 MCP tools into 5 (`get_blast_radius`, `get_symbol_context`, `verify_edit_impact`, `trace_error`, `get_architecture_view`), reducing schema overhead by `-27.35%` (`3,663 chars` / `964` est. tokens vs. `5,040 chars` / `1,327` est. tokens).
+- Added `src/blastradius/extractors/nextjs_react.py`, `nextjs_resolver.py`, and `blind_spots.py` (App Router layouts/middleware/routes, `"use client"` -> server-only boundary violations, `Component#prop` JSX edges, `axios.create` baseURL + monorepo `tsconfig.json` resolution, `next.config.*` rewrites, `jest.mock`/`vi.mock`, dynamic `getattr`/`import()`/`any`/spread blind spots).
+- Added change-type depth routing, AST `edit_scope`, 2-tier token-packed hubs (`max_tokens=3500`), per-PID pre-edit session snapshots, `verify_checks.py` diff containment + AST-diff change reconciliation + optional `basedpyright`/`pyright`/`tsc` runner, and `view="calibration"`.
+
+### `v0.8.0` — Git Co-Change, Passive Coverage, Hook Guard & Zero-Friction CLI
+- Added time-decayed code-only Git co-change mining (`src/blastradius/git_cochange.py`) with bulk commit (`>25` files) and decay thresholds (`co_occurrences >= 3`, `P(B|A) >= 0.55`).
+- Added symbol-keyed passive coverage readers (`src/blastradius/coverage_map.py`, `src/blastradius/coverage_parsers.py`) for `.coverage` SQLite bitsets and JS V8/Istanbul JSON with stale `mtime`/`sha256` eviction and symbol deletion pruning.
+- Added stdlib-only Claude `PreToolUse` guard (`src/blastradius/hooks/claude_pre_edit.py`) and onboarding CLI (`src/blastradius/cli.py`: `serve`, `init`, `doctor`).
+
+### `v1.0.0` — Full-Stack RBAC Proof & Reproducible Benchmarks
+- Added the 26-file full-stack FastAPI + Pydantic + Next.js RBAC monorepo fixture (`tests/fixtures/fullstack_rbac_repo/`) and upgraded `benchmarks/run.py` / `benchmarks/eval_modes.py` with `--suite fullstack` and read-only `--mode git-replay` (`benchmarks/results/fullstack_eval.json`, `benchmarks/results/git_replay_eval.json`).

@@ -12,6 +12,8 @@ import networkx as nx
 from blastradius.indexer import module_path_for_file
 
 if TYPE_CHECKING:
+    from blastradius.extractors.models import ComponentPropSpec, PydanticModelInfo
+    from blastradius.extractors.nextjs_resolver import BoundaryViolation
     from blastradius.indexer import ContractEndpoint, EnvKeyRef, FileFacts, StateAccess
     from blastradius.resolver import ResolutionResult, ResolvedEdge
 
@@ -20,6 +22,33 @@ CONFIDENCE_ORDER: dict[str, int] = {
     "via-import": 1,
     "name-match-only": 2,
 }
+_TRAVERSAL_EDGE_TYPES: frozenset[str] = frozenset({
+    "call",
+    "import",
+    "inheritance",
+    "type_ref",
+    "depends_inject",
+    "api_contract",
+    "pydantic_field",
+    "jsx_prop",
+})
+_TRANSPARENT_EDGE_TYPES: frozenset[str] = frozenset({
+    "re_export",
+    "depends_factory",
+    "jsx_prop_slot",
+})
+_MAX_TRANSPARENT_HOPS = 6
+
+
+@dataclass(frozen=True)
+class TraversalRecord:
+    """Exact winning path metrics for a single traversed dependency node."""
+
+    depth: int
+    confidence: str
+    edge_type: str
+    callsite_file: str
+    callsite_line: int
 
 
 @dataclass
@@ -44,6 +73,11 @@ class AffectedInfo:
     line: int
     depth: int
     confidence: str
+    best_depth: int = 1
+    edge_type: str = ""
+    callsite_file: str = ""
+    callsite_line: int = 0
+    is_mock: bool = False
 
 
 @dataclass
@@ -71,6 +105,7 @@ class TestFileInfo:
     file: str
     references: list[str]
     confidence: str
+    source: str = "static_graph"
 
 
 @dataclass
@@ -87,11 +122,11 @@ _PATH_PARAM_RE = re.compile(r"(?:\$\{[^}]+\}|\{[^}]+\}|:[A-Za-z_][A-Za-z0-9_]*)"
 
 
 def _normalize_contract_path(path: str) -> tuple[str, bool]:
-    """Normalize dynamic URL path segments to '{}' and report if parameterized."""
-    norm = _PATH_PARAM_RE.sub("{}", path.strip())
+    """Normalize dynamic URL path segments to '{param}' and report if parameterized."""
+    norm = _PATH_PARAM_RE.sub("{param}", path.strip())
     if norm != "/" and norm.endswith("/"):
         norm = norm[:-1]
-    return norm, "{}" in norm
+    return norm, "{param}" in norm
 
 
 def is_test_file(posix_path: str) -> bool:
@@ -138,18 +173,43 @@ class BlastGraph:
         self._graph: nx.MultiDiGraph = nx.MultiDiGraph()
         self._file_facts = file_facts
         self._reexport_aliases = resolution.reexport_aliases
+        self._pydantic_models: dict[str, PydanticModelInfo] = dict(resolution.pydantic_models)
+        self._component_props: dict[str, ComponentPropSpec] = dict(resolution.component_props)
+        self._boundary_violations: tuple[BoundaryViolation, ...] = resolution.boundary_violations
         self._bare_name_index: dict[str, list[str]] = {}
         self._file_to_symbols: dict[str, list[str]] = {}
 
-        self._populate_nodes(file_facts)
+        self._populate_nodes(file_facts, resolution.jsx_prop_slots)
         self._populate_edges(resolution.edges)
         self._env_by_key: dict[str, list[EnvKeyRef]] = {}
         self._state_by_key: dict[tuple[str, str], list[StateAccess]] = {}
         self._endpoints_by_norm_path: dict[str, list[tuple[ContractEndpoint, bool]]] = {}
-        self._populate_contracts(file_facts)
+        self._populate_contracts(
+            file_facts,
+            resolution.resolved_routes,
+            resolution.extra_client_endpoints,
+        )
 
-    def _populate_nodes(self, file_facts: dict[str, FileFacts]) -> None:
-        """Add module nodes and definition nodes."""
+    def _populate_nodes(
+        self,
+        file_facts: dict[str, FileFacts],
+        jsx_prop_slots: dict[str, str] | None = None,
+    ) -> None:
+        """Add module nodes, definition nodes, and JSX prop slot nodes."""
+        for slot_qn, slot_file in (jsx_prop_slots or {}).items():
+            self._graph.add_node(
+                slot_qn,
+                file=slot_file,
+                line_start=0,
+                line_end=0,
+                kind="jsx_prop_slot",
+                signature=slot_qn,
+                docstring="",
+                decorators=[],
+                parameter_annotations={},
+                return_annotation="",
+                base_classes=[],
+            )
         for posix_file, facts in file_facts.items():
             mod_qn = module_path_for_file(posix_file)
             self._graph.add_node(
@@ -196,6 +256,7 @@ class BlastGraph:
                 source_file=edge.source_file,
                 target_file=edge.target_file,
                 snippet=edge.snippet,
+                is_mock=getattr(edge, "is_mock", False),
             )
 
     def _iter_incoming_edges(self, symbol: str) -> list[tuple[str, dict[str, Any]]]:
@@ -214,9 +275,9 @@ class BlastGraph:
 
         node_kind = self._graph.nodes[symbol].get("kind", "")
         allowed_types = (
-            {"call", "type_ref", "inheritance"}
+            {"call", "type_ref", "inheritance", "pydantic_field", "jsx_prop"}
             if node_kind in ("class", "interface", "type")
-            else {"call"}
+            else {"call", "depends_inject", "jsx_prop"}
         )
 
         raw_callers: list[tuple[str, CallerInfo]] = []
@@ -246,12 +307,15 @@ class BlastGraph:
         call_keys = {
             (c.file, c.enclosing_function)
             for etype, c in raw_callers
-            if etype in ("call", "inheritance")
+            if etype in ("call", "inheritance", "depends_inject")
         }
         deduped: list[CallerInfo] = []
         seen_site: set[tuple[str, str | None, int]] = set()
         for etype, c in raw_callers:
-            if etype == "type_ref" and (c.file, c.enclosing_function) in call_keys:
+            if (
+                etype in ("type_ref", "pydantic_field", "jsx_prop")
+                and (c.file, c.enclosing_function) in call_keys
+            ):
                 continue
             site_key = (c.file, c.enclosing_function, c.line)
             if site_key in seen_site:
@@ -273,66 +337,121 @@ class BlastGraph:
     def get_reverse_dependencies(
         self, symbol: str, max_depth: int = 10
     ) -> list[AffectedInfo]:
-        """Run reverse BFS over call/import/type_ref/inheritance edges."""
+        """Run Pareto-label reverse traversal over call/import/DI/contract edges."""
         if symbol not in self._graph:
             return []
 
-        best_seen: dict[str, tuple[int, str]] = {}
-        queue: deque[tuple[str, int, str]] = deque([(symbol, 0, "direct")])
-        visited_states: set[str] = {symbol}
+        labels: dict[str, list[tuple[int, int, int]]] = {symbol: [(0, 0, 0)]}
+        min_depth: dict[str, int] = {}
+        best_record: dict[str, TraversalRecord] = {}
+        mock_nodes: set[str] = set()
+        queue: deque[tuple[str, int, str, int]] = deque([(symbol, 0, "direct", 0)])
 
         while queue:
-            current, depth, cur_conf = queue.popleft()
-            if depth >= max_depth:
-                continue
-
+            current, depth, cur_conf, hops = queue.popleft()
             for pred, attrs in self._iter_incoming_edges(current):
                 etype = attrs.get("edge_type", "")
-                if etype not in ("call", "import", "inheritance", "type_ref"):
+                is_transparent = etype in _TRANSPARENT_EDGE_TYPES
+                if not is_transparent and etype not in _TRAVERSAL_EDGE_TYPES:
+                    continue
+                if pred == symbol:
                     continue
 
                 edge_conf = attrs.get("confidence", "name-match-only")
-                next_depth = depth + 1
-
-                if next_depth == 1:
-                    eff_conf = (
-                        "via-import"
-                        if etype == "import" and edge_conf == "direct"
-                        else edge_conf
-                    )
+                if is_transparent:
+                    next_depth = depth
+                    next_hops = hops + 1
+                    if next_hops > _MAX_TRANSPARENT_HOPS:
+                        continue
+                    eff_conf = _worst_confidence(cur_conf, edge_conf)
                 else:
-                    combined = _worst_confidence(cur_conf, edge_conf)
-                    eff_conf = "via-import" if combined == "direct" else combined
+                    next_depth = depth + 1
+                    next_hops = hops
+                    if next_depth > max_depth:
+                        continue
+                    if next_depth == 1:
+                        raw_eff = (
+                            "via-import"
+                            if etype == "import" and edge_conf == "direct"
+                            else edge_conf
+                        )
+                        eff_conf = _worst_confidence(cur_conf, raw_eff)
+                    else:
+                        combined = _worst_confidence(cur_conf, edge_conf)
+                        eff_conf = "via-import" if combined == "direct" else combined
 
-                prev = best_seen.get(pred)
-                if prev is not None:
-                    prev_depth, prev_conf = prev
-                    if CONFIDENCE_ORDER.get(eff_conf, 99) >= CONFIDENCE_ORDER.get(prev_conf, 99):
-                        if next_depth >= prev_depth:
-                            continue
-                    best_seen[pred] = (
-                        min(prev_depth, next_depth),
-                        _best_confidence(prev_conf, eff_conf),
-                    )
+                pred_data = self._graph.nodes.get(pred, {})
+                callsite_file = str(attrs.get("source_file") or pred_data.get("file", ""))
+                callsite_line = int(attrs.get("source_line") or pred_data.get("line_start", 0))
+                if bool(attrs.get("is_mock", False)):
+                    mock_nodes.add(pred)
+
+                prev_min = min_depth.get(pred)
+                min_depth[pred] = next_depth if prev_min is None else min(prev_min, next_depth)
+
+                candidate = TraversalRecord(
+                    depth=next_depth,
+                    confidence=eff_conf,
+                    edge_type=etype,
+                    callsite_file=callsite_file,
+                    callsite_line=callsite_line,
+                )
+                cand_key = (
+                    CONFIDENCE_ORDER.get(candidate.confidence, 99),
+                    candidate.depth,
+                    candidate.callsite_file,
+                    candidate.callsite_line,
+                    candidate.edge_type,
+                )
+                prev_rec = best_record.get(pred)
+                if prev_rec is None:
+                    best_record[pred] = candidate
                 else:
-                    best_seen[pred] = (next_depth, eff_conf)
+                    prev_key = (
+                        CONFIDENCE_ORDER.get(prev_rec.confidence, 99),
+                        prev_rec.depth,
+                        prev_rec.callsite_file,
+                        prev_rec.callsite_line,
+                        prev_rec.edge_type,
+                    )
+                    if cand_key < prev_key:
+                        best_record[pred] = candidate
 
-                if pred not in visited_states:
-                    visited_states.add(pred)
-                    queue.append((pred, next_depth, eff_conf))
+                eff_rank = CONFIDENCE_ORDER.get(eff_conf, 99)
+                existing_labels = labels.get(pred, [])
+                if any(
+                    d <= next_depth and r <= eff_rank and h <= next_hops
+                    for d, r, h in existing_labels
+                ):
+                    continue
+                kept = [
+                    (d, r, h)
+                    for d, r, h in existing_labels
+                    if not (next_depth <= d and eff_rank <= r and next_hops <= h)
+                ]
+                kept.append((next_depth, eff_rank, next_hops))
+                labels[pred] = kept
+                if is_transparent:
+                    queue.appendleft((pred, next_depth, eff_conf, next_hops))
+                else:
+                    queue.append((pred, next_depth, eff_conf, next_hops))
 
-        best_seen.pop(symbol, None)
+        best_record.pop(symbol, None)
+        min_depth.pop(symbol, None)
 
         affected_by_file_has_defs = {
             self._graph.nodes[node].get("file", "")
-            for node in best_seen
-            if self._graph.nodes.get(node, {}).get("kind", "") != "module"
+            for node in best_record
+            if self._graph.nodes.get(node, {}).get("kind", "")
+            not in ("module", "jsx_prop_slot", "pydantic_field_slot")
         }
 
         result: list[AffectedInfo] = []
-        for node, (depth, conf) in best_seen.items():
+        for node, rec in best_record.items():
             node_data = self._graph.nodes.get(node, {})
             kind = node_data.get("kind", "")
+            if kind in ("jsx_prop_slot", "pydantic_field_slot"):
+                continue
             file_path = node_data.get("file", "")
             if not file_path:
                 continue
@@ -340,14 +459,20 @@ class BlastGraph:
             if kind == "module" and file_path in affected_by_file_has_defs:
                 continue
             display_fn = _display_name_in_file(node, file_path, kind)
+            mdepth = max(1, min_depth.get(node, rec.depth))
             result.append(
                 AffectedInfo(
                     file=file_path,
                     function=display_fn,
                     qualified_name=node,
                     line=node_data.get("line_start", 0),
-                    depth=depth,
-                    confidence=conf,
+                    depth=mdepth,
+                    confidence=rec.confidence,
+                    best_depth=max(1, rec.depth),
+                    edge_type=rec.edge_type,
+                    callsite_file=rec.callsite_file,
+                    callsite_line=rec.callsite_line,
+                    is_mock=(node in mock_nodes),
                 )
             )
 
@@ -493,8 +618,13 @@ class BlastGraph:
             "symbol": symbol,
         }
 
-    def _populate_contracts(self, file_facts: dict[str, FileFacts]) -> None:
-        """Index env keys, mutable module globals, and HTTP/RPC endpoints."""
+    def _populate_contracts(
+        self,
+        file_facts: dict[str, FileFacts],
+        resolved_routes: dict[tuple[str, int, str], list[ContractEndpoint]] | None = None,
+        extra_client_endpoints: tuple[ContractEndpoint, ...] = (),
+    ) -> None:
+        """Index env keys, mutable module globals, HTTP/RPC endpoints, and api_contract edges."""
         top_assigns: dict[str, set[str]] = {
             posix_file: {a.name for a in facts.assignments}
             for posix_file, facts in file_facts.items()
@@ -503,6 +633,9 @@ class BlastGraph:
             module_path_for_file(posix_file): posix_file
             for posix_file in file_facts
         }
+        route_map = resolved_routes or {}
+        client_override_keys = {(ep.file, ep.line, ep.symbol) for ep in extra_client_endpoints}
+        seen_route_keys: set[tuple[str, int, str]] = set()
 
         for posix_file, facts in file_facts.items():
             for env_ref in facts.env_refs:
@@ -526,8 +659,66 @@ class BlastGraph:
                 self._state_by_key.setdefault((decl_file, sa.symbol_name), []).append(sa)
 
             for ep in facts.contract_endpoints:
+                rkey = (ep.file, ep.line, ep.symbol)
+                if ep.role == "client" and ep.protocol == "http" and rkey in client_override_keys:
+                    continue
+                if ep.role == "server" and ep.protocol == "http" and rkey in route_map:
+                    if rkey in seen_route_keys:
+                        continue
+                    seen_route_keys.add(rkey)
+                    for resolved_ep in route_map[rkey]:
+                        norm_path, is_param = _normalize_contract_path(resolved_ep.path)
+                        self._endpoints_by_norm_path.setdefault(norm_path, []).append(
+                            (resolved_ep, is_param)
+                        )
+                    continue
                 norm_path, is_param = _normalize_contract_path(ep.path)
                 self._endpoints_by_norm_path.setdefault(norm_path, []).append((ep, is_param))
+
+        for cli_ep in extra_client_endpoints:
+            norm_path, is_param = _normalize_contract_path(cli_ep.path)
+            self._endpoints_by_norm_path.setdefault(norm_path, []).append((cli_ep, is_param))
+
+        # Emit any remaining resolved_routes not produced by indexer (e.g. @router.get("")).
+        for rkey, eps in sorted(route_map.items()):
+            if rkey in seen_route_keys:
+                continue
+            for resolved_ep in eps:
+                norm_path, is_param = _normalize_contract_path(resolved_ep.path)
+                self._endpoints_by_norm_path.setdefault(norm_path, []).append(
+                    (resolved_ep, is_param)
+                )
+
+        # Populate directed api_contract edges from client callers to backend handlers.
+        for _norm_path, ep_items in self._endpoints_by_norm_path.items():
+            non_test_eps = [
+                (ep, is_param) for ep, is_param in ep_items if not is_test_file(ep.file)
+            ]
+            servers = [(ep, is_param) for ep, is_param in non_test_eps if ep.role == "server"]
+            clients = [(ep, is_param) for ep, is_param in non_test_eps if ep.role == "client"]
+            if not (servers and clients):
+                continue
+            for cli_ep, cli_param in clients:
+                for srv_ep, srv_param in servers:
+                    if (
+                        srv_ep.method != cli_ep.method
+                        and srv_ep.method != "ANY"
+                        and cli_ep.method != "ANY"
+                    ):
+                        continue
+                    if cli_ep.symbol in self._graph and srv_ep.symbol in self._graph:
+                        edge_conf = "via-import" if (cli_param or srv_param) else "direct"
+                        self._graph.add_edge(
+                            cli_ep.symbol,
+                            srv_ep.symbol,
+                            edge_type="api_contract",
+                            confidence=edge_conf,
+                            source_line=cli_ep.line,
+                            source_file=cli_ep.file,
+                            target_file=srv_ep.file,
+                            snippet="",
+                            is_mock=False,
+                        )
 
     def get_hidden_contracts(
         self,

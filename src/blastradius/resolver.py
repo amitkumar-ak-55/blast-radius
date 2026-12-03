@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import builtins
 import json
+import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
+from blastradius.extractors.fastapi_resolver import resolve_fastapi_pydantic
+from blastradius.extractors.nextjs_resolver import BoundaryViolation, resolve_nextjs_react
 from blastradius.indexer import TS_EXTENSIONS, module_path_for_file
 
 _BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins))
@@ -47,7 +50,8 @@ _JS_BUILTIN_NAMES: frozenset[str] = frozenset({
 _TS_PROBE_EXTS: tuple[str, ...] = (".ts", ".tsx", ".js", ".jsx", ".d.ts")
 
 if TYPE_CHECKING:
-    from blastradius.indexer import CallSite, FileFacts
+    from blastradius.extractors.models import ComponentPropSpec, PydanticModelInfo
+    from blastradius.indexer import CallSite, ContractEndpoint, FileFacts
 
 
 @dataclass
@@ -59,9 +63,10 @@ class ResolvedEdge:
     source_line: int
     target_file: str
     target_name: str  # callee qualified name
-    edge_type: str  # "call" | "import" | "inheritance" | "type_ref"
+    edge_type: str
     confidence: str  # "direct" | "via-import" | "name-match-only"
     snippet: str = ""
+    is_mock: bool = False
 
 
 @dataclass
@@ -70,6 +75,14 @@ class ResolutionResult:
 
     edges: list[ResolvedEdge]
     reexport_aliases: dict[str, str]  # exported qname -> canonical target qname
+    resolved_routes: dict[tuple[str, int, str], list[ContractEndpoint]] = field(
+        default_factory=dict
+    )
+    pydantic_models: dict[str, PydanticModelInfo] = field(default_factory=dict)
+    jsx_prop_slots: dict[str, str] = field(default_factory=dict)
+    component_props: dict[str, ComponentPropSpec] = field(default_factory=dict)
+    extra_client_endpoints: tuple[ContractEndpoint, ...] = ()
+    boundary_violations: tuple[BoundaryViolation, ...] = ()
 
 
 def _resolve_relative_import(from_file: str, module_str: str) -> str | None:
@@ -243,31 +256,64 @@ def _norm_posix_rel(base_dir: PurePosixPath, rel_spec: str) -> str | None:
     return "/".join(parts) if parts else None
 
 
-def _load_ts_path_config(repo_root: Path | None) -> tuple[str, dict[str, list[str]]]:
-    """Load baseUrl and paths from tsconfig.json/jsconfig.json inside repo_root."""
+_TS_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "env",
+    "node_modules",
+    "__pycache__",
+    "dist",
+    "build",
+    ".next",
+    ".blastradius",
+})
+
+
+def _load_ts_path_config(
+    repo_root: Path | None,
+) -> list[tuple[str, str, dict[str, list[str]]]]:
+    """Load (cfg_dir, base_url, paths) from root and subpackage tsconfig/jsconfig files."""
     if repo_root is None:
-        return "", {}
+        return []
     root_resolved = repo_root.resolve()
-    for cfg_name in ("tsconfig.json", "jsconfig.json"):
-        cfg_path = root_resolved / cfg_name
-        if not cfg_path.is_file():
-            continue
+    found_paths: list[Path] = []
+    for cur_dir, dirs, files in os.walk(root_resolved, followlinks=False):
+        rel_cur = Path(cur_dir).relative_to(root_resolved)
+        if len(rel_cur.parts) >= 3:
+            dirs[:] = []
+        else:
+            dirs[:] = [
+                d
+                for d in sorted(dirs)
+                if d not in _TS_SKIP_DIRS and not d.endswith(".egg-info")
+            ]
+        for cfg_name in ("tsconfig.json", "jsconfig.json"):
+            if cfg_name in files:
+                found_paths.append(Path(cur_dir) / cfg_name)
+
+    configs: list[tuple[str, str, dict[str, list[str]]]] = []
+    for cfg_path in found_paths:
         try:
             resolved_cfg = cfg_path.resolve()
             if not resolved_cfg.is_relative_to(root_resolved):
                 continue
+            rel_dir = resolved_cfg.parent.relative_to(root_resolved).as_posix()
+            cfg_dir = "" if rel_dir == "." else rel_dir
             data = json.loads(_strip_jsonc(resolved_cfg.read_text(encoding="utf-8-sig")))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             print(
-                f"[blastradius] warning: cannot parse {cfg_name}: {exc}",
+                f"[blastradius] warning: cannot parse {cfg_path.name}: {exc}",
                 file=sys.stderr,
             )
-            return "", {}
+            continue
         if not isinstance(data, dict):
-            return "", {}
+            continue
         opts = data.get("compilerOptions")
         if not isinstance(opts, dict):
-            return "", {}
+            continue
         raw_base = str(opts.get("baseUrl", "")).strip().replace("\\", "/").strip("/")
         if raw_base == ".":
             raw_base = ""
@@ -277,8 +323,10 @@ def _load_ts_path_config(repo_root: Path | None) -> tuple[str, dict[str, list[st
             for pat, targets in raw_paths.items():
                 if isinstance(pat, str) and isinstance(targets, list):
                     paths[pat] = [str(t) for t in targets if isinstance(t, str)]
-        return raw_base, paths
-    return "", {}
+        configs.append((cfg_dir, raw_base, paths))
+
+    configs.sort(key=lambda c: (-len(c[0]), 0 if (c[1] or c[2]) else 1, c[0]))
+    return configs
 
 
 def _probe_ts_candidate(candidate: str, file_facts: dict[str, FileFacts]) -> str | None:
@@ -308,8 +356,7 @@ def _resolve_ts_module_file(
     from_file: str,
     specifier: str,
     file_facts: dict[str, FileFacts],
-    ts_base_url: str,
-    ts_paths: dict[str, list[str]],
+    ts_configs: list[tuple[str, str, dict[str, list[str]]]],
 ) -> str | None:
     """Resolve a TS/JS import specifier to a repository file path if statically known."""
     spec = specifier.strip().replace("\\", "/")
@@ -322,28 +369,33 @@ def _resolve_ts_module_file(
         if joined is not None:
             candidates.append(joined)
     else:
-        for pat, targets in ts_paths.items():
-            if "*" in pat:
-                prefix, suffix = pat.split("*", 1)
-                if spec.startswith(prefix) and spec.endswith(suffix):
-                    wildcard = spec[len(prefix) : len(spec) - len(suffix) if suffix else None]
+        for cfg_dir, ts_base_url, ts_paths in ts_configs:
+            if cfg_dir and not from_file.startswith(f"{cfg_dir}/"):
+                continue
+            full_base = "/".join(p for p in (cfg_dir, ts_base_url) if p)
+            for pat, targets in ts_paths.items():
+                if "*" in pat:
+                    prefix, suffix = pat.split("*", 1)
+                    if spec.startswith(prefix) and spec.endswith(suffix):
+                        end_slice = len(spec) - len(suffix) if suffix else None
+                        wildcard = spec[len(prefix) : end_slice]
+                        for tgt in targets:
+                            mapped = tgt.replace("*", wildcard).removeprefix("./")
+                            base_p = PurePosixPath(full_base) if full_base else PurePosixPath(".")
+                            norm_m = _norm_posix_rel(base_p, mapped)
+                            if norm_m is not None:
+                                candidates.append(norm_m)
+                elif spec == pat:
                     for tgt in targets:
-                        mapped = tgt.replace("*", wildcard)
-                        if ts_base_url:
-                            mapped = f"{ts_base_url}/{mapped.lstrip('./')}"
-                        norm_m = _norm_posix_rel(PurePosixPath("."), mapped)
+                        cleaned = tgt.removeprefix("./")
+                        base_p = PurePosixPath(full_base) if full_base else PurePosixPath(".")
+                        norm_m = _norm_posix_rel(base_p, cleaned)
                         if norm_m is not None:
                             candidates.append(norm_m)
-            elif spec == pat:
-                for tgt in targets:
-                    mapped = f"{ts_base_url}/{tgt.lstrip('./')}" if ts_base_url else tgt
-                    norm_m = _norm_posix_rel(PurePosixPath("."), mapped)
-                    if norm_m is not None:
-                        candidates.append(norm_m)
-        if ts_base_url:
-            norm_b = _norm_posix_rel(PurePosixPath(ts_base_url), spec)
-            if norm_b is not None:
-                candidates.append(norm_b)
+            if full_base:
+                norm_b = _norm_posix_rel(PurePosixPath(full_base), spec)
+                if norm_b is not None:
+                    candidates.append(norm_b)
 
     for cand in candidates:
         hit = _probe_ts_candidate(cand, file_facts)
@@ -393,7 +445,7 @@ def _build_import_map(
     import_map: dict[str, dict[str, tuple[str, str]]] = {f: {} for f in file_facts}
     reexport_aliases: dict[str, str] = {}
     has_src_pkg = "src/__init__.py" in file_facts
-    ts_base_url, ts_paths = _load_ts_path_config(repo_root)
+    ts_configs = _load_ts_path_config(repo_root)
     ts_exports = _init_ts_exports(file_facts)
 
     # Iteratively resolve so chained __init__.py and barrel index.ts re-exports converge cleanly.
@@ -414,7 +466,7 @@ def _build_import_map(
                 # Resolve barrel re-exports (`export { x } from ...`, `export * from ...`)
                 for reexp in facts.reexports:
                     target_file = _resolve_ts_module_file(
-                        posix_file, reexp.module, file_facts, ts_base_url, ts_paths
+                        posix_file, reexp.module, file_facts, ts_configs
                     )
                     if target_file is None:
                         continue
@@ -452,7 +504,7 @@ def _build_import_map(
                 # Resolve ES/CommonJS imports
                 for imp in facts.imports:
                     target_file = _resolve_ts_module_file(
-                        posix_file, imp.module, file_facts, ts_base_url, ts_paths
+                        posix_file, imp.module, file_facts, ts_configs
                     )
                     if target_file is None:
                         continue
@@ -716,7 +768,7 @@ def resolve_references(
     import_map, reexport_aliases = _build_import_map(
         file_facts, module_index, qualified_index, repo_root=repo_root
     )
-    ts_base_url, ts_paths = _load_ts_path_config(repo_root)
+    ts_configs = _load_ts_path_config(repo_root)
 
     # Pre-compute class metadata for inheritance and method lookup.
     class_bases: dict[str, list[str]] = {}
@@ -806,7 +858,7 @@ def resolve_references(
         for imp in facts.imports:
             if not imp.names and facts.language == "typescript":
                 tgt_file = _resolve_ts_module_file(
-                    posix_file, imp.module, file_facts, ts_base_url, ts_paths
+                    posix_file, imp.module, file_facts, ts_configs
                 )
                 if tgt_file is not None:
                     edges.append(
@@ -840,7 +892,7 @@ def resolve_references(
 
         for reexp in facts.reexports:
             tgt_file = _resolve_ts_module_file(
-                posix_file, reexp.module, file_facts, ts_base_url, ts_paths
+                posix_file, reexp.module, file_facts, ts_configs
             )
             if tgt_file is None:
                 continue
@@ -1068,4 +1120,47 @@ def resolve_references(
                     )
                 )
 
-    return ResolutionResult(edges=edges, reexport_aliases=reexport_aliases)
+    fp_res = resolve_fastapi_pydantic(
+        file_facts=file_facts,
+        import_map=import_map,
+        module_index=module_index,
+        class_bases=class_bases,
+        resolve_symbol=lambda expr, f: _resolve_symbol_ref(
+            expr,
+            import_map.get(f, {}),
+            qualified_index,
+            reexport_aliases,
+            module_index,
+            module_path_for_file(f),
+        ),
+        resolve_rel_mod=_resolve_relative_import,
+    )
+    edges.extend(fp_res.edges)
+
+    nj_res = resolve_nextjs_react(
+        file_facts=file_facts,
+        import_map=import_map,
+        resolve_symbol=lambda expr, f: _resolve_symbol_ref(
+            expr,
+            import_map.get(f, {}),
+            qualified_index,
+            reexport_aliases,
+            module_index,
+            module_path_for_file(f),
+        ),
+        resolve_ts_file=lambda f, spec: _resolve_ts_module_file(
+            f, spec, file_facts, ts_configs
+        ),
+    )
+    edges.extend(nj_res.edges)
+
+    return ResolutionResult(
+        edges=edges,
+        reexport_aliases=reexport_aliases,
+        resolved_routes=fp_res.resolved_routes,
+        pydantic_models=fp_res.pydantic_models,
+        jsx_prop_slots=nj_res.jsx_prop_slots,
+        component_props=nj_res.component_props,
+        extra_client_endpoints=nj_res.extra_client_endpoints,
+        boundary_violations=nj_res.boundary_violations,
+    )

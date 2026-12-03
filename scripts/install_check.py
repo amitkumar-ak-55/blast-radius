@@ -92,18 +92,18 @@ def _verify_stdio_mcp(repo_root: Path, sample_repo: Path) -> bool:
         for t in responses.get(2, {}).get("result", {}).get("tools", [])
     }
     expected_tools = {
-        "get_symbol_callers",
         "get_blast_radius",
-        "get_type_definition",
+        "get_symbol_context",
+        "verify_edit_impact",
         "trace_error",
         "get_architecture_view",
-        "assess_change_risk",
-        "get_hidden_contracts",
-        "verify_edit_impact",
-        "get_calibration_status",
     }
-    if not expected_tools.issubset(tools):
-        print(f"ERROR: stdio tools/list missing {expected_tools - tools}", file=sys.stderr)
+    if tools != expected_tools:
+        print(
+            f"ERROR: stdio tools/list mismatch: missing={expected_tools - tools}, "
+            f"extra={tools - expected_tools}",
+            file=sys.stderr,
+        )
         return False
 
     if 3 not in responses:
@@ -138,8 +138,7 @@ def main() -> int:
         from blastradius.server import (
             mcp,
             run_get_blast_radius,
-            run_get_symbol_callers,
-            run_get_type_definition,
+            run_get_symbol_context,
         )
     except ImportError as exc:
         print(f"ERROR: failed to import blastradius: {exc}", file=sys.stderr)
@@ -152,18 +151,18 @@ def main() -> int:
     else:
         tool_names = set()
     expected_tools = {
-        "get_symbol_callers",
         "get_blast_radius",
-        "get_type_definition",
+        "get_symbol_context",
+        "verify_edit_impact",
         "trace_error",
         "get_architecture_view",
-        "assess_change_risk",
-        "get_hidden_contracts",
-        "verify_edit_impact",
-        "get_calibration_status",
     }
-    if tool_names and not expected_tools.issubset(tool_names):
-        print(f"ERROR: missing MCP tools: {expected_tools - tool_names}", file=sys.stderr)
+    if tool_names and tool_names != expected_tools:
+        print(
+            f"ERROR: MCP tool mismatch: missing={expected_tools - tool_names}, "
+            f"extra={tool_names - expected_tools}",
+            file=sys.stderr,
+        )
         return 1
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -184,22 +183,21 @@ def main() -> int:
 
         captured_stdout = io.StringIO()
         with contextlib.redirect_stdout(captured_stdout):
-            callers = run_get_symbol_callers("greet", repo_path=str(sample))
             blast = run_get_blast_radius("core.py", 1, repo_path=str(sample))
-            typedef = run_get_type_definition("greet", repo_path=str(sample))
+            ctx = run_get_symbol_context("greet", repo_path=str(sample))
 
         if captured_stdout.getvalue():
             print("ERROR: tool execution wrote to stdout (breaks MCP stdio)!", file=sys.stderr)
             return 1
 
-        if callers["total_callers"] != 1:
-            print(f"ERROR: expected 1 caller, got {callers}", file=sys.stderr)
+        if ctx["total_callers"] != 1:
+            print(f"ERROR: expected 1 caller, got {ctx}", file=sys.stderr)
             return 1
         if not any(t["file"] == "test_app.py" for t in blast["test_files"]):
             print(f"ERROR: expected test_app.py in test_files, got {blast}", file=sys.stderr)
             return 1
-        if typedef["definitions"][0]["signature"] != "def greet(name: str) -> str":
-            print(f"ERROR: unexpected signature: {typedef}", file=sys.stderr)
+        if ctx["definitions"][0]["signature"] != "def greet(name: str) -> str":
+            print(f"ERROR: unexpected signature: {ctx}", file=sys.stderr)
             return 1
 
         if args.stdio and not _verify_stdio_mcp(repo_root, sample):

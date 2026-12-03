@@ -107,7 +107,10 @@ def _extract_callee_name(node: tree_sitter.Node, src_bytes: bytes) -> str | None
             right = _node_text(prop, src_bytes)
             if left and right:
                 return f"{left}.{right}"
-    if ntype == "parenthesized_expression" and node.named_children:
+    if (
+        ntype in ("parenthesized_expression", "await_expression", "non_null_expression")
+        and node.named_children
+    ):
         return _extract_callee_name(node.named_children[0], src_bytes)
     return None
 
@@ -242,6 +245,71 @@ _TS_MUTATING_METHODS: frozenset[str] = frozenset({
 _TS_HTTP_VERBS: frozenset[str] = frozenset({"get", "post", "put", "patch", "delete"})
 _TS_SERVER_RECEIVERS: frozenset[str] = frozenset({"app", "router", "fastify", "server"})
 _TS_CLIENT_RECEIVERS: frozenset[str] = frozenset({"axios", "api", "http", "client"})
+_REACT_HOC_WRAPPERS: frozenset[str] = frozenset({
+    "memo",
+    "React.memo",
+    "forwardRef",
+    "React.forwardRef",
+})
+
+
+def _unwrap_react_hoc(
+    node: tree_sitter.Node, src_bytes: bytes
+) -> tree_sitter.Node | None:
+    """Unwrap React.memo(...) / React.forwardRef(...) wrappers to inner function."""
+    cur = node
+    seen = False
+    while cur.type == "call_expression":
+        fn = cur.child_by_field_name("function")
+        callee = _extract_callee_name(fn, src_bytes) if fn is not None else None
+        if callee not in _REACT_HOC_WRAPPERS:
+            return None
+        args = cur.child_by_field_name("arguments")
+        if args is None or not args.named_children:
+            return None
+        cur = args.named_children[0]
+        seen = True
+    if seen and cur.type in ("arrow_function", "function_expression"):
+        return cur
+    return None
+
+
+def _merge_union_annotation(existing: str, extra: str) -> str:
+    """Merge TS type annotation strings into a deduplicated union string."""
+    if not existing:
+        return extra
+    if not extra or existing == extra:
+        return existing
+    parts = [p.strip() for p in existing.split("|") if p.strip()]
+    seen = set(parts)
+    for part in extra.split("|"):
+        cleaned = part.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            parts.append(cleaned)
+    return " | ".join(parts)
+
+
+def _extract_fetch_method(args: tree_sitter.Node, src_bytes: bytes) -> str:
+    """Extract literal HTTP method from fetch(url, { method: 'POST' }) options."""
+    if len(args.named_children) < 2:
+        return "ANY"
+    opts = args.named_children[1]
+    if opts.type != "object":
+        return "ANY"
+    for prop in opts.named_children:
+        if prop.type != "pair":
+            continue
+        key_node = prop.child_by_field_name("key")
+        val_node = prop.child_by_field_name("value")
+        if key_node is None or val_node is None:
+            continue
+        key = _strip_quotes(_node_text(key_node, src_bytes)).strip()
+        if key == "method" and val_node.type == "string":
+            meth = _strip_quotes(_node_text(val_node, src_bytes)).strip().upper()
+            if meth in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}:
+                return meth
+    return "ANY"
 
 
 def _collect_ts_module_globals(root: tree_sitter.Node, src_bytes: bytes) -> set[str]:
@@ -284,8 +352,10 @@ class _TsFactExtractor:
         self._lines = lines
         self.facts = FileFacts(file=file_posix, line_count=len(lines), language="typescript")
         self._scope_stack: list[str] = []
+        self._kind_stack: list[str] = []
         self._local_types_stack: list[dict[str, str]] = [{}]
         self._module_globals: set[str] = set(module_globals or ())
+        self._pending_overloads: dict[tuple[str, str], list[dict[str, object]]] = {}
 
     @property
     def _current_scope(self) -> str:
@@ -297,7 +367,10 @@ class _TsFactExtractor:
 
     def _qualify(self, name: str) -> str:
         mod_prefix = module_path_for_file(self.file)
+        enclosing_kind = self._kind_stack[-1] if self._kind_stack else None
         if self._scope_stack:
+            if enclosing_kind in ("function", "method"):
+                return f"{mod_prefix}.{'.'.join(self._scope_stack)}.<locals>.{name}"
             return f"{mod_prefix}.{'.'.join(self._scope_stack)}.{name}"
         return f"{mod_prefix}.{name}"
 
@@ -467,12 +540,24 @@ class _TsFactExtractor:
             self._handle_function(
                 node,
                 name_node=node.child_by_field_name("name"),
+                fallback_name="default" if is_default else "",
                 start_line=start_line,
                 end_line=end_line,
                 doc_node=doc_node,
                 decorators=decs,
                 is_exported=is_exported,
                 is_default=is_default,
+            )
+            return
+
+        if ntype == "function_signature":
+            self._handle_overload_signature(
+                node,
+                start_line=start_line,
+                end_line=end_line,
+                doc_node=doc_node,
+                is_exported=is_exported,
+                kind="function",
             )
             return
 
@@ -533,7 +618,95 @@ class _TsFactExtractor:
             )
             return
 
+        if ntype == "call_expression" and is_default:
+            unwrapped = _unwrap_react_hoc(node, self.src_bytes)
+            if unwrapped is not None:
+                self._handle_function(
+                    unwrapped,
+                    name_node=None,
+                    fallback_name="default",
+                    start_line=start_line,
+                    end_line=end_line,
+                    doc_node=doc_node,
+                    decorators=decs,
+                    is_exported=True,
+                    is_default=True,
+                )
+                return
+
         self._visit_children(node)
+
+    def _handle_overload_signature(
+        self,
+        node: tree_sitter.Node,
+        *,
+        start_line: int,
+        end_line: int,
+        doc_node: tree_sitter.Node,
+        is_exported: bool,
+        kind: str,
+    ) -> None:
+        name_node = node.child_by_field_name("name")
+        if name_node is None:
+            return
+        name = _node_text(name_node, self.src_bytes)
+        params_node = node.child_by_field_name("parameters")
+        param_parts, param_annots, _ = _parse_params(params_node, self.src_bytes)
+        ret_str, ret_node = _return_type_str(node, self.src_bytes)
+        self._record_type_refs(params_node, _line_of(node))
+        self._record_type_refs(ret_node, _line_of(node))
+        exp_prefix = "export " if is_exported and not self._scope_stack else ""
+        if kind == "method":
+            sig = f"{name}({', '.join(param_parts)})"
+        else:
+            sig = f"{exp_prefix}function {name}({', '.join(param_parts)})"
+        if ret_str:
+            sig = f"{sig}: {ret_str}"
+        self._pending_overloads.setdefault((self._current_scope, name), []).append({
+            "qname": self._qualify(name),
+            "name": name,
+            "start_line": start_line,
+            "end_line": end_line,
+            "kind": kind,
+            "signature": sig,
+            "docstring": _first_jsdoc_line(doc_node, self.src_bytes),
+            "param_annots": param_annots,
+            "ret_str": ret_str,
+            "is_exported": is_exported and not self._scope_stack,
+        })
+
+    def _flush_pending_overloads(self) -> None:
+        """Emit single deduplicated definitions for ambient TS overloads with no body."""
+        for entries in self._pending_overloads.values():
+            if not entries:
+                continue
+            first = entries[0]
+            last = entries[-1]
+            merged_annots: dict[str, str] = {}
+            ret_union = ""
+            for entry in entries:
+                pa = entry["param_annots"]
+                if isinstance(pa, dict):
+                    for k, v in pa.items():
+                        merged_annots[k] = _merge_union_annotation(merged_annots.get(k, ""), v)
+                ret_union = _merge_union_annotation(ret_union, str(entry["ret_str"]))
+            self.facts.definitions.append(
+                Definition(
+                    name=str(first["name"]),
+                    qualified_name=str(first["qname"]),
+                    file=self.file,
+                    line_start=int(first["start_line"]),  # type: ignore[call-overload]
+                    line_end=int(last["end_line"]),  # type: ignore[call-overload]
+                    kind=str(first["kind"]),
+                    signature=str(last["signature"]),
+                    docstring=str(first["docstring"]),
+                    parameter_annotations=merged_annots,
+                    return_annotation=ret_union,
+                )
+            )
+            if first["is_exported"]:
+                self.facts.exported_names.append(str(first["name"]))
+        self._pending_overloads.clear()
 
     def _handle_function(
         self,
@@ -566,6 +739,19 @@ class _TsFactExtractor:
         else:
             kind = "function"
 
+        overloads = self._pending_overloads.pop((self._current_scope, name), [])
+        if overloads:
+            start_line = min([int(o["start_line"]) for o in overloads] + [start_line])  # type: ignore[call-overload]
+            merged_annots: dict[str, str] = {}
+            for ov in overloads:
+                pa = ov["param_annots"]
+                if isinstance(pa, dict):
+                    for k, v in pa.items():
+                        merged_annots[k] = _merge_union_annotation(merged_annots.get(k, ""), v)
+            for k, v in param_annots.items():
+                merged_annots[k] = _merge_union_annotation(merged_annots.get(k, ""), v)
+            param_annots = merged_annots
+
         prefix = "async " if is_async else ""
         if kind == "method":
             sig = f"{prefix}{name}({', '.join(param_parts)})"
@@ -574,6 +760,10 @@ class _TsFactExtractor:
             sig = f"{exp_prefix}{prefix}function {name}({', '.join(param_parts)})"
         if ret_str:
             sig = f"{sig}: {ret_str}"
+
+        doc_str = _first_jsdoc_line(doc_node, self.src_bytes)
+        if not doc_str and overloads:
+            doc_str = str(overloads[0].get("docstring", ""))
 
         self.facts.definitions.append(
             Definition(
@@ -584,7 +774,7 @@ class _TsFactExtractor:
                 line_end=end_line,
                 kind=kind,
                 signature=sig,
-                docstring=_first_jsdoc_line(doc_node, self.src_bytes),
+                docstring=doc_str,
                 decorators=_decorator_names(decorators, self.src_bytes),
                 parameter_annotations=param_annots,
                 return_annotation=ret_str,
@@ -598,13 +788,21 @@ class _TsFactExtractor:
         self._record_type_refs(params_node, _line_of(node))
         self._record_type_refs(ret_node, _line_of(node))
 
+        enclosing_kind = self._kind_stack[-1] if self._kind_stack else None
+        pushed_locals = enclosing_kind in ("function", "method")
+        if pushed_locals:
+            self._scope_stack.append("<locals>")
         self._scope_stack.append(name)
+        self._kind_stack.append(kind)
         self._local_types_stack.append(dict(local_types))
         body = node.child_by_field_name("body")
         if body is not None:
             self._visit_node(body)
         self._local_types_stack.pop()
+        self._kind_stack.pop()
         self._scope_stack.pop()
+        if pushed_locals:
+            self._scope_stack.pop()
 
     def _handle_class(
         self,
@@ -618,9 +816,9 @@ class _TsFactExtractor:
         is_default: bool,
     ) -> None:
         name_node = node.child_by_field_name("name")
-        if name_node is None:
+        if name_node is None and not is_default:
             return
-        name = _node_text(name_node, self.src_bytes)
+        name = _node_text(name_node, self.src_bytes) if name_node is not None else "default"
         all_decs = decorators + [c for c in node.children if c.type == "decorator"]
         self._record_decorators(all_decs)
 
@@ -661,19 +859,38 @@ class _TsFactExtractor:
             if is_default:
                 self.facts.default_export = name
 
+        enclosing_kind = self._kind_stack[-1] if self._kind_stack else None
+        pushed_locals = enclosing_kind in ("function", "method")
+        if pushed_locals:
+            self._scope_stack.append("<locals>")
         self._scope_stack.append(name)
+        self._kind_stack.append("class")
         self._local_types_stack.append({})
         body = node.child_by_field_name("body")
         if body is not None:
             self._visit_class_body(body)
         self._local_types_stack.pop()
+        self._kind_stack.pop()
         self._scope_stack.pop()
+        if pushed_locals:
+            self._scope_stack.pop()
 
     def _visit_class_body(self, body: tree_sitter.Node) -> None:
         pending_decs: list[tree_sitter.Node] = []
         for ch in body.named_children:
             if ch.type == "decorator":
                 pending_decs.append(ch)
+                continue
+            if ch.type in ("method_signature", "abstract_method_signature"):
+                pending_decs = []
+                self._handle_overload_signature(
+                    ch,
+                    start_line=_line_of(ch),
+                    end_line=_end_line_of(ch),
+                    doc_node=ch,
+                    is_exported=False,
+                    kind="method",
+                )
                 continue
             if ch.type == "method_definition":
                 decs = pending_decs + [c for c in ch.children if c.type == "decorator"]
@@ -799,6 +1016,20 @@ class _TsFactExtractor:
             if value_node.type in ("arrow_function", "function_expression") and var_name:
                 self._handle_function(
                     value_node,
+                    name_node=name_node,
+                    start_line=start_line,
+                    end_line=end_line,
+                    doc_node=doc_node,
+                    decorators=[],
+                    is_exported=is_exported,
+                    is_default=is_default,
+                )
+                continue
+
+            hoc_fn = _unwrap_react_hoc(value_node, self.src_bytes) if var_name else None
+            if hoc_fn is not None:
+                self._handle_function(
+                    hoc_fn,
                     name_node=name_node,
                     start_line=start_line,
                     end_line=end_line,
@@ -943,7 +1174,7 @@ class _TsFactExtractor:
                 ContractEndpoint(
                     protocol="http",
                     role="client",
-                    method="ANY",
+                    method=_extract_fetch_method(args, self.src_bytes),
                     path=clean_path,
                     symbol=sym_qn,
                     file=self.file,
@@ -988,6 +1219,7 @@ class _TsFactExtractor:
         if ntype in (
             "function_declaration",
             "generator_function_declaration",
+            "function_signature",
             "class_declaration",
             "abstract_class_declaration",
             "interface_declaration",
@@ -1118,15 +1350,38 @@ class _TsFactExtractor:
 def parse_ts_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     """Parse already-decoded TypeScript/TSX/JS/JSX source text into FileFacts."""
     # Parse .js with TSX grammar so React/CRA files with JSX in .js parse without errors.
-    parser = _TSX_PARSER if posix.endswith((".tsx", ".jsx", ".js")) else _TS_PARSER
-    tree = parser.parse(source.encode("utf-8"))
-    mod_globals = _collect_ts_module_globals(tree.root_node, source.encode("utf-8"))
+    parser = _TSX_PARSER if posix.endswith((".tsx", ".jsx", ".js", ".mjs")) else _TS_PARSER
+    src_bytes = source.encode("utf-8")
+    tree = parser.parse(src_bytes)
+    mod_globals = _collect_ts_module_globals(tree.root_node, src_bytes)
     extractor = _TsFactExtractor(posix, source, lines, module_globals=mod_globals)
     if tree.root_node.has_error:
         msg = f"syntax error in {posix} (partial TS parse)"
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
         extractor.facts.warnings.append(msg)
+        extractor.facts.parse_status = "parse_error_stale"
+        extractor.facts.parse_error = msg
     extractor._visit_node(tree.root_node)
+    extractor._flush_pending_overloads()
+
+    from blastradius.extractors.blind_spots import extract_ts_blind_spots
+    from blastradius.extractors.nextjs_react import extract_nextjs_react
+
+    mod_prefix = module_path_for_file(posix)
+    nj = extract_nextjs_react(tree.root_node, posix, mod_prefix, src_bytes, lines)
+    extractor.facts.is_client_component = nj.is_client_component
+    extractor.facts.is_server_module = nj.is_server_module
+    extractor.facts.app_router_role = nj.app_router_role
+    extractor.facts.jsx_props.extend(nj.jsx_props)
+    extractor.facts.component_props.extend(nj.component_props)
+    extractor.facts.http_client_defs.extend(nj.http_client_defs)
+    extractor.facts.http_client_calls.extend(nj.http_client_calls)
+    extractor.facts.mock_refs.extend(nj.mock_refs)
+    extractor.facts.next_rewrites.extend(nj.next_rewrites)
+    extractor.facts.contract_endpoints.extend(nj.route_endpoints)
+    extractor.facts.blind_spots.extend(
+        extract_ts_blind_spots(tree.root_node, posix, mod_prefix, src_bytes, lines)
+    )
     return extractor.facts
 
 
