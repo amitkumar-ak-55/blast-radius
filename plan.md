@@ -8,11 +8,11 @@ Published as an open-source GitHub repository ([`amitkumar-ak-55/blast-radius`](
 
 ## Current Status Snapshot
 
-- **Current version:** `0.5.0` on `main` (`v0.1.0` and `v0.2.0` tagged and released on GitHub)
-- **Completed:** `v0.1.0` (Python AST indexing + 3 core tools), `v0.2.0` (`tree-sitter` TypeScript/TSX/JS/JSX parser, `tsconfig.json` `baseUrl` + `paths` & barrel `index.ts` resolution, `trace_error` MCP tool, and pinned 8-task TypeScript OSS benchmark), `v0.3.0` Architecture Views (`get_architecture_view`), `v0.4.0` Hidden Contracts & Explainable Risk Scoring (`get_hidden_contracts`, `assess_change_risk`, `_CACHE_VERSION = 4`), and **`v0.5.0` Post-Edit Verification & Risk Calibration** (`verify_edit_impact`, `get_calibration_status`, `.blastradius/calibration.json`, opt-in `calibrated=True`)
-- **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`66 passed, 3 skipped`), `ruff check`, `mypy src` (`12` source files), `evals/run_evals.py` (`6/6` task evals, `14+14` trigger cases), and `scripts/install_check.py --stdio`
-- **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on `f9ae19f` and `6669298` (`ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`); re-verifying on the `v0.5.0` push
-- **Next feature milestone (post-v0.5.0):** **v0.5+ Evaluation & Benchmarks** — multi-file verification benchmark runs (`benchmarks/run.py`) and live `--mode agent` A/B runs once Codex/API quota is available
+- **Current version:** `1.0.0` locally (`v0.1.0` and `v0.2.0` tagged on GitHub; awaiting CI verification on `v1.0.0` branch)
+- **Completed:** `v0.1.0`–`v0.5.0` (Python/TS indexing, architecture views, hidden contracts, risk calibration, post-edit verifier), `v0.6.0` (Pareto reverse traversal, LKG cache, FastAPI/Pydantic), `v0.7.0` (5-tool consolidation, Next.js/React, blind spots, diff containment, optional CLI typecheck), `v0.8.0` (Git co-change, passive `.coverage`/V8/Istanbul coverage, Claude `PreToolUse` hook, portable `blastradius init`/`doctor`/`serve`), and `v1.0.0` (`fullstack_rbac_repo` fixture, `--suite fullstack` & read-only `--mode git-replay` benchmarks)
+- **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`89 passed, 3 skipped`), `ruff check`, `mypy src` (`29` source files), `evals/run_evals.py` (`6/6` task evals, `14+14` trigger cases), and `scripts/install_check.py --stdio`
+- **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on historical `f9ae19f` and `6669298` (`ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`); `v1.0.0` CI run pending branch push
+- **Next step:** push branch to GitHub and verify all 6 Linux/macOS/Windows CI matrix jobs pass on `v1.0.0`
 
 ---
 
@@ -952,12 +952,12 @@ Repository [`amitkumar-ak-55/blast-radius`](https://github.com/amitkumar-ak-55/b
 ### `v0.6.0` — Core Graph Correctness & FastAPI / Pydantic Extraction
 - Replaced naive state-merging reverse BFS in `src/blastradius/graph.py` with Pareto-optimal `(depth, confidence)` traversal tracking exact winning `TraversalRecord` paths, `min_depth`, `best_confidence`, bounded transparent hops (`max_transparent_hops = 6` for `re_export`/`depends_factory`), and cross-stack `api_contract` edges.
 - Added Last-Known-Good (`LKG`) cache preservation in `src/blastradius/cache.py`, `src/blastradius/indexer.py`, `src/blastradius/ts_parser.py`, and `src/blastradius/server.py` (`parse_status="parse_error_stale"` without overwriting valid hashes on syntax errors; surfaced via `stale_files`).
-- Implemented collision-free lexical `<locals>` scope IDs in Python and TS/TSX (`React.memo`/`forwardRef` unwrapping, `<module>.default`, TS overload merging) plus modular `src/blastradius/extractors/fastapi_pydantic.py` and `fastapi_resolver.py` (`APIRouter` prefixes, nested `include_router`, `Depends`/closures, `BaseModel` fields/`from_attributes`).
+- Implemented collision-free lexical `<locals>` scope IDs in Python and TS/TSX (`React.memo`/`forwardRef` unwrapping, `<module>.default`, TS overload merging) plus modular `src/blastradius/extractors/fastapi_pydantic.py`, `fastapi_helpers.py`, and `fastapi_resolver.py`. Multi-level nested router chains (`app -> /api -> /b -> /c`), inherited router-level `dependencies=[Depends(...)]`, cross-module factory closures (`deps.require_role.<locals>.checker`), and dynamic unresolvable factory warnings (`unresolved_depends_factory` blind spot + `name-match-only` fallback) are **completed in v1.0.0** and covered in `tests/test_v06_graph_and_fastapi.py`.
 
 ### `v0.7.0` — Next.js / React, Blind Spots, Diff Containment & 5-Tool Consolidation
 - Consolidated 9 MCP tools into 5 (`get_blast_radius`, `get_symbol_context`, `verify_edit_impact`, `trace_error`, `get_architecture_view`), reducing schema overhead by `-27.35%` (`3,663 chars` / `964` est. tokens vs. `5,040 chars` / `1,327` est. tokens).
-- Added `src/blastradius/extractors/nextjs_react.py`, `nextjs_resolver.py`, and `blind_spots.py` (App Router layouts/middleware/routes, `"use client"` -> server-only boundary violations, `Component#prop` JSX edges, `axios.create` baseURL + monorepo `tsconfig.json` resolution, `next.config.*` rewrites, `jest.mock`/`vi.mock`, dynamic `getattr`/`import()`/`any`/spread blind spots).
-- Added change-type depth routing, AST `edit_scope`, 2-tier token-packed hubs (`max_tokens=3500`), per-PID pre-edit session snapshots, `verify_checks.py` diff containment + AST-diff change reconciliation + optional `basedpyright`/`pyright`/`tsc` runner, and `view="calibration"`.
+- Added `src/blastradius/extractors/nextjs_react.py`, `nextjs_helpers.py`, `nextjs_resolver.py`, and `blind_spots.py` (App Router layouts/middleware/routes, `"use client"` -> server-only boundary violations, `Component#prop` JSX edges, `axios.create` baseURL + monorepo `tsconfig.json` resolution, `next.config.*` rewrites, `jest.mock`/`vi.mock`, dynamic `getattr`/`import()`/`any`/spread/unresolved-`Depends` blind spots).
+- Added change-type depth routing, AST `edit_scope`, 2-tier token-packed hubs (`max_tokens=3500`), per-PID pre-edit session snapshots, `verify_checks.py` + `verify_typecheck.py` diff containment + AST-diff change reconciliation + optional `basedpyright`/`pyright`/`tsc` runner, and `view="calibration"`.
 
 ### `v0.8.0` — Git Co-Change, Passive Coverage, Hook Guard & Zero-Friction CLI
 - Added time-decayed code-only Git co-change mining (`src/blastradius/git_cochange.py`) with bulk commit (`>25` files) and decay thresholds (`co_occurrences >= 3`, `P(B|A) >= 0.55`).
