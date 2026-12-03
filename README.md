@@ -70,9 +70,9 @@ blastradius doctor --repo .
 blastradius serve
 ```
 
-By default, `blastradius init` writes the portable `"command": "blastradius"` into `.mcp.json` and `.cursor/mcp.json` so configs stay shareable across machines and CI. If `blastradius` is not currently on `PATH`, `init` still writes the portable config and prints a `stderr` reminder to run `pipx ensurepath` (and restart your shell) or pass `--absolute-path` for a local machine-specific path.
+By default, `blastradius init` writes the portable `"command": "blastradius"` into `.mcp.json` and `.cursor/mcp.json` so configs stay shareable across machines and CI. If `blastradius` is not currently on `PATH`, `init` still writes the portable config and prints a `stderr` reminder to run `pipx ensurepath` (and restart your shell) or pass `--absolute-path` for a local machine-specific path. For `.claude/settings.json`, `init` selects a portable Python interpreter name (`python3` then `python` on POSIX; `python` then `py` on Windows; falling back to `python3`/`python` with a `stderr` warning if none is on `PATH`), and only writes an absolute interpreter path when `--absolute-path` is passed.
 
-The `pre_edit_guard.py` hook installed by `init` evaluates in under a millisecond in-process. Each CLI invocation also pays Python interpreter startup (~80 ms measured on Windows), so end-to-end hook latency is dominated by interpreter startup, not the guard logic itself.
+The `pre_edit_guard.py` hook installed by `init` evaluates in under a millisecond in-process and always fails open (`exit 0`) once Python launches it. Note that if the configured interpreter name cannot be found on `PATH` (`exit 127` / Windows `9009`), that failure occurs before the script starts and cannot be caught inside `pre_edit_guard.py` (Claude Code reports non-`2` exits as non-blocking hook errors so edits still proceed). Each CLI invocation also pays Python interpreter startup (~80 ms measured on Windows), so end-to-end hook latency is dominated by interpreter startup, not the guard logic itself.
 
 Or use `.mcp.json` (included in this repository):
 

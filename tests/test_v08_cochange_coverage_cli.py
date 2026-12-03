@@ -443,6 +443,155 @@ def test_cli_init_portable_default_and_absolute_path_modes(
         assert capsys.readouterr().out == ""
 
 
+def _read_hook_commands(settings_path: Path) -> list[str]:
+    data = json.loads(settings_path.read_text(encoding="utf-8"))
+    cmds: list[str] = []
+    for entry in data.get("hooks", {}).get("PreToolUse", []):
+        for hook in entry.get("hooks", []):
+            cmd = str(hook.get("command", ""))
+            if "pre_edit_guard.py" in cmd:
+                cmds.append(cmd)
+    return cmds
+
+
+def test_cli_init_portable_hook_interpreter_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Hook command prefers platform-appropriate portable interpreter and updates cleanly."""
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "hook-port"\n', encoding="utf-8")
+    settings_path = tmp_path / ".claude" / "settings.json"
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    # Seed an unrelated PreToolUse hook to verify we preserve user hooks cleanly.
+    settings_path.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "hooks": [{"command": "echo keep-me", "type": "command"}],
+                            "matcher": "Bash",
+                        }
+                    ]
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def _run_init(*extra: str) -> tuple[dict[str, object], str]:
+        assert (
+            cli.main(["init", "--client", "claude", "--repo", str(tmp_path), *extra, "--json"])
+            == 0
+        )
+        cap = capsys.readouterr()
+        return json.loads(cap.out), cap.err
+
+    # 1. POSIX with python3 and python -> selects portable "python3"
+    monkeypatch.setattr("blastradius.cli.sys.platform", "linux")
+    monkeypatch.setattr(
+        "blastradius.cli.shutil.which",
+        lambda name: {"python3": "/usr/bin/python3", "python": "/usr/bin/python"}.get(name),
+    )
+    out1, _ = _run_init()
+    assert ".claude/settings.json" in out1["updated_files"]  # type: ignore[operator]
+    assert _read_hook_commands(settings_path) == ["python3 .blastradius/hooks/pre_edit_guard.py"]
+
+    # Idempotent second run
+    out1_b, _ = _run_init()
+    assert out1_b["updated_files"] == []
+
+    # 2. POSIX with only python -> replaces existing hook cleanly with "python" (no duplicates)
+    monkeypatch.setattr(
+        "blastradius.cli.shutil.which",
+        lambda name: {"python": "/usr/bin/python"}.get(name),
+    )
+    out2, _ = _run_init()
+    assert ".claude/settings.json" in out2["updated_files"]  # type: ignore[operator]
+    assert _read_hook_commands(settings_path) == ["python .blastradius/hooks/pre_edit_guard.py"]
+
+    # 3. Windows with python and py -> selects portable "python"
+    monkeypatch.setattr("blastradius.cli.sys.platform", "win32")
+    monkeypatch.setattr(
+        "blastradius.cli.shutil.which",
+        lambda name: {
+            "python": r"C:\Tools\Python312\python.exe",
+            "py": r"C:\Windows\py.exe",
+        }.get(name),
+    )
+    out3, _ = _run_init()
+    assert out3["updated_files"] == []  # already "python .blastradius/hooks/pre_edit_guard.py"
+
+    # 4. Windows with only py -> updates cleanly to "py" without duplicating
+    monkeypatch.setattr(
+        "blastradius.cli.shutil.which",
+        lambda name: {"py": r"C:\Windows\py.exe"}.get(name),
+    )
+    out4, _ = _run_init()
+    assert ".claude/settings.json" in out4["updated_files"]  # type: ignore[operator]
+    assert _read_hook_commands(settings_path) == ["py .blastradius/hooks/pre_edit_guard.py"]
+
+    # 5. None found -> portable default ("python3" POSIX, "python" Windows) + stderr warning
+    monkeypatch.setattr("blastradius.cli.shutil.which", lambda _name: None)
+    monkeypatch.setattr("blastradius.cli.sys.platform", "darwin")
+    out5_posix, err5_posix = _run_init()
+    assert "no Python interpreter (python3/python) found on PATH" in err5_posix
+    assert ".claude/settings.json" in out5_posix["updated_files"]  # type: ignore[operator]
+    assert _read_hook_commands(settings_path) == ["python3 .blastradius/hooks/pre_edit_guard.py"]
+
+    monkeypatch.setattr("blastradius.cli.sys.platform", "win32")
+    out5_win, err5_win = _run_init()
+    assert "no Python interpreter (python/py) found on PATH" in err5_win
+    assert ".claude/settings.json" in out5_win["updated_files"]  # type: ignore[operator]
+    assert _read_hook_commands(settings_path) == ["python .blastradius/hooks/pre_edit_guard.py"]
+    out5_win_b, _ = _run_init()
+    assert out5_win_b["updated_files"] == []
+
+    # 6. --absolute-path is the only path writing an absolute interpreter (quotes spaces cleanly)
+    monkeypatch.setattr("blastradius.cli.sys.platform", "linux")
+    monkeypatch.setattr(
+        "blastradius.cli.shutil.which",
+        lambda name: {
+            "python3": "/opt/python312/bin/python3",
+            "blastradius": "/opt/bin/blastradius",
+        }.get(name),
+    )
+    out6, err6 = _run_init("--absolute-path")
+    assert "absolute interpreter path" in err6
+    assert ".claude/settings.json" in out6["updated_files"]  # type: ignore[operator]
+    assert _read_hook_commands(settings_path) == [
+        "/opt/python312/bin/python3 .blastradius/hooks/pre_edit_guard.py"
+    ]
+    out6_b, _ = _run_init("--absolute-path")
+    assert out6_b["updated_files"] == []
+
+    monkeypatch.setattr("blastradius.cli.sys.platform", "win32")
+    monkeypatch.setattr(
+        "blastradius.cli.shutil.which",
+        lambda name: {
+            "python": r"C:\Program Files\Python312\python.exe",
+            "blastradius": r"C:\Program Files\blastradius\blastradius.exe",
+        }.get(name),
+    )
+    out7, _ = _run_init("--absolute-path")
+    assert ".claude/settings.json" in out7["updated_files"]  # type: ignore[operator]
+    assert _read_hook_commands(settings_path) == [
+        '"C:\\Program Files\\Python312\\python.exe" .blastradius/hooks/pre_edit_guard.py'
+    ]
+
+    # Unrelated user hook was preserved throughout all transitions
+    raw_entries = json.loads(settings_path.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    assert len(raw_entries) == 2
+    assert any(
+        h.get("command") == "echo keep-me"
+        for entry in raw_entries
+        for h in entry.get("hooks", [])
+    )
+
+
 def test_claude_pre_edit_hook_behavior_and_speed(tmp_path: Path) -> None:
     """Hook uses stdlib only, runs fast (<15ms eval), fails open, and nudges unqueried edits."""
     # Verify AST imports of claude_pre_edit.py are stdlib-only

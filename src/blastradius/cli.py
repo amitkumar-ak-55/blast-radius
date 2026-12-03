@@ -17,7 +17,8 @@ from blastradius.hooks import claude_pre_edit
 
 _MARKER_START = "<!-- BLASTRADIUS:START -->"
 _MARKER_END = "<!-- BLASTRADIUS:END -->"
-_HOOK_CMD = "python .blastradius/hooks/pre_edit_guard.py"
+_HOOK_SCRIPT_REL = ".blastradius/hooks/pre_edit_guard.py"
+_HOOK_CMD = f"python {_HOOK_SCRIPT_REL}"
 
 _CLAUDE_SECTION = f"""{_MARKER_START}
 ## BlastRadius Dependency Safety
@@ -107,7 +108,50 @@ def _upsert_mcp_config(config_path: Path, *, command: str = "blastradius") -> bo
     return False
 
 
-def _upsert_claude_settings(settings_path: Path) -> bool:
+def _resolve_hook_command(*, absolute_path: bool) -> tuple[str, list[str]]:
+    """Return (command, stderr_warnings) for ``.claude/settings.json`` PreToolUse hook."""
+    warnings: list[str] = []
+    is_windows = sys.platform.startswith("win")
+    candidates = ("python", "py") if is_windows else ("python3", "python")
+    default_interp = "python" if is_windows else "python3"
+
+    matched_name: str | None = None
+    matched_path: str | None = None
+    for cand in candidates:
+        hit = shutil.which(cand)
+        if hit is not None:
+            matched_name = cand
+            matched_path = hit
+            break
+
+    if not absolute_path:
+        if matched_name is not None:
+            return f"{matched_name} {_HOOK_SCRIPT_REL}", warnings
+        warnings.append(
+            f"[blastradius] warning: no Python interpreter ({'/'.join(candidates)}) "
+            f"found on PATH; wrote portable '{default_interp}' for PreToolUse hook."
+        )
+        return f"{default_interp} {_HOOK_SCRIPT_REL}", warnings
+
+    resolved_interp = matched_path or sys.executable
+    if resolved_interp:
+        interp_token = f'"{resolved_interp}"' if " " in resolved_interp else resolved_interp
+        warnings.append(
+            "[blastradius] note: wrote machine-specific absolute interpreter path to "
+            ".claude/settings.json; do not commit generated .claude/settings.json."
+        )
+        return f"{interp_token} {_HOOK_SCRIPT_REL}", warnings
+
+    warnings.append(
+        "[blastradius] warning: could not locate Python interpreter for "
+        f"--absolute-path; wrote portable '{default_interp}' for PreToolUse hook."
+    )
+    return f"{default_interp} {_HOOK_SCRIPT_REL}", warnings
+
+
+def _upsert_claude_settings(
+    settings_path: Path, *, hook_command: str = _HOOK_CMD
+) -> bool:
     """Idempotently register the BlastRadius PreToolUse hook in ``.claude/settings.json``."""
     data = _read_json_object(settings_path)
     hooks = data.setdefault("hooks", {})
@@ -118,7 +162,7 @@ def _upsert_claude_settings(settings_path: Path) -> bool:
         raise ValueError(f"Invalid hooks.PreToolUse list in {settings_path}")
 
     desired_entry = {
-        "hooks": [{"command": _HOOK_CMD, "type": "command"}],
+        "hooks": [{"command": hook_command, "type": "command"}],
         "matcher": "Edit|Write|MultiEdit|Bash",
     }
     filtered = [
@@ -196,11 +240,15 @@ def run_init(
 
     _ensure_cache_dir(repo_root)
     if "claude" in clients:
+        hook_cmd, hook_notes = _resolve_hook_command(absolute_path=absolute_path)
+        stderr_notes.extend(hook_notes)
         if _install_hook_script(repo_root):
             updated_files.append(".blastradius/hooks/pre_edit_guard.py")
         if _upsert_mcp_config(repo_root / ".mcp.json", command=mcp_cmd):
             updated_files.append(".mcp.json")
-        if _upsert_claude_settings(repo_root / ".claude" / "settings.json"):
+        if _upsert_claude_settings(
+            repo_root / ".claude" / "settings.json", hook_command=hook_cmd
+        ):
             updated_files.append(".claude/settings.json")
         if _upsert_claude_md(repo_root / "CLAUDE.md"):
             updated_files.append("CLAUDE.md")
