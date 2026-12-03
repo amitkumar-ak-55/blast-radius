@@ -57,8 +57,11 @@ pip install -e .
 Initialize `.mcp.json`, Claude Code hooks/`CLAUDE.md`, or Cursor rules idempotently:
 
 ```bash
-# Configure Claude Code and Cursor in the target repository
+# Configure Claude Code and Cursor in the target repository (writes portable command: "blastradius")
 blastradius init --client all --repo .
+
+# Optional local-only override when launching without PATH (do not commit generated MCP configs)
+blastradius init --client all --repo . --absolute-path
 
 # Inspect environment dependencies, external typecheckers, and cache state
 blastradius doctor --repo .
@@ -66,6 +69,8 @@ blastradius doctor --repo .
 # Run the MCP stdio server (same as `blastradius` with no arguments)
 blastradius serve
 ```
+
+By default, `blastradius init` writes the portable `"command": "blastradius"` into `.mcp.json` and `.cursor/mcp.json` so configs stay shareable across machines and CI. If `blastradius` is not currently on `PATH`, `init` still writes the portable config and prints a `stderr` reminder to run `pipx ensurepath` (and restart your shell) or pass `--absolute-path` for a local machine-specific path.
 
 The `pre_edit_guard.py` hook installed by `init` evaluates in under a millisecond in-process. Each CLI invocation also pays Python interpreter startup (~80 ms measured on Windows), so end-to-end hook latency is dominated by interpreter startup, not the guard logic itself.
 

@@ -377,6 +377,72 @@ def test_cli_init_idempotency_and_doctor(
         assert captured.out == ""
 
 
+def test_cli_init_portable_default_and_absolute_path_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Default init stays portable; --absolute-path opts in; mode switching is duplicate-free."""
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "portable"\n', encoding="utf-8")
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"other": {"command": "echo"}}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    abs_bin = str((tmp_path / "opt" / "bin" / "blastradius").resolve())
+    # 1. Default init writes "blastradius" even when shutil.which returns an absolute path
+    monkeypatch.setattr("blastradius.cli.shutil.which", lambda _name: abs_bin)
+    assert cli.main(["init", "--client", "all", "--repo", str(tmp_path), "--json"]) == 0
+    _ = capsys.readouterr()
+    for cfg in (tmp_path / ".mcp.json", tmp_path / ".cursor" / "mcp.json"):
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+        assert data["mcpServers"]["blastradius"] == {"args": ["serve"], "command": "blastradius"}
+
+    # 2. Switching to --absolute-path writes resolved path, warns on stderr, and is idempotent
+    assert (
+        cli.main(
+            ["init", "--client", "all", "--repo", str(tmp_path), "--absolute-path", "--json"]
+        )
+        == 0
+    )
+    cap_abs1 = capsys.readouterr()
+    assert "machine-specific absolute path" in cap_abs1.err
+    assert ".mcp.json" in json.loads(cap_abs1.out)["updated_files"]
+    for cfg in (tmp_path / ".mcp.json", tmp_path / ".cursor" / "mcp.json"):
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+        assert data["mcpServers"]["blastradius"] == {"args": ["serve"], "command": abs_bin}
+
+    assert (
+        cli.main(
+            ["init", "--client", "all", "--repo", str(tmp_path), "--absolute-path", "--json"]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["updated_files"] == []
+
+    # 3. Switching back to default replaces without duplicating, and None emits PATH warning
+    monkeypatch.setattr("blastradius.cli.shutil.which", lambda _name: None)
+    assert cli.main(["init", "--client", "all", "--repo", str(tmp_path), "--json"]) == 0
+    cap_port = capsys.readouterr()
+    assert "pipx ensurepath" in cap_port.err
+    assert ".mcp.json" in json.loads(cap_port.out)["updated_files"]
+    mcp_after = json.loads((tmp_path / ".mcp.json").read_text(encoding="utf-8"))
+    assert sorted(mcp_after["mcpServers"].keys()) == ["blastradius", "other"]
+    assert mcp_after["mcpServers"]["blastradius"]["command"] == "blastradius"
+    assert (
+        json.loads((tmp_path / ".cursor" / "mcp.json").read_text(encoding="utf-8"))["mcpServers"][
+            "blastradius"
+        ]["command"]
+        == "blastradius"
+    )
+
+    # 4. Serve path writes zero bytes to stdout regardless of init mode
+    with patch("blastradius.server.main") as mocked_serve:
+        assert cli.main(["serve"]) == 0
+        mocked_serve.assert_called_once_with()
+        assert capsys.readouterr().out == ""
+
+
 def test_claude_pre_edit_hook_behavior_and_speed(tmp_path: Path) -> None:
     """Hook uses stdlib only, runs fast (<15ms eval), fails open, and nudges unqueried edits."""
     # Verify AST imports of claude_pre_edit.py are stdlib-only

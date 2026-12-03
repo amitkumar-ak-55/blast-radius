@@ -52,16 +52,47 @@ def _read_json_object(path: Path) -> dict[str, Any]:
     return raw
 
 
-def _upsert_mcp_config(config_path: Path) -> bool:
+def _resolve_mcp_command(*, absolute_path: bool) -> tuple[str, list[str]]:
+    """Return (command, stderr_warnings) for .mcp.json and .cursor/mcp.json entries."""
+    warnings: list[str] = []
+    which_hit = shutil.which("blastradius")
+    if not absolute_path:
+        if which_hit is None:
+            warnings.append(
+                "[blastradius] warning: 'blastradius' is not on PATH; run "
+                "'pipx ensurepath' and restart your shell (or use --absolute-path)."
+            )
+        return "blastradius", warnings
+
+    resolved = which_hit
+    if resolved is None:
+        exe_dir = Path(sys.executable).resolve().parent
+        for cand_name in ("blastradius.exe", "blastradius"):
+            cand_path = exe_dir / cand_name
+            if cand_path.is_file():
+                resolved = str(cand_path)
+                break
+    if resolved is not None:
+        warnings.append(
+            "[blastradius] note: wrote machine-specific absolute path to MCP config; "
+            "do not commit generated .mcp.json or .cursor/mcp.json."
+        )
+        return resolved, warnings
+
+    warnings.append(
+        "[blastradius] warning: could not locate 'blastradius' executable for "
+        "--absolute-path; wrote portable 'blastradius'."
+    )
+    return "blastradius", warnings
+
+
+def _upsert_mcp_config(config_path: Path, *, command: str = "blastradius") -> bool:
     """Idempotently add or update the ``blastradius`` entry in an MCP JSON config."""
     data = _read_json_object(config_path)
     servers = data.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
         raise ValueError(f"Invalid mcpServers object in {config_path}")
-    # Resolve the blastradius console script to an absolute path when discoverable
-    # so the generated MCP config works from a clean shell without relying on PATH.
-    blastradius_cmd = shutil.which("blastradius") or "blastradius"
-    desired = {"args": ["serve"], "command": blastradius_cmd}
+    desired = {"args": ["serve"], "command": command}
     changed = servers.get("blastradius") != desired
     servers["blastradius"] = desired
     formatted = json.dumps(data, indent=2, sort_keys=True) + "\n"
@@ -150,18 +181,24 @@ def _install_hook_script(repo_root: Path) -> bool:
     return True
 
 
-def run_init(repo_root: Path, *, client: str = "all") -> dict[str, Any]:
+def run_init(
+    repo_root: Path,
+    *,
+    client: str = "all",
+    absolute_path: bool = False,
+) -> dict[str, Any]:
     """Configure Claude Code and/or Cursor integration idempotently inside ``repo_root``."""
     if not repo_root.is_dir():
         raise ValueError(f"repo_path is not a directory: {repo_root}")
     clients = ["claude", "cursor"] if client == "all" else [client]
     updated_files: list[str] = []
+    mcp_cmd, stderr_notes = _resolve_mcp_command(absolute_path=absolute_path)
 
     _ensure_cache_dir(repo_root)
     if "claude" in clients:
         if _install_hook_script(repo_root):
             updated_files.append(".blastradius/hooks/pre_edit_guard.py")
-        if _upsert_mcp_config(repo_root / ".mcp.json"):
+        if _upsert_mcp_config(repo_root / ".mcp.json", command=mcp_cmd):
             updated_files.append(".mcp.json")
         if _upsert_claude_settings(repo_root / ".claude" / "settings.json"):
             updated_files.append(".claude/settings.json")
@@ -169,13 +206,16 @@ def run_init(repo_root: Path, *, client: str = "all") -> dict[str, Any]:
             updated_files.append("CLAUDE.md")
 
     if "cursor" in clients:
-        if _upsert_mcp_config(repo_root / ".cursor" / "mcp.json"):
+        if _upsert_mcp_config(repo_root / ".cursor" / "mcp.json", command=mcp_cmd):
             updated_files.append(".cursor/mcp.json")
         rule_path = repo_root / ".cursor" / "rules" / "blastradius.mdc"
         if not rule_path.is_file() or rule_path.read_text(encoding="utf-8") != _CURSOR_RULE:
             rule_path.parent.mkdir(parents=True, exist_ok=True)
             _atomic_write_text(rule_path, _CURSOR_RULE)
             updated_files.append(".cursor/rules/blastradius.mdc")
+
+    for note in stderr_notes:
+        print(note, file=sys.stderr)
 
     return {
         "client": client,
@@ -254,6 +294,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Target agent client config to generate.",
     )
     p_init.add_argument("--repo", default=None, help="Repository root path (default: cwd).")
+    p_init.add_argument(
+        "--absolute-path",
+        action="store_true",
+        help="Write resolved executable path into MCP config instead of portable 'blastradius'.",
+    )
     p_init.add_argument("--json", action="store_true", help="Emit JSON summary.")
 
     p_doc = subparsers.add_parser("doctor", help="Check runtime dependencies, tools, and cache.")
@@ -270,7 +315,9 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = _resolve_cli_repo(getattr(args, "repo", None))
     if args.command == "init":
         try:
-            res = run_init(repo_root, client=args.client)
+            res = run_init(
+                repo_root, client=args.client, absolute_path=bool(args.absolute_path)
+            )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
