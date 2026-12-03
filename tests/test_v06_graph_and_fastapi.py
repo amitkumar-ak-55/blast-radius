@@ -586,3 +586,104 @@ def test_plain_depends_and_two_hop_calls_not_flattened_by_closure_rule(tmp_path:
     assert rev["deps.helper_step"].depth == 1
     assert rev["routes.two_hop_caller"].depth == 2
     assert rev["routes.two_hop_caller"].confidence == "via-import"
+
+
+def test_factory_fallback_does_not_link_unrelated_same_named_or_external(
+    tmp_path: Path,
+) -> None:
+    """Resolved or externally-imported factories never link unrelated same-named functions."""
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='iso'\n", encoding="utf-8")
+    (tmp_path / "app_pkg").mkdir()
+    (tmp_path / "app_pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app_pkg" / "deps.py").write_text(
+        "def require_role(role: str):\n"
+        "    def checker() -> str:\n"
+        "        return role\n"
+        "    return checker\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app_pkg" / "unrelated.py").write_text(
+        "def require_role(role: str):\n"
+        "    def other_checker() -> str:\n"
+        "        return role\n"
+        "    return other_checker\n\n"
+        "def custom_guard(scope: str):\n"
+        "    def guard() -> str:\n"
+        "        return scope\n"
+        "    return guard\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app_pkg" / "routes.py").write_text(
+        "from fastapi import APIRouter, Depends\n"
+        "from third_party_auth import custom_guard\n"
+        "from app_pkg.deps import require_role\n\n"
+        "router = APIRouter()\n\n"
+        "@router.get('/ok')\n"
+        "def protected(u: str = Depends(require_role('admin'))):\n"
+        "    return {'u': u}\n\n"
+        "@router.get('/ext')\n"
+        "def external_protected(u: str = Depends(custom_guard('read'))):\n"
+        "    return {'u': u}\n",
+        encoding="utf-8",
+    )
+
+    _graph_cache.clear()
+    facts = index_repo(tmp_path)
+    res = resolve_references(facts, tmp_path)
+    dep_targets = {
+        (e.source_name, e.target_name)
+        for e in res.edges
+        if e.edge_type == "depends_inject"
+    }
+    expected_edge = (
+        "app_pkg.routes.protected",
+        "app_pkg.deps.require_role.<locals>.checker",
+    )
+    assert expected_edge in dep_targets
+    assert all("unrelated" not in tgt for _, tgt in dep_targets)
+
+    unrel_blast = run_get_blast_radius("app_pkg/unrelated.py", 1, repo_path=str(tmp_path))
+    assert all(a["file"] != "app_pkg/routes.py" for a in unrel_blast["affected"])
+    guard_blast = run_get_blast_radius("app_pkg/unrelated.py", 6, repo_path=str(tmp_path))
+    assert all(a["file"] != "app_pkg/routes.py" for a in guard_blast["affected"])
+
+
+def test_blind_spot_traversal_skips_plain_static_depends_and_is_scoped(
+    tmp_path: Path,
+) -> None:
+    """Widened AST traversal skips static defaults, decorators, and scoped dynamic names."""
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='clean-bs'\n", encoding="utf-8")
+    (tmp_path / "mod.py").write_text(
+        "def static_factory(role: str):\n"
+        "    def inner() -> str:\n        return role\n"
+        "    return inner\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import importlib\n"
+        "from typing import Annotated\n"
+        "from fastapi import APIRouter, Depends\n"
+        "import mod\n\n"
+        "router = APIRouter()\n"
+        "kwargs: dict[str, str] = {}\n\n"
+        "def get_current_user() -> str:\n    return 'u-1'\n\n"
+        "def require_role(role: str):\n"
+        "    def checker() -> str:\n        return role\n"
+        "    return checker\n\n"
+        "def dynamic_loader() -> object:\n"
+        "    mod = importlib.import_module('json')\n"
+        "    return mod\n\n"
+        "@router.get('/clean', tags=['auth'])\n"
+        "def clean_endpoint(\n"
+        "    user: Annotated[str, Depends(get_current_user)],\n"
+        "    guarded: str = Depends(require_role('admin')),\n"
+        "    scoped_ok: str = Depends(mod.static_factory('admin')),\n"
+        ") -> dict[str, str]:\n"
+        "    return {'user': user, 'guarded': guarded, 'scoped_ok': scoped_ok}\n",
+        encoding="utf-8",
+    )
+
+    _graph_cache.clear()
+    # Line 22 is inside clean_endpoint (21 is decorator, 22 is def)
+    clean_blast = run_get_blast_radius("app.py", 22, repo_path=str(tmp_path))
+    assert clean_blast["blind_spots"] == []

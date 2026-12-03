@@ -202,7 +202,16 @@ def resolve_fastapi_pydantic(
             )
 
     bare_defs_index: dict[str, list[tuple[str, str]]] = {}
+    external_imported_roots: dict[str, set[str]] = {}
     for posix_file, facts in sorted(file_facts.items()):
+        f_imports = import_map.get(posix_file, {})
+        ext_roots: set[str] = set()
+        for imp in facts.imports:
+            for orig, alias in imp.names:
+                local = alias or (orig if imp.is_from else orig.split(".", 1)[0])
+                if local not in f_imports:
+                    ext_roots.add(local)
+        external_imported_roots[posix_file] = ext_roots
         for defn in facts.definitions:
             if defn.kind in ("function", "method", "class"):
                 bare_defs_index.setdefault(defn.name, []).append((defn.qualified_name, posix_file))
@@ -215,7 +224,11 @@ def resolve_fastapi_pydantic(
     ) -> None:
         resolved = resolve_symbol(dep.target_expr, dep_origin_file)
         if resolved is None:
-            if dep.is_factory_call:
+            root_ident = dep.target_expr.split(".", 1)[0]
+            if (
+                dep.is_factory_call
+                and root_ident not in external_imported_roots.get(dep_origin_file, ())
+            ):
                 bare = dep.target_expr.rsplit(".", 1)[-1]
                 for cand_qn, cand_file in bare_defs_index.get(bare, ()):
                     if cand_qn in factory_returns_map:

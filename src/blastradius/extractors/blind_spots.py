@@ -67,8 +67,17 @@ class _PyBlindSpotVisitor(ast.NodeVisitor):
         self._scope_stack: list[str] = []
         self._kind_stack: list[str] = []
         self._kwarg_names_stack: list[str | None] = [None]
-        self._dynamic_names: set[str] = set()
+        self._dynamic_scopes: list[set[str]] = [set()]
+        self._shadowed_scopes: list[set[str]] = [set()]
         self.spots: list[BlindSpot] = []
+
+    def _is_dynamic_root(self, name: str) -> bool:
+        for i in range(len(self._dynamic_scopes) - 1, -1, -1):
+            if name in self._dynamic_scopes[i]:
+                return True
+            if name in self._shadowed_scopes[i]:
+                return False
+        return False
 
     @property
     def _enclosing_symbol(self) -> str:
@@ -95,8 +104,12 @@ class _PyBlindSpotVisitor(ast.NodeVisitor):
         self._scope_stack.append(node.name)
         self._kind_stack.append("class")
         self._kwarg_names_stack.append(None)
+        self._dynamic_scopes.append(set())
+        self._shadowed_scopes.append(set())
         for stmt in node.body:
             self.visit(stmt)
+        self._shadowed_scopes.pop()
+        self._dynamic_scopes.pop()
         self._kwarg_names_stack.pop()
         self._kind_stack.pop()
         self._scope_stack.pop()
@@ -117,8 +130,18 @@ class _PyBlindSpotVisitor(ast.NodeVisitor):
             self._scope_stack.append("<locals>")
         self._scope_stack.append(node.name)
         self._kind_stack.append(kind)
+        param_names = {
+            a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+        }
+        if node.args.vararg is not None:
+            param_names.add(node.args.vararg.arg)
+        if node.args.kwarg is not None:
+            param_names.add(node.args.kwarg.arg)
         kwarg_name = node.args.kwarg.arg if node.args.kwarg else None
-        self._kwarg_names_stack.append(kwarg_name)
+        # Visit decorators/annotations/defaults with kwarg=None so module vars aren't **kwargs.
+        self._kwarg_names_stack.append(None)
+        self._dynamic_scopes.append(set())
+        self._shadowed_scopes.append(set())
         for dec in node.decorator_list:
             self.visit(dec)
         for arg_node in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
@@ -127,8 +150,12 @@ class _PyBlindSpotVisitor(ast.NodeVisitor):
         for default_expr in (*node.args.defaults, *node.args.kw_defaults):
             if default_expr is not None:
                 self.visit(default_expr)
+        self._kwarg_names_stack[-1] = kwarg_name
+        self._shadowed_scopes[-1].update(param_names)
         for stmt in node.body:
             self.visit(stmt)
+        self._shadowed_scopes.pop()
+        self._dynamic_scopes.pop()
         self._kwarg_names_stack.pop()
         self._kind_stack.pop()
         self._scope_stack.pop()
@@ -137,16 +164,22 @@ class _PyBlindSpotVisitor(ast.NodeVisitor):
 
     def visit_Assign(self, node: ast.Assign) -> None:
         val = node.value
+        is_dynamic_assign = False
         if isinstance(val, ast.Call):
             callee = _py_expr_name(val.func) or ""
             short = callee.rsplit(".", 1)[-1]
-            if callee in ("importlib.import_module", "import_module") or short in (
-                "__import__",
-                "getattr",
-            ):
-                for tgt in node.targets:
-                    if isinstance(tgt, ast.Name):
-                        self._dynamic_names.add(tgt.id)
+            is_dynamic_assign = callee in (
+                "importlib.import_module",
+                "import_module",
+            ) or short in ("__import__", "getattr")
+        for tgt in node.targets:
+            if isinstance(tgt, ast.Name):
+                if is_dynamic_assign:
+                    self._dynamic_scopes[-1].add(tgt.id)
+                    self._shadowed_scopes[-1].discard(tgt.id)
+                else:
+                    self._dynamic_scopes[-1].discard(tgt.id)
+                    self._shadowed_scopes[-1].add(tgt.id)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -167,7 +200,7 @@ class _PyBlindSpotVisitor(ast.NodeVisitor):
             if isinstance(dep_arg, ast.Call):
                 dep_name = _py_expr_name(dep_arg.func)
                 root_name = dep_name.split(".", 1)[0] if dep_name else ""
-                if dep_name is None or root_name in self._dynamic_names:
+                if dep_name is None or (root_name and self._is_dynamic_root(root_name)):
                     self._add_spot(node.lineno, "unresolved_depends_factory", "medium")
 
         # **kwargs pass-through inside function accepting **kwargs
