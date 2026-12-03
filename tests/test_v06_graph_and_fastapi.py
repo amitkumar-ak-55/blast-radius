@@ -450,20 +450,22 @@ def test_cross_module_closure_factory_and_unresolved_dynamic_negative_case(
     assert by_fn["admin_leaf"]["confidence"] == "direct"
     assert by_fn["dynamic_leaf"]["confidence"] == "name-match-only"
 
-    # Dependency inside checker (get_current_user) reaches checker (depth 1) & admin_leaf (depth 2)
+    # Dependency inside checker (get_current_user) hits checker AND protected admin_leaf at depth 1
     user_deps = {
         a.qualified_name: a
         for a in graph.get_reverse_dependencies("app_pkg.deps.get_current_user")
     }
     assert user_deps["app_pkg.deps.require_role.<locals>.checker"].depth == 1
-    assert user_deps["app_pkg.routes.admin_leaf"].depth == 2
-    assert user_deps["app_pkg.routes.admin_leaf"].confidence == "via-import"
+    assert user_deps["app_pkg.deps.require_role.<locals>.checker"].confidence == "direct"
+    assert user_deps["app_pkg.routes.admin_leaf"].depth == 1
+    assert user_deps["app_pkg.routes.admin_leaf"].best_depth == 1
+    assert user_deps["app_pkg.routes.admin_leaf"].confidence == "direct"
 
     user_blast = run_get_blast_radius("app_pkg/deps.py", 1, repo_path=str(tmp_path))
     by_user_fn = {(a["file"], a["function"]): a for a in user_blast["affected"]}
     checker_hit = by_user_fn[("app_pkg/deps.py", "require_role.<locals>.checker")]
     assert checker_hit["confidence"] == "direct"
-    assert by_user_fn[("app_pkg/routes.py", "admin_leaf")]["confidence"] == "via-import"
+    assert by_user_fn[("app_pkg/routes.py", "admin_leaf")]["confidence"] == "direct"
 
     # Negative case: dynamic factory sites surface explicit blind spots instead of silent drops
     dyn_blast = run_get_blast_radius("app_pkg/routes.py", 14, repo_path=str(tmp_path))
@@ -473,3 +475,114 @@ def test_cross_module_closure_factory_and_unresolved_dynamic_negative_case(
 
     sub_blast = run_get_blast_radius("app_pkg/routes.py", 18, repo_path=str(tmp_path))
     assert any(b["kind"] == "unresolved_depends_factory" for b in sub_blast["blind_spots"])
+
+
+def test_closure_di_transparent_hop_terminates_at_max_hops() -> None:
+    """Cyclic and >6-hop closure DI chains terminate and honor max_transparent_hops."""
+    from blastradius.indexer import Definition
+
+    nodes = [
+        "deps.root_dep",
+        *[f"deps.fac.<locals>.c{i}" for i in range(1, 9)],
+        "deps.cyc.<locals>.ca",
+        "deps.cyc.<locals>.cb",
+        "routes.cyc_route",
+    ]
+    facts: dict[str, FileFacts] = {
+        "deps.py": FileFacts(file="deps.py", line_count=30),
+        "routes.py": FileFacts(file="routes.py", line_count=10),
+    }
+    for idx, qn in enumerate(nodes, start=1):
+        fname = "routes.py" if qn.startswith("routes.") else "deps.py"
+        facts[fname].definitions.append(
+            Definition(
+                name=qn.rsplit(".", 1)[-1],
+                qualified_name=qn,
+                file=fname,
+                line_start=idx,
+                line_end=idx + 1,
+                kind="function",
+                signature=f"def {qn.rsplit('.', 1)[-1]}()",
+                docstring="",
+            )
+        )
+
+    edges: list[ResolvedEdge] = [
+        ResolvedEdge(
+            "deps.py", "deps.fac.<locals>.c1", 2, "deps.py", "deps.root_dep",
+            "depends_inject", "direct",
+        ),
+        ResolvedEdge(
+            "deps.py", "deps.cyc.<locals>.ca", 10, "deps.py", "deps.root_dep",
+            "depends_inject", "direct",
+        ),
+        ResolvedEdge(
+            "deps.py", "deps.cyc.<locals>.cb", 11, "deps.py", "deps.cyc.<locals>.ca",
+            "depends_inject", "direct",
+        ),
+        ResolvedEdge(
+            "deps.py", "deps.cyc.<locals>.ca", 12, "deps.py", "deps.cyc.<locals>.cb",
+            "depends_inject", "direct",
+        ),
+        ResolvedEdge(
+            "routes.py", "routes.cyc_route", 1, "deps.py", "deps.cyc.<locals>.cb",
+            "depends_inject", "direct",
+        ),
+    ]
+    for i in range(1, 8):
+        edges.append(
+            ResolvedEdge(
+                "deps.py",
+                f"deps.fac.<locals>.c{i + 1}",
+                i + 2,
+                "deps.py",
+                f"deps.fac.<locals>.c{i}",
+                "depends_inject",
+                "direct",
+            )
+        )
+
+    graph = BlastGraph(ResolutionResult(edges=edges, reexport_aliases={}), facts)
+    deps_map = {a.qualified_name: a for a in graph.get_reverse_dependencies("deps.root_dep")}
+    assert deps_map["deps.fac.<locals>.c7"].depth == 1
+    assert deps_map["deps.fac.<locals>.c7"].confidence == "direct"
+    assert "deps.fac.<locals>.c8" not in deps_map
+    assert deps_map["routes.cyc_route"].depth == 1
+    assert deps_map["routes.cyc_route"].confidence == "direct"
+
+
+def test_plain_depends_and_two_hop_calls_not_flattened_by_closure_rule(tmp_path: Path) -> None:
+    """Plain Depends routes and two-hop callers retain real depths (1 and 2) cleanly."""
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='plain-di'\n", encoding="utf-8")
+    (tmp_path / "deps.py").write_text(
+        "def get_current_user() -> str:\n    return 'u-1'\n\n"
+        "def plain_mid(u: str = Depends(get_current_user)) -> str:\n    return u\n\n"
+        "def helper_step() -> str:\n    return get_current_user()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "routes.py").write_text(
+        "from fastapi import APIRouter, Depends\n"
+        "from deps import get_current_user, plain_mid, helper_step\n\n"
+        "router = APIRouter()\n\n"
+        "@router.get('/direct')\n"
+        "def direct_route(user: str = Depends(get_current_user)) -> str:\n    return user\n\n"
+        "@router.get('/nested-non-closure')\n"
+        "def non_closure_nested(user: str = Depends(plain_mid)) -> str:\n    return user\n\n"
+        "def two_hop_caller() -> str:\n    return helper_step()\n",
+        encoding="utf-8",
+    )
+
+    _graph_cache.clear()
+    facts = index_repo(tmp_path)
+    res = resolve_references(facts, tmp_path)
+    graph = BlastGraph(res, facts)
+    rev = {a.qualified_name: a for a in graph.get_reverse_dependencies("deps.get_current_user")}
+
+    assert rev["routes.direct_route"].depth == 1
+    assert rev["routes.direct_route"].confidence == "direct"
+    assert rev["deps.plain_mid"].depth == 1
+    assert rev["routes.non_closure_nested"].depth == 2
+    assert rev["routes.non_closure_nested"].confidence == "via-import"
+    assert rev["deps.helper_step"].depth == 1
+    assert rev["routes.two_hop_caller"].depth == 2
+    assert rev["routes.two_hop_caller"].confidence == "via-import"

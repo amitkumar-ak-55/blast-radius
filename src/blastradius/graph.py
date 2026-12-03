@@ -351,7 +351,10 @@ class BlastGraph:
             current, depth, cur_conf, hops = queue.popleft()
             for pred, attrs in self._iter_incoming_edges(current):
                 etype = attrs.get("edge_type", "")
-                is_transparent = etype in _TRANSPARENT_EDGE_TYPES
+                is_closure_inject = (
+                    etype == "depends_inject" and ".<locals>." in current
+                )
+                is_transparent = etype in _TRANSPARENT_EDGE_TYPES or is_closure_inject
                 if not is_transparent and etype not in _TRAVERSAL_EDGE_TYPES:
                     continue
                 if pred == symbol:
@@ -359,11 +362,16 @@ class BlastGraph:
 
                 edge_conf = attrs.get("confidence", "name-match-only")
                 if is_transparent:
-                    next_depth = depth
+                    # Closure DI hops keep depth+0 (but ensure >=1 so routes stay non-zero)
+                    next_depth = max(1, depth) if is_closure_inject else depth
                     next_hops = hops + 1
                     if next_hops > _MAX_TRANSPARENT_HOPS:
                         continue
-                    eff_conf = _worst_confidence(cur_conf, edge_conf)
+                    if is_closure_inject and next_depth > 1:
+                        combined = _worst_confidence(cur_conf, edge_conf)
+                        eff_conf = "via-import" if combined == "direct" else combined
+                    else:
+                        eff_conf = _worst_confidence(cur_conf, edge_conf)
                 else:
                     next_depth = depth + 1
                     next_hops = hops
