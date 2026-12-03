@@ -18,6 +18,11 @@ from blastradius.server import (
     run_get_symbol_context,
     run_verify_edit_impact,
 )
+from blastradius.verify_typecheck import (
+    execute_cli_typecheck,
+    parse_basedpyright_output,
+    parse_tsc_output,
+)
 
 
 def test_nextjs_jsx_props_client_boundary_apiclient_rewrites_and_mocks(tmp_path: Path) -> None:
@@ -431,3 +436,64 @@ def test_cli_typecheck_runner_mocked_and_graceful_skip(
     tools_seen = {d["tool"] for d in res["typecheck_diagnostics"]}
     assert tools_seen == {"basedpyright", "tsc"}
     assert res["typecheck_diagnostics"][0]["file"] in {"app.ts", "mod.py"}
+
+
+def test_typecheck_parsers_handle_real_captured_samples() -> None:
+    """Real captured basedpyright and tsc outputs parse accurately without binaries installed."""
+    fixtures_root = Path(__file__).resolve().parent / "fixtures"
+    repo_root = fixtures_root / "fullstack_rbac_repo"
+    samples_dir = fixtures_root / "typecheck_samples"
+
+    bp_raw = (samples_dir / "basedpyright_sample.json").read_text(encoding="utf-8")
+    tsc_raw = (samples_dir / "tsc_sample.txt").read_text(encoding="utf-8")
+
+    bp_diags = parse_basedpyright_output(
+        bp_raw,
+        repo_root,
+        {"backend/app/routers/orders.py"},
+    )
+    assert len(bp_diags) == 13
+    assert all(d["file"] == "backend/app/routers/orders.py" for d in bp_diags)
+    assert all(d["tool"] == "basedpyright" for d in bp_diags)
+    bp_errors = [d for d in bp_diags if d["severity"] == "error"]
+    assert [(d["line"], "Literal" in d["message"]) for d in bp_errors] == [
+        (18, True),
+        (31, True),
+    ]
+    assert parse_basedpyright_output(bp_raw, repo_root, {"backend/app/deps.py"}) == []
+
+    tsc_diags = parse_tsc_output(
+        tsc_raw,
+        repo_root,
+        repo_root / "frontend",
+        {"frontend/src/hooks/useAuth.ts"},
+    )
+    assert [(d["file"], d["line"], d["severity"], d["tool"]) for d in tsc_diags] == [
+        ("frontend/src/hooks/useAuth.ts", 21, "error", "tsc"),
+        ("frontend/src/hooks/useAuth.ts", 27, "error", "tsc"),
+        ("frontend/src/hooks/useAuth.ts", 42, "error", "tsc"),
+    ]
+    assert tsc_diags[0]["message"].startswith("TS2322:")
+    assert tsc_diags[2]["message"].startswith("TS2345:")
+
+    def fake_which(name: str) -> str | None:
+        return f"/fake/bin/{name}" if name in ("basedpyright", "tsc") else None
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        exe = cmd[0]
+        if "basedpyright" in exe:
+            return SimpleNamespace(returncode=1, stdout=bp_raw, stderr="")
+        if "tsc" in exe:
+            return SimpleNamespace(returncode=2, stdout=tsc_raw, stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    combined, notes = execute_cli_typecheck(
+        repo_root,
+        {"backend/app/routers/orders.py", "frontend/src/hooks/useAuth.ts"},
+        enabled=True,
+        which_fn=fake_which,
+        run_fn=fake_run,
+    )
+    assert notes == []
+    assert len(combined) == 16
+    assert {d["tool"] for d in combined} == {"basedpyright", "tsc"}

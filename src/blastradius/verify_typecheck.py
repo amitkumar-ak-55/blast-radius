@@ -54,6 +54,58 @@ def find_nearest_tsconfig(repo_root: Path, ts_files: list[str]) -> Path | None:
     return root_cfg if root_cfg.is_file() else None
 
 
+def parse_basedpyright_output(
+    raw_stdout: str,
+    repo_root: Path,
+    relevant_files: set[str],
+    *,
+    tool_name: str = "basedpyright",
+) -> list[dict[str, Any]]:
+    """Parse JSON stdout from ``basedpyright --outputjson`` / ``pyright --outputjson``."""
+    payload = json.loads(raw_stdout or "{}")
+    out: list[dict[str, Any]] = []
+    for diag in payload.get("generalDiagnostics", []):
+        rel = contain_rel(str(diag.get("file", "")), repo_root)
+        if rel is None or rel not in relevant_files:
+            continue
+        rng = diag.get("range", {})
+        start = rng.get("start", {}) if isinstance(rng, dict) else {}
+        line = int(start.get("line", 0)) + 1
+        out.append({
+            "file": rel,
+            "line": line,
+            "message": str(diag.get("message", "")).strip(),
+            "severity": str(diag.get("severity", "error")).lower(),
+            "tool": tool_name,
+        })
+    return out
+
+
+def parse_tsc_output(
+    raw_output: str,
+    repo_root: Path,
+    tsconfig_dir: Path,
+    relevant_files: set[str],
+) -> list[dict[str, Any]]:
+    """Parse text output from ``tsc --noEmit --pretty false``."""
+    out: list[dict[str, Any]] = []
+    for raw_line in raw_output.splitlines():
+        m = _TSC_DIAG_RE.match(raw_line.strip())
+        if not m:
+            continue
+        rel = contain_rel(m.group("file"), repo_root, base_dir=tsconfig_dir)
+        if rel is None or rel not in relevant_files:
+            continue
+        out.append({
+            "file": rel,
+            "line": int(m.group("line")),
+            "message": f"{m.group('code')}: {m.group('message').strip()}",
+            "severity": m.group("severity").lower(),
+            "tool": "tsc",
+        })
+    return out
+
+
 def execute_cli_typecheck(
     repo_root: Path,
     relevant_files: set[str],
@@ -95,21 +147,14 @@ def execute_cli_typecheck(
                     timeout=15,
                     check=False,
                 )
-                payload = json.loads(proc.stdout or "{}")
-                for diag in payload.get("generalDiagnostics", []):
-                    rel = contain_rel(str(diag.get("file", "")), repo_root)
-                    if rel is None or rel not in relevant_files:
-                        continue
-                    rng = diag.get("range", {})
-                    start = rng.get("start", {}) if isinstance(rng, dict) else {}
-                    line = int(start.get("line", 0)) + 1
-                    diagnostics.append({
-                        "file": rel,
-                        "line": line,
-                        "message": str(diag.get("message", "")).strip(),
-                        "severity": str(diag.get("severity", "error")).lower(),
-                        "tool": py_tool_name,
-                    })
+                diagnostics.extend(
+                    parse_basedpyright_output(
+                        proc.stdout or "{}",
+                        repo_root,
+                        relevant_files,
+                        tool_name=py_tool_name,
+                    )
+                )
             except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
                 notes.append(f"{py_tool_name} failed ({exc}); skipped Python typecheck")
         else:
@@ -131,20 +176,14 @@ def execute_cli_typecheck(
                     check=False,
                 )
                 combined_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-                for raw_line in combined_out.splitlines():
-                    m = _TSC_DIAG_RE.match(raw_line.strip())
-                    if not m:
-                        continue
-                    rel = contain_rel(m.group("file"), repo_root, base_dir=tsconfig.parent)
-                    if rel is None or rel not in relevant_files:
-                        continue
-                    diagnostics.append({
-                        "file": rel,
-                        "line": int(m.group("line")),
-                        "message": f"{m.group('code')}: {m.group('message').strip()}",
-                        "severity": m.group("severity").lower(),
-                        "tool": "tsc",
-                    })
+                diagnostics.extend(
+                    parse_tsc_output(
+                        combined_out,
+                        repo_root,
+                        tsconfig.parent,
+                        relevant_files,
+                    )
+                )
             except (OSError, subprocess.SubprocessError) as exc:
                 notes.append(f"tsc failed ({exc}); skipped TypeScript typecheck")
         else:

@@ -245,3 +245,30 @@ def deserialize_component_prop_spec(data: dict[str, Any]) -> ComponentPropSpec:
         prop_names=tuple(str(p) for p in data.get("prop_names", [])),
         props_type=str(data.get("props_type", "")),
     )
+
+
+BLIND_SPOT_SEVERITY_ORDER: dict[str, int] = {"high": 0, "medium": 1, "low": 2}
+HTTP_VERBS: frozenset[str] = frozenset({"get", "post", "put", "patch", "delete", "request"})
+
+
+def line_snippet(lines: list[str], line_num: int) -> str:
+    """Return a single stripped source line snippet for 1-based ``line_num``."""
+    if not lines or line_num < 1 or line_num > len(lines):
+        return ""
+    return lines[line_num - 1].strip()
+
+
+def finalize_blind_spots(spots: list[BlindSpot]) -> tuple[BlindSpot, ...]:
+    """Deduplicate and deterministically sort extracted BlindSpot records."""
+    dedup = {(s.file, s.enclosing_symbol, s.line, s.kind): s for s in spots}
+    ordered = sorted(
+        dedup.values(),
+        key=lambda s: (
+            BLIND_SPOT_SEVERITY_ORDER.get(s.severity, 9),
+            s.file,
+            s.line,
+            s.kind,
+            s.enclosing_symbol,
+        ),
+    )
+    return tuple(ordered)
