@@ -7,9 +7,13 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
 
 from blastradius.extractors.models import ComponentPropSpec, NextRewrite
+from blastradius.extractors.nextjs_helpers import (
+    _apply_rewrites,
+    _join_http_url,
+    _resolve_const_value,
+)
 from blastradius.indexer import ContractEndpoint, FileFacts, module_path_for_file
 
 if TYPE_CHECKING:
@@ -39,69 +43,6 @@ class NextJsResolution:
     component_props: dict[str, ComponentPropSpec]
     extra_client_endpoints: tuple[ContractEndpoint, ...]
     boundary_violations: tuple[BoundaryViolation, ...]
-
-
-def _join_http_url(base_url: str, rel_path: str) -> str:
-    """Combine an axios baseURL with a relative call path into a normalized '/' path."""
-    cleaned_base = base_url.strip()
-    if cleaned_base.startswith(("http://", "https://")):
-        cleaned_base = urlparse(cleaned_base).path or "/"
-    b = cleaned_base.strip("/")
-    r = rel_path.strip("/")
-    if not b and not r:
-        return "/"
-    if not b:
-        return "/" + r
-    if not r:
-        return "/" + b
-    return f"/{b}/{r}"
-
-
-def _apply_rewrites(path: str, rewrites: list[NextRewrite]) -> list[str]:
-    """Apply static next.config.* rewrite patterns to an outbound HTTP path."""
-    results: list[str] = []
-    for rw in rewrites:
-        src = rw.source.strip()
-        dst = rw.destination.strip()
-        if dst.startswith(("http://", "https://")):
-            dst = urlparse(dst).path or "/"
-        if src == path:
-            results.append(dst)
-        elif ":path*" in src and ":path*" in dst:
-            src_prefix = src.split(":path*", 1)[0].rstrip("/")
-            dst_prefix = dst.split(":path*", 1)[0].rstrip("/")
-            if path == src_prefix or path.startswith(src_prefix + "/"):
-                tail = path[len(src_prefix) :]
-                results.append((dst_prefix + tail) or "/")
-    return results
-
-
-def _resolve_const_value(
-    base_url: str,
-    from_file: str,
-    file_facts: dict[str, FileFacts],
-    resolve_ts_file: TsFileResolver,
-) -> str:
-    """Resolve `$ref:NAME` constants from local or imported module assignments."""
-    if not base_url.startswith("$ref:"):
-        return base_url
-    ident = base_url[5:]
-    facts = file_facts.get(from_file)
-    if facts is None:
-        return ""
-    for imp in facts.imports:
-        tgt_file = resolve_ts_file(from_file, imp.module)
-        if tgt_file is None:
-            continue
-        for orig, alias in imp.names:
-            if (alias or orig) == ident:
-                tgt_facts = file_facts.get(tgt_file)
-                if tgt_facts is None:
-                    continue
-                for assign in tgt_facts.assignments:
-                    if assign.name == orig:
-                        return assign.value_source.strip("'\"` ")
-    return ""
 
 
 def resolve_nextjs_react(
