@@ -21,6 +21,7 @@ from blastradius.verify_typecheck import TypecheckResult, execute_cli_typecheck
 _BREAKING_AST_CHANGES: frozenset[str] = frozenset({
     "signature_changed",
     "pydantic_schema_breaking",
+    "dataclass_schema_breaking",
     "jsx_props_changed",
     "symbol_deleted",
 })
@@ -186,6 +187,47 @@ def _classify_ast_diff(pre: FileFacts, post: FileFacts | None) -> str:
         if qn not in post_defs:
             return "symbol_deleted"
 
+    # Dataclass / TypedDict / NamedTuple schema checks
+    pre_st = {m.type_symbol: m for m in pre.structured_types}
+    post_st = {m.type_symbol: m for m in post.structured_types}
+    for sym, s_pre in pre_st.items():
+        s_post = post_st.get(sym)
+        if s_post is None:
+            return "symbol_deleted"
+        if (
+            s_pre.kind != s_post.kind
+            or s_pre.frozen != s_post.frozen
+            or s_pre.kw_only != s_post.kw_only
+            or s_pre.total != s_post.total
+        ):
+            return "dataclass_schema_breaking"
+        pre_fields = {f.name: f for f in s_pre.fields}
+        post_fields = {f.name: f for f in s_post.fields}
+        for fname, f_pre in pre_fields.items():
+            f_post = post_fields.get(fname)
+            if f_post is None:
+                return "dataclass_schema_breaking"
+            if f_pre.annotation != f_post.annotation:
+                return "dataclass_schema_breaking"
+            if not f_pre.kw_only and f_post.kw_only:
+                return "dataclass_schema_breaking"
+            if not f_pre.required and f_post.required:
+                return "dataclass_schema_breaking"
+        pre_pos_req = [f.name for f in s_pre.fields if f.required and not f.kw_only]
+        post_pos_req_existing = [
+            f.name for f in s_post.fields if f.name in pre_fields and f.required and not f.kw_only
+        ]
+        if pre_pos_req != post_pos_req_existing:
+            return "dataclass_schema_breaking"
+        added_additive = False
+        for fname, f_post in post_fields.items():
+            if fname not in pre_fields:
+                if s_post.kind == "named_tuple" or f_post.required or not f_post.has_default:
+                    return "dataclass_schema_breaking"
+                added_additive = True
+        if added_additive:
+            return "dataclass_schema_additive"
+
     # Pydantic model schema checks
     pre_pm = {m.model_symbol: m for m in pre.pydantic_models}
     post_pm = {m.model_symbol: m for m in post.pydantic_models}
@@ -193,20 +235,20 @@ def _classify_ast_diff(pre: FileFacts, post: FileFacts | None) -> str:
         m_post = post_pm.get(sym)
         if m_post is None:
             return "symbol_deleted"
-        pre_fields = {f.name: f for f in m_pre.fields}
-        post_fields = {f.name: f for f in m_post.fields}
-        for fname, f_pre in pre_fields.items():
-            f_post = post_fields.get(fname)
-            if f_post is None:
+        pm_pre_fields = {f.name: f for f in m_pre.fields}
+        pm_post_fields = {f.name: f for f in m_post.fields}
+        for fname, pm_f_pre in pm_pre_fields.items():
+            pm_f_post = pm_post_fields.get(fname)
+            if pm_f_post is None:
                 return "pydantic_schema_breaking"
-            if f_pre.annotation != f_post.annotation or f_pre.alias != f_post.alias:
+            if pm_f_pre.annotation != pm_f_post.annotation or pm_f_pre.alias != pm_f_post.alias:
                 return "pydantic_schema_breaking"
-            if f_pre.has_default and not f_post.has_default:
+            if pm_f_pre.has_default and not pm_f_post.has_default:
                 return "pydantic_schema_breaking"
         added_additive = False
-        for fname, f_post in post_fields.items():
-            if fname not in pre_fields:
-                if not f_post.has_default:
+        for fname, pm_f_post in pm_post_fields.items():
+            if fname not in pm_pre_fields:
+                if not pm_f_post.has_default:
                     return "pydantic_schema_breaking"
                 added_additive = True
         if added_additive:

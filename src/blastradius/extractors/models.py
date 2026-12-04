@@ -295,6 +295,79 @@ def deserialize_db_table_ref(data: dict[str, Any]) -> DbTableRef:
     )
 
 
+def deserialize_structured_type(data: dict[str, Any]) -> StructuredTypeInfo:
+    """Reconstruct a frozen StructuredTypeInfo from cached JSON data."""
+    fields = tuple(
+        StructuredFieldInfo(
+            name=str(f["name"]),
+            annotation=str(f.get("annotation", "")),
+            has_default=bool(f.get("has_default", False)),
+            kw_only=bool(f.get("kw_only", False)),
+            required=bool(f.get("required", True)),
+            line=int(f.get("line", 0)),
+        )
+        for f in data.get("fields", [])
+    )
+    return StructuredTypeInfo(
+        type_symbol=str(data["type_symbol"]),
+        kind=str(data["kind"]),
+        bases=tuple(str(b) for b in data.get("bases", [])),
+        fields=fields,
+        frozen=bool(data.get("frozen", False)),
+        kw_only=bool(data.get("kw_only", False)),
+        total=bool(data.get("total", True)),
+    )
+
+
+def deserialize_structured_usage(data: dict[str, Any]) -> StructuredTypeUsage:
+    """Reconstruct a frozen StructuredTypeUsage from cached JSON data."""
+    return StructuredTypeUsage(
+        target_expr=str(data["target_expr"]),
+        usage_kind=str(data["usage_kind"]),
+        enclosing_function=str(data.get("enclosing_function", "")),
+        file=str(data["file"]),
+        line=int(data["line"]),
+        positional_arg_count=int(data.get("positional_arg_count", 0)),
+    )
+
+
+@dataclass(frozen=True)
+class StructuredFieldInfo:
+    """A typed field declared on a @dataclass, TypedDict, or NamedTuple."""
+
+    name: str
+    annotation: str
+    has_default: bool
+    kw_only: bool
+    required: bool
+    line: int
+
+
+@dataclass(frozen=True)
+class StructuredTypeInfo:
+    """Metadata for a Python dataclass, TypedDict, or NamedTuple schema."""
+
+    type_symbol: str
+    kind: str  # "dataclass" | "typed_dict" | "named_tuple"
+    bases: tuple[str, ...]
+    fields: tuple[StructuredFieldInfo, ...]
+    frozen: bool
+    kw_only: bool
+    total: bool
+
+
+@dataclass(frozen=True)
+class StructuredTypeUsage:
+    """Consumer usage classification for a structured data type."""
+
+    target_expr: str
+    usage_kind: str  # "instantiate" | "unpack_or_serialize" | "subclass" | "annotation_only"
+    enclosing_function: str
+    file: str
+    line: int
+    positional_arg_count: int = 0
+
+
 BLIND_SPOT_SEVERITY_ORDER: dict[str, int] = {"high": 0, "medium": 1, "low": 2}
 HTTP_VERBS: frozenset[str] = frozenset({"get", "post", "put", "patch", "delete", "request"})
 

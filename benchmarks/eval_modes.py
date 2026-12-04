@@ -18,7 +18,7 @@ from typing import Any
 
 from blastradius.git_cochange import parse_git_numstat_log
 from blastradius.graph import is_test_file
-from blastradius.indexer import iter_source_files, posix_rel
+from blastradius.indexer import FileFacts, iter_source_files, language_for_file, parse_python_source, posix_rel
 from blastradius.server import (
     _graph_cache,
     ensure_graph_state,
@@ -26,6 +26,8 @@ from blastradius.server import (
     run_get_blast_radius,
     run_get_symbol_context,
 )
+from blastradius.ts_parser import parse_ts_source
+from blastradius.verify_checks import _classify_ast_diff
 
 _BASELINE_V05_SCHEMA = {"chars": 5040, "est_tokens": 1327, "tools": 9}
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -264,6 +266,29 @@ def _parse_deleted_hunk_lines(diff_text: str) -> list[int]:
     return lines
 
 
+def _ast_query_for(actual_change: str) -> tuple[str, str]:
+    """Map an AST schema classification to (change_type, mutation_kind).
+
+    Additive schema classifications get the narrow additive-compatible query
+    (which triggers additive-schema pruning); everything else keeps the full
+    breaking traversal so recall is never reduced.
+    """
+    if actual_change in ("dataclass_schema_additive", "pydantic_schema_additive"):
+        return "schema_or_dto", "additive_compatible"
+    return "signature", "breaking_change"
+
+
+def _parse_source_text(rel_file: str, source: str) -> FileFacts | None:
+    """Parse in-memory source text into FileFacts, mirroring language dispatch."""
+    try:
+        lines = source.splitlines()
+        if language_for_file(rel_file) == "typescript":
+            return parse_ts_source(rel_file, source, lines)
+        return parse_python_source(rel_file, source, lines)
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return None
+
+
 def _pick_highest_fanin_target(
     snap_dir: Path, parent_sha: str, sha: str, non_test: list[str], repo_root: Path
 ) -> tuple[str, int, str] | None:
@@ -424,6 +449,50 @@ def run_git_replay_benchmark(
             lex_p, lex_r, lex_f1 = _eval_sets(lex_callers | lex_tests, gt_all)
             _, lex_tr, _ = _eval_sets(lex_tests, gt_tests)
 
+            ast_routed: dict[str, Any] | None = None
+            try:
+                pre_path = snap_dir / target_file
+                if pre_path.is_file():
+                    pre_text = pre_path.read_text(encoding="utf-8-sig")
+                    post_proc = subprocess.run(
+                        ["git", "-C", str(repo_root), "show", f"{sha}:{target_file}"],
+                        capture_output=True,
+                        check=False,
+                        timeout=20,
+                    )
+                    if post_proc.returncode == 0 and post_proc.stdout:
+                        post_text = post_proc.stdout.decode("utf-8-sig")
+                        pre_facts = _parse_source_text(target_file, pre_text)
+                        post_facts = _parse_source_text(target_file, post_text)
+                        if pre_facts is not None and post_facts is not None:
+                            actual = _classify_ast_diff(pre_facts, post_facts)
+                            ast_ct, ast_mk = _ast_query_for(actual)
+                            blast_ast = run_get_blast_radius(
+                                target_file,
+                                target_line,
+                                repo_path=str(snap_dir),
+                                change_type=ast_ct,
+                                mutation_kind=ast_mk,
+                            )
+                            ast_pred = {
+                                a["file"] for a in blast_ast.get("affected", [])
+                                if a["file"] != target_file
+                            } | {t["file"] for t in blast_ast.get("test_files", [])}
+                            ast_tests = {t["file"] for t in blast_ast.get("test_files", [])}
+                            ap, ar, af1 = _eval_sets(ast_pred, gt_all)
+                            _, _, atr = _eval_sets(ast_tests, gt_tests)
+                            ast_routed = {
+                                "change_type": ast_ct,
+                                "mutation_kind": ast_mk,
+                                "actual_change": actual,
+                                "f1": af1,
+                                "precision": ap,
+                                "recall": ar,
+                                "test_recall": atr,
+                            }
+            except (OSError, subprocess.SubprocessError):
+                ast_routed = None
+
             evaluated.append({
                 "commit": sha[:10],
                 "expected_impacted": sorted(gt_all),
@@ -437,6 +506,7 @@ def run_git_replay_benchmark(
                 "symbol": sym_name,
                 "target_file": target_file,
                 "v1_graph": {"f1": v1_f1, "precision": v1_p, "recall": v1_r, "test_recall": v1_tr},
+                "ast_routed": ast_routed,
             })
             _graph_cache.clear()
 
@@ -462,5 +532,15 @@ def run_git_replay_benchmark(
             "v1_precision": _stats([c["v1_graph"]["precision"] for c in evaluated]),
             "v1_recall": _stats([c["v1_graph"]["recall"] for c in evaluated]),
             "v1_test_recall": _stats([c["v1_graph"]["test_recall"] for c in evaluated]),
+            "ast_routed_f1": _stats(
+                [c["ast_routed"]["f1"] for c in evaluated if c.get("ast_routed")]
+            ),
+            "ast_routed_precision": _stats(
+                [c["ast_routed"]["precision"] for c in evaluated if c.get("ast_routed")]
+            ),
+            "ast_routed_recall": _stats(
+                [c["ast_routed"]["recall"] for c in evaluated if c.get("ast_routed")]
+            ),
+            "ast_routed_count": sum(1 for c in evaluated if c.get("ast_routed")),
         },
     }

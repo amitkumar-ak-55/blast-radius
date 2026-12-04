@@ -51,7 +51,11 @@ _JS_BUILTIN_NAMES: frozenset[str] = frozenset({
 _TS_PROBE_EXTS: tuple[str, ...] = (".ts", ".tsx", ".js", ".jsx", ".d.ts")
 
 if TYPE_CHECKING:
-    from blastradius.extractors.models import ComponentPropSpec, PydanticModelInfo
+    from blastradius.extractors.models import (
+        ComponentPropSpec,
+        PydanticModelInfo,
+        StructuredTypeInfo,
+    )
     from blastradius.indexer import CallSite, ContractEndpoint, FileFacts
 
 
@@ -85,6 +89,7 @@ class ResolutionResult:
     extra_client_endpoints: tuple[ContractEndpoint, ...] = ()
     boundary_violations: tuple[BoundaryViolation, ...] = ()
     db_contracts: tuple[DbContractRecord, ...] = field(default_factory=tuple)
+    structured_types: dict[str, StructuredTypeInfo] = field(default_factory=dict)
 
 
 def _resolve_relative_import(from_file: str, module_str: str) -> str | None:
@@ -1173,6 +1178,43 @@ def resolve_references(
     )
     edges.extend(db_res.edges)
 
+    structured_types: dict[str, StructuredTypeInfo] = {}
+    for facts in file_facts.values():
+        for st in facts.structured_types:
+            structured_types[st.type_symbol] = st
+    for posix_file, facts in sorted(file_facts.items()):
+        mod_prefix = module_path_for_file(posix_file)
+        file_imports = import_map.get(posix_file, {})
+        for usage in facts.structured_usages:
+            if usage.usage_kind != "unpack_or_serialize":
+                continue
+            resolved = _resolve_symbol_ref(
+                usage.target_expr,
+                file_imports,
+                qualified_index,
+                reexport_aliases,
+                module_index,
+                mod_prefix,
+            )
+            if resolved is None or resolved[0] not in structured_types:
+                continue
+            src_qn = (
+                f"{mod_prefix}.{usage.enclosing_function}"
+                if usage.enclosing_function
+                else mod_prefix
+            )
+            edges.append(
+                ResolvedEdge(
+                    source_file=posix_file,
+                    source_name=src_qn,
+                    source_line=usage.line,
+                    target_file=resolved[1],
+                    target_name=resolved[0],
+                    edge_type="structured_use",
+                    confidence=resolved[2],
+                )
+            )
+
     return ResolutionResult(
         edges=edges,
         reexport_aliases=reexport_aliases,
@@ -1183,4 +1225,5 @@ def resolve_references(
         extra_client_endpoints=nj_res.extra_client_endpoints,
         boundary_violations=nj_res.boundary_violations,
         db_contracts=db_res.records,
+        structured_types=structured_types,
     )

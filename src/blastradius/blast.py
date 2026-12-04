@@ -22,6 +22,13 @@ VALID_CHANGE_TYPES: tuple[str, ...] = (
     "delete",
 )
 VALID_MUTATION_KINDS: tuple[str, ...] = ("additive_compatible", "breaking_change")
+_ADDITIVE_SCHEMA_EDGE_TYPES: frozenset[str] = frozenset({
+    "call",
+    "inheritance",
+    "depends_inject",
+    "api_contract",
+    "structured_use",
+})
 _SEVERITY_RANK: dict[str, int] = {"high": 0, "medium": 1, "low": 2}
 
 
@@ -308,9 +315,32 @@ def _compute_blast_radius_full(
             })
 
     # Merge reverse dependencies across all source definitions, keeping best confidence.
+    non_mod_defs = [
+        qn
+        for qn in source_defs
+        if (graph.get_node_data(qn) or {}).get("kind") != "module"
+    ]
+    is_additive_schema_target = bool(
+        change_type == "schema_or_dto"
+        and mutation_kind == "additive_compatible"
+        and non_mod_defs
+        and all(
+            (
+                qn in graph._structured_types
+                and graph._structured_types[qn].kind in ("dataclass", "typed_dict")
+            )
+            or qn in graph._pydantic_models
+            for qn in non_mod_defs
+        )
+    )
+    eff_depth = 1 if is_additive_schema_target else max_depth
+    eff_edge_types = _ADDITIVE_SCHEMA_EDGE_TYPES if is_additive_schema_target else None
+
     merged: dict[tuple[str, str | None, int], Any] = {}
     for qn in source_defs:
-        for dep in graph.get_reverse_dependencies(qn, max_depth=max_depth):
+        for dep in graph.get_reverse_dependencies(
+            qn, max_depth=eff_depth, allowed_edge_types=eff_edge_types
+        ):
             key = (dep.file, dep.function, dep.line)
             existing = merged.get(key)
             if existing is None or CONFIDENCE_ORDER.get(dep.confidence, 99) < CONFIDENCE_ORDER.get(
@@ -801,6 +831,20 @@ def get_symbol_context_result(
                 for f in pm.fields
             ]
             entry["from_attributes"] = pm.from_attributes
+        if qn in graph._structured_types:
+            st = graph._structured_types[qn]
+            entry["structured_kind"] = st.kind
+            entry["structured_fields"] = [
+                {
+                    "annotation": f.annotation,
+                    "has_default": f.has_default,
+                    "kw_only": f.kw_only,
+                    "line": f.line,
+                    "name": f.name,
+                    "required": f.required,
+                }
+                for f in st.fields
+            ]
         if qn in graph._component_props:
             cp = graph._component_props[qn]
             entry["jsx_props"] = list(cp.prop_names)
