@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "blastradius-skill"
-version = "0.5.0"
+version = "1.0.0"
 description = "Call-graph and blast-radius analysis skill for coding agents"
 readme = "README.md"
 license = {text = "MIT"}
@@ -39,8 +39,8 @@ dev = [
 ]
 
 [project.scripts]
-blastradius-skill = "blastradius.server:main"
-blastradius = "blastradius.server:main"
+blastradius = "blastradius.cli:main"
+blastradius-skill = "blastradius.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/amitkumar-ak-55/blast-radius"

@@ -1,5 +1,5 @@
 {
-  "description": "Trigger evaluation set for BlastRadius SKILL.md (12 positive, 12 negative near-misses)",
+  "description": "Trigger evaluation set for BlastRadius SKILL.md (14 positive, 14 negative near-misses)",
   "positive": [
     "I'm changing the signature of create_user in auth.py, what do I need to check?",
     "Add a required tenant_id parameter to hash_password in utils.py and update all callers.",
@@ -12,7 +12,9 @@
     "We are changing create_user to be async; list all call sites and downstream workers/routes affected.",
     "Which tests reference anything downstream of auth.validate_token?",
     "Before I add a required prop to UserCard in src/components/UserCard.tsx, find all TSX callers and tests.",
-    "Here is a browser React stack trace from Vite — map the stack frames and tell me what callers and tests might break if I edit UserCard."
+    "Here is a browser React stack trace from Vite — map the stack frames and tell me what callers and tests might break if I edit UserCard.",
+    "Adding a required field to TokenPayload in schemas.py — which FastAPI routes and Next.js hooks depend on it?",
+    "Verify my git diff and pytest output against pre-edit predictions and check for any out-of-scope component edits."
   ],
   "negative": [
     "Rename the local variable tmp_idx to index inside parse_header.",
@@ -26,6 +28,8 @@
     "Sort the imports alphabetically at the top of cli.py.",
     "Update the version string in pyproject.toml from 0.1.0 to 0.1.1.",
     "Rename a local const itemLabel inside the map callback of ProfilePage.tsx.",
-    "Explain what React useEffect dependency arrays do conceptually."
+    "Explain what React useEffect dependency arrays do conceptually.",
+    "Update the Tailwind padding class inside one JSX div without changing props or imports.",
+    "Fix a spelling typo inside a log string in routes.py."
   ]
 }

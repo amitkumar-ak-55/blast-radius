@@ -20,12 +20,12 @@ from blastradius.server import (
     _file_uri_to_path,
     _graph_cache,
     get_blast_radius as mcp_get_blast_radius,
-    get_symbol_callers as mcp_get_symbol_callers,
-    get_type_definition as mcp_get_type_definition,
+    get_symbol_context as mcp_get_symbol_context,
     mcp,
     resolve_repo_root,
     run_get_blast_radius,
     run_get_symbol_callers,
+    run_get_symbol_context,
     run_get_type_definition,
 )
 
@@ -229,23 +229,37 @@ def _run_coro_sync(coro):
 
 
 def test_zero_stdout_and_mcp_tool_registration(tmp_path: Path) -> None:
-    """All tool calls emit zero bytes on stdout and MCPServer registers exact tool names."""
+    """All tool calls emit zero bytes on stdout and MCPServer registers exact 5 tools."""
     (tmp_path / "x.py").write_text("def hello() -> None:\n    pass\n", encoding="utf-8")
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        run_get_symbol_callers("hello", repo_path=str(tmp_path))
+        run_get_symbol_context("hello", repo_path=str(tmp_path))
         run_get_blast_radius("x.py", 1, repo_path=str(tmp_path))
-        run_get_type_definition("hello", repo_path=str(tmp_path))
         mcp_res = _run_coro_sync(mcp_get_blast_radius("x.py", 1, repo_path=str(tmp_path)))
-        mcp_callers = _run_coro_sync(mcp_get_symbol_callers("hello", repo_path=str(tmp_path)))
-        mcp_typedef = _run_coro_sync(mcp_get_type_definition("hello", repo_path=str(tmp_path)))
+        mcp_ctx = _run_coro_sync(mcp_get_symbol_context("hello", repo_path=str(tmp_path)))
     assert buf.getvalue() == ""
     assert mcp_res["source_definitions"][0]["name"] == "hello"
-    assert mcp_callers["symbol"] == "hello"
-    assert mcp_typedef["definitions"][0]["name"] == "hello"
+    assert mcp_ctx["symbol"] == "hello"
+    assert mcp_ctx["definitions"][0]["name"] == "hello"
 
-    tool_names = {t.name for t in mcp._tool_manager.list_tools()}
-    assert {"get_symbol_callers", "get_blast_radius", "get_type_definition"}.issubset(tool_names)
+    tools = mcp._tool_manager.list_tools()
+    tool_names = {t.name for t in tools}
+    assert tool_names == {
+        "get_blast_radius",
+        "get_symbol_context",
+        "verify_edit_impact",
+        "trace_error",
+        "get_architecture_view",
+    }
+    schema_payload = json.dumps(
+        [
+            {"description": t.description, "inputSchema": t.parameters, "name": t.name}
+            for t in tools
+        ],
+        sort_keys=True,
+    )
+    # Measured v0.5.0 9-tool baseline was 5040 chars (~1327 tokens); 5-tool surface must be lean.
+    assert len(schema_payload) < 5040
 
 
 def test_structured_errors_and_path_containment(

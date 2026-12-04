@@ -1,0 +1,274 @@
+"""Frozen data contracts shared between AST extractors, cache, and resolver."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class DependsRef:
+    """A FastAPI Depends(...) or Security(...) injection reference."""
+
+    caller_symbol: str
+    target_expr: str
+    is_factory_call: bool
+    line: int
+    source_kind: str
+
+
+@dataclass(frozen=True)
+class RouterInit:
+    """A FastAPI() or APIRouter(...) instantiation in a module."""
+
+    var_name: str
+    prefix: str
+    dependencies: tuple[DependsRef, ...]
+    is_app: bool
+    line: int
+
+
+@dataclass(frozen=True)
+class RouterMount:
+    """An include_router(child, prefix=..., dependencies=...) mount declaration."""
+
+    parent_var: str
+    child_expr: str
+    prefix: str
+    dependencies: tuple[DependsRef, ...]
+    line: int
+
+
+@dataclass(frozen=True)
+class RouteDeclaration:
+    """A FastAPI route decorator binding a handler to a router and HTTP verb."""
+
+    router_var: str
+    handler_symbol: str
+    http_method: str
+    raw_path: str
+    response_model_expr: str
+    dependencies: tuple[DependsRef, ...]
+    line: int
+
+
+@dataclass(frozen=True)
+class FactoryReturn:
+    """Links a DI factory function to an inner closure (<locals>.*) it returns."""
+
+    factory_symbol: str
+    returned_symbol: str
+    line: int
+
+
+@dataclass(frozen=True)
+class PydanticFieldInfo:
+    """A typed field declared on a Pydantic BaseModel subclass."""
+
+    name: str
+    annotation: str
+    has_default: bool
+    alias: str
+    line: int
+
+
+@dataclass(frozen=True)
+class PydanticModelInfo:
+    """Metadata for a class definition evaluated as a Pydantic BaseModel."""
+
+    model_symbol: str
+    bases: tuple[str, ...]
+    fields: tuple[PydanticFieldInfo, ...]
+    from_attributes: bool
+
+
+@dataclass(frozen=True)
+class AttrAccessRef:
+    """An attribute access (`var.attr`) on a variable with a known static type."""
+
+    var_name: str
+    attr_name: str
+    receiver_type: str
+    enclosing_function: str
+    file: str
+    line: int
+    snippet: str = ""
+
+
+@dataclass(frozen=True)
+class JsxPropRef:
+    """A prop passed to a capitalized React JSX component."""
+
+    component_name: str
+    prop_name: str
+    enclosing_function: str
+    file: str
+    line: int
+    snippet: str = ""
+
+
+@dataclass(frozen=True)
+class HttpClientDef:
+    """An axios.create({ baseURL: ... }) API client wrapper definition."""
+
+    var_name: str
+    base_url: str
+    is_exported: bool
+    is_default: bool
+    file: str
+    line: int
+
+
+@dataclass(frozen=True)
+class HttpClientCall:
+    """An HTTP method call on an API client wrapper (e.g. api.post('/auth/login'))."""
+
+    receiver_var: str
+    method: str
+    raw_path: str
+    enclosing_function: str
+    file: str
+    line: int
+
+
+@dataclass(frozen=True)
+class MockRef:
+    """A jest.mock(...) or vi.mock(...) target module reference."""
+
+    target_module: str
+    enclosing_function: str
+    file: str
+    line: int
+    snippet: str = ""
+
+
+@dataclass(frozen=True)
+class NextRewrite:
+    """A static source -> destination rewrite entry in next.config.*."""
+
+    source: str
+    destination: str
+    file: str
+    line: int
+
+
+@dataclass(frozen=True)
+class BlindSpot:
+    """A statically unresolvable dynamic construct surfaced explicitly."""
+
+    file: str
+    enclosing_symbol: str
+    line: int
+    kind: str
+    snippet: str
+    severity: str
+
+
+@dataclass(frozen=True)
+class ComponentPropSpec:
+    """Known prop names accepted by a typed TS/TSX React component."""
+
+    component_symbol: str
+    prop_names: tuple[str, ...]
+    props_type: str = ""
+
+
+def deserialize_depends_ref(data: dict[str, Any]) -> DependsRef:
+    """Reconstruct a frozen DependsRef from cached JSON data."""
+    return DependsRef(
+        caller_symbol=str(data["caller_symbol"]),
+        target_expr=str(data["target_expr"]),
+        is_factory_call=bool(data["is_factory_call"]),
+        line=int(data["line"]),
+        source_kind=str(data["source_kind"]),
+    )
+
+
+def deserialize_router_init(data: dict[str, Any]) -> RouterInit:
+    """Reconstruct a frozen RouterInit from cached JSON data."""
+    return RouterInit(
+        var_name=str(data["var_name"]),
+        prefix=str(data.get("prefix", "")),
+        dependencies=tuple(deserialize_depends_ref(d) for d in data.get("dependencies", [])),
+        is_app=bool(data.get("is_app", False)),
+        line=int(data["line"]),
+    )
+
+
+def deserialize_router_mount(data: dict[str, Any]) -> RouterMount:
+    """Reconstruct a frozen RouterMount from cached JSON data."""
+    return RouterMount(
+        parent_var=str(data["parent_var"]),
+        child_expr=str(data["child_expr"]),
+        prefix=str(data.get("prefix", "")),
+        dependencies=tuple(deserialize_depends_ref(d) for d in data.get("dependencies", [])),
+        line=int(data["line"]),
+    )
+
+
+def deserialize_route_declaration(data: dict[str, Any]) -> RouteDeclaration:
+    """Reconstruct a frozen RouteDeclaration from cached JSON data."""
+    return RouteDeclaration(
+        router_var=str(data["router_var"]),
+        handler_symbol=str(data["handler_symbol"]),
+        http_method=str(data["http_method"]),
+        raw_path=str(data["raw_path"]),
+        response_model_expr=str(data.get("response_model_expr", "")),
+        dependencies=tuple(deserialize_depends_ref(d) for d in data.get("dependencies", [])),
+        line=int(data["line"]),
+    )
+
+
+def deserialize_pydantic_model(data: dict[str, Any]) -> PydanticModelInfo:
+    """Reconstruct a frozen PydanticModelInfo from cached JSON data."""
+    return PydanticModelInfo(
+        model_symbol=str(data["model_symbol"]),
+        bases=tuple(str(b) for b in data.get("bases", [])),
+        fields=tuple(
+            PydanticFieldInfo(
+                name=str(f["name"]),
+                annotation=str(f.get("annotation", "")),
+                has_default=bool(f.get("has_default", False)),
+                alias=str(f.get("alias", "")),
+                line=int(f.get("line", 0)),
+            )
+            for f in data.get("fields", [])
+        ),
+        from_attributes=bool(data.get("from_attributes", False)),
+    )
+
+
+def deserialize_component_prop_spec(data: dict[str, Any]) -> ComponentPropSpec:
+    """Reconstruct a frozen ComponentPropSpec from cached JSON data."""
+    return ComponentPropSpec(
+        component_symbol=str(data["component_symbol"]),
+        prop_names=tuple(str(p) for p in data.get("prop_names", [])),
+        props_type=str(data.get("props_type", "")),
+    )
+
+
+BLIND_SPOT_SEVERITY_ORDER: dict[str, int] = {"high": 0, "medium": 1, "low": 2}
+HTTP_VERBS: frozenset[str] = frozenset({"get", "post", "put", "patch", "delete", "request"})
+
+
+def line_snippet(lines: list[str], line_num: int) -> str:
+    """Return a single stripped source line snippet for 1-based ``line_num``."""
+    if not lines or line_num < 1 or line_num > len(lines):
+        return ""
+    return lines[line_num - 1].strip()
+
+
+def finalize_blind_spots(spots: list[BlindSpot]) -> tuple[BlindSpot, ...]:
+    """Deduplicate and deterministically sort extracted BlindSpot records."""
+    dedup = {(s.file, s.enclosing_symbol, s.line, s.kind): s for s in spots}
+    ordered = sorted(
+        dedup.values(),
+        key=lambda s: (
+            BLIND_SPOT_SEVERITY_ORDER.get(s.severity, 9),
+            s.file,
+            s.line,
+            s.kind,
+            s.enclosing_symbol,
+        ),
+    )
+    return tuple(ordered)

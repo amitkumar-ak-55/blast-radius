@@ -14,10 +14,11 @@ import pytest
 from blastradius.cache import DEFAULT_FACTOR_MAX_POINTS, _CALIBRATION_VERSION
 from blastradius.server import (
     _graph_cache,
-    assess_change_risk as mcp_assess_change_risk,
-    get_calibration_status as mcp_get_calibration_status,
+    get_architecture_view as mcp_get_architecture_view,
+    get_blast_radius as mcp_get_blast_radius,
     mcp,
     run_assess_change_risk,
+    run_get_architecture_view,
     run_get_calibration_status,
     run_verify_edit_impact,
     verify_edit_impact as mcp_verify_edit_impact,
@@ -332,14 +333,19 @@ def test_verify_truncation_errors_determinism_and_mcp_wiring(tmp_path: Path) -> 
                 repo_path=str(tmp_path),
             )
         )
-        mcp_s = _run_coro_sync(mcp_get_calibration_status(repo_path=str(tmp_path)))
+        mcp_s = _run_coro_sync(
+            mcp_get_architecture_view(view="calibration", repo_path=str(tmp_path))
+        )
         mcp_r = _run_coro_sync(
-            mcp_assess_change_risk("core.py", 1, repo_path=str(tmp_path), calibrated=False)
+            mcp_get_blast_radius("core.py", 1, repo_path=str(tmp_path), calibrated=False)
         )
     assert buf.getvalue() == ""
     assert mcp_v["file_recall"] == 1.0
     assert mcp_s["runs_count"] == 0
+    assert mcp_s["view"] == "calibration"
     assert mcp_r["calibrated"] is False
+    cal_view = run_get_architecture_view(view="calibration", repo_path=str(tmp_path))
+    assert cal_view["runs_count"] == 0
 
     tool_names = {t.name for t in mcp._tool_manager.list_tools()}
-    assert {"verify_edit_impact", "get_calibration_status"}.issubset(tool_names)
+    assert {"verify_edit_impact", "get_architecture_view", "get_blast_radius"}.issubset(tool_names)

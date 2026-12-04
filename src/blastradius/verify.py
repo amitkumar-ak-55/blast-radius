@@ -22,6 +22,7 @@ from blastradius.cache import (
     MIN_CALIBRATION_RUNS,
     compute_calibration_weights,
     load_calibration,
+    load_pre_edit_snapshot,
     save_calibration,
 )
 from blastradius.graph import (
@@ -33,6 +34,11 @@ from blastradius.graph import (
     is_test_file,
 )
 from blastradius.risk import assess_change_risk_result
+from blastradius.verify_checks import (
+    check_diff_containment,
+    reconcile_change_types,
+    run_cli_typecheck,
+)
 
 _DIFF_MINUS_RE = re.compile(r"^---\s+(?P<path>.+)$")
 _DIFF_PLUS_RE = re.compile(r"^\+\+\+\s+(?P<path>.+)$")
@@ -413,9 +419,10 @@ def verify_edit_impact_result(
     failed_tests: list[str] | None = None,
     passed_tests: list[str] | None = None,
     record_calibration: bool = False,
+    run_typecheck: bool = True,
     cap: int = DEFAULT_CAP,
 ) -> dict[str, Any]:
-    """Compare predicted blast radius/risk against actual diff and test results."""
+    """Compare predicted blast radius/risk against actual diff, AST changes, and tests."""
     if cap < 1:
         raise ValueError(f"cap must be >= 1, got {cap}")
 
@@ -432,33 +439,77 @@ def verify_edit_impact_result(
     targets = _collect_targets(filepath, modified_lines, diff_hunks, repo_root, warnings)
     target_file_set = {t_file for t_file, _ in targets}
 
-    # Merge uncapped blast-radius predictions across target(s)
-    merged_affected: dict[tuple[str, str | None, int], AffectedInfo] = {}
-    merged_tests: dict[str, TestFileInfo] = {}
-    for t_file, t_lines in targets:
-        _, _, _, aff_objs, t_objs = _compute_blast_radius_full(
-            t_file, t_lines, graph, repo_root=repo_root
-        )
-        for dep in aff_objs:
-            key = (dep.file, dep.function, dep.line)
-            prev = merged_affected.get(key)
-            if prev is None or CONFIDENCE_ORDER.get(dep.confidence, 99) < CONFIDENCE_ORDER.get(
-                prev.confidence, 99
-            ):
-                merged_affected[key] = dep
-        for tf in t_objs:
-            prev_tf = merged_tests.get(tf.file)
-            if prev_tf is None:
-                merged_tests[tf.file] = tf
-            else:
-                merged_tests[tf.file] = TestFileInfo(
-                    file=tf.file,
-                    references=sorted(set(prev_tf.references) | set(tf.references)),
-                    confidence=_best_confidence(prev_tf.confidence, tf.confidence),
-                )
+    def _merge_predictions(
+        target_list: list[tuple[str, list[int]]],
+        override_change_type: str | None = None,
+        override_mutation_kind: str | None = None,
+    ) -> tuple[list[AffectedInfo], list[TestFileInfo]]:
+        merged_aff: dict[tuple[str, str | None, int], AffectedInfo] = {}
+        merged_t: dict[str, TestFileInfo] = {}
+        for t_file, t_lines in target_list:
+            snap = load_pre_edit_snapshot(repo_root, t_file)
+            ct = override_change_type or (
+                str(snap["change_type"]) if snap else "signature"
+            )
+            mk = override_mutation_kind or (
+                str(snap["mutation_kind"]) if snap else "breaking_change"
+            )
+            _, _, _, aff_objs, t_objs = _compute_blast_radius_full(
+                t_file, t_lines, graph, repo_root=repo_root, change_type=ct, mutation_kind=mk
+            )
+            for dep in aff_objs:
+                key = (dep.file, dep.function, dep.line)
+                prev = merged_aff.get(key)
+                if prev is None or CONFIDENCE_ORDER.get(dep.confidence, 99) < CONFIDENCE_ORDER.get(
+                    prev.confidence, 99
+                ):
+                    merged_aff[key] = dep
+            for tf in t_objs:
+                prev_tf = merged_t.get(tf.file)
+                if prev_tf is None:
+                    merged_t[tf.file] = tf
+                else:
+                    merged_t[tf.file] = TestFileInfo(
+                        file=tf.file,
+                        references=sorted(set(prev_tf.references) | set(tf.references)),
+                        confidence=_best_confidence(prev_tf.confidence, tf.confidence),
+                    )
+        return list(merged_aff.values()), list(merged_t.values())
 
-    all_affected = list(merged_affected.values())
-    all_test_files = list(merged_tests.values())
+    all_affected, all_test_files = _merge_predictions(targets)
+    initial_pred_files = (
+        {a.file for a in all_affected if not is_test_file(a.file)} - target_file_set
+    )
+
+    ast_classifications, needs_escalation = reconcile_change_types(targets, repo_root)
+    change_type_mismatch_warnings: list[dict[str, Any]] = []
+    reconciled_affected_files: list[str] = []
+    if needs_escalation:
+        full_affected, full_tests = _merge_predictions(
+            targets, override_change_type="signature", override_mutation_kind="breaking_change"
+        )
+        full_pred_files = {
+            a.file for a in full_affected if not is_test_file(a.file)
+        } - target_file_set
+        reconciled_affected_files = sorted(full_pred_files - initial_pred_files)
+        all_affected = full_affected
+        all_test_files = full_tests
+        for cls in ast_classifications:
+            if cls.mismatch:
+                change_type_mismatch_warnings.append({
+                    "actual_change_type": cls.actual_change,
+                    "file": cls.file,
+                    "message": (
+                        f"Pre-edit query used change_type={cls.queried_change_type!r} / "
+                        f"mutation_kind={cls.queried_mutation_kind!r}, but AST diff is "
+                        f"{cls.actual_change!r}; re-ran blast radius at breaking depth."
+                    ),
+                    "missed_under_narrow_scope": reconciled_affected_files,
+                    "queried_change_type": cls.queried_change_type,
+                    "queried_mutation_kind": cls.queried_mutation_kind,
+                })
+
+    diff_containment_warnings = check_diff_containment(diff_hunks, targets, graph, repo_root)
 
     test_summary = parse_test_output(
         test_output,
@@ -531,6 +582,25 @@ def verify_edit_impact_result(
         else:
             warnings.append("could not persist calibration.json; kept verification in memory")
 
+    relevant_files = target_file_set | actual_changed_set | predicted_affected_files
+    boundary_violations = [
+        {
+            "client_file": bv.client_file,
+            "import_chain": list(bv.import_chain),
+            "reason": bv.reason,
+            "server_file": bv.server_file,
+            "severity": bv.severity,
+        }
+        for bv in graph._boundary_violations
+        if bv.client_file in relevant_files or bv.server_file in relevant_files
+    ]
+    tc_result = run_cli_typecheck(
+        repo_root, relevant_files, enabled=run_typecheck
+    )
+    typecheck_diagnostics = list(tc_result.diagnostics)
+    typecheck_notes = list(tc_result.notes)
+    warnings.extend(tc_result.failures)
+
     all_lists = (
         actual_changed_files,
         test_summary.failed_files,
@@ -541,13 +611,26 @@ def verify_edit_impact_result(
         passed_predicted_tests,
         predicted_test_hits,
         unmodified_predicted_files,
+        typecheck_diagnostics,
     )
     truncated = any(len(lst) > cap for lst in all_lists)
 
     result: dict[str, Any] = {
         "actual_changed_files": actual_changed_files[:cap],
         "actual_failed_files": test_summary.failed_files[:cap],
+        "ast_change_classifications": [
+            {
+                "actual_change": c.actual_change,
+                "file": c.file,
+                "mismatch": c.mismatch,
+                "source_basis": c.source_basis,
+            }
+            for c in ast_classifications
+        ],
+        "boundary_violations": boundary_violations[:cap],
         "calibration_recorded": calibration_recorded,
+        "change_type_mismatch_warnings": change_type_mismatch_warnings,
+        "diff_containment_warnings": diff_containment_warnings,
         "file_precision": file_precision,
         "file_recall": file_recall,
         "hit_files": hit_files[:cap],
@@ -556,12 +639,17 @@ def verify_edit_impact_result(
         "missed_test_files": missed_test_files[:cap],
         "passed_predicted_tests": passed_predicted_tests[:cap],
         "predicted_test_hits": predicted_test_hits[:cap],
+        "reconciled_affected_files": reconciled_affected_files[:cap],
         "runner": test_summary.runner,
         "target_files": sorted(target_file_set)[:cap],
         "test_recall": test_recall,
         "truncated": truncated,
+        "typecheck_diagnostics": typecheck_diagnostics[:cap],
+        "typecheck_status": tc_result.status,
         "unmodified_predicted_files": unmodified_predicted_files[:cap],
     }
+    if typecheck_notes:
+        result["typecheck_notes"] = typecheck_notes
     if warnings:
         result["warnings"] = warnings
     return result

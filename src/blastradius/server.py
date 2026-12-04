@@ -24,9 +24,11 @@ except ImportError:  # pragma: no cover — compatibility with mcp v1.x
 
 from blastradius.blast import (
     DEFAULT_CAP,
+    DEFAULT_MAX_TOKENS,
     canonicalize_dict,
     compute_blast_radius,
     get_symbol_callers_result,
+    get_symbol_context_result,
     get_type_definition_result,
     normalize_rel_filepath,
     normalize_scope,
@@ -38,8 +40,10 @@ from blastradius.cache import (
     deserialize_file_facts,
     get_stale_files,
     load_cache,
+    record_pre_edit_snapshot,
     save_cache,
 )
+from blastradius.git_cochange import get_cochange_suggestions
 from blastradius.graph import BlastGraph, build_graph
 from blastradius.indexer import FileFacts, iter_source_files, parse_file, posix_rel
 from blastradius.resolver import resolve_references
@@ -77,6 +81,7 @@ _CALIBRATION_WRITE_TOOL = (
 
 # In-memory cache keyed by resolved repo_root string.
 _graph_cache: dict[str, tuple[BlastGraph, dict[str, FileFacts], dict[str, str]]] = {}
+_stale_files_cache: dict[str, list[dict[str, str]]] = {}
 
 
 def _configure_logging() -> None:
@@ -213,8 +218,33 @@ def _collect_current_hashes(repo_root: Path) -> tuple[dict[str, str], dict[str, 
     return hashes, paths
 
 
-def ensure_graph(repo_root: Path) -> tuple[BlastGraph, list[str]]:
-    """Return a fresh BlastGraph and any deterministic indexing warnings."""
+def _prior_valid_facts(
+    posix_path: str,
+    base_facts: dict[str, FileFacts],
+    disk_entries: dict[str, Any],
+    prior_hashes: dict[str, str],
+) -> tuple[FileFacts | None, str | None]:
+    """Return prior valid LKG FileFacts and hash for posix_path if available."""
+    prior_hash = prior_hashes.get(posix_path)
+    if posix_path in base_facts:
+        pf = base_facts[posix_path]
+        if pf.parse_status == "ok" and prior_hash:
+            return pf, prior_hash
+    entry = disk_entries.get(posix_path)
+    if isinstance(entry, dict) and "facts" in entry and isinstance(entry.get("hash"), str):
+        try:
+            pf = deserialize_file_facts(entry["facts"])
+            if pf.parse_status == "ok":
+                return pf, str(entry["hash"])
+        except (KeyError, TypeError, ValueError):
+            return None, None
+    return None, None
+
+
+def ensure_graph_state(
+    repo_root: Path,
+) -> tuple[BlastGraph, list[str], list[dict[str, str]]]:
+    """Return (BlastGraph, warnings, stale_files) preserving LKG facts on syntax errors."""
     repo_root = repo_root.resolve()
     root_key = str(repo_root)
 
@@ -224,31 +254,40 @@ def ensure_graph(repo_root: Path) -> tuple[BlastGraph, list[str]]:
         mem_graph, mem_facts, mem_hashes = _graph_cache[root_key]
         changed, deleted = get_stale_files(mem_hashes, current_hashes)
         if not changed and not deleted:
-            return mem_graph, _collect_warnings(mem_facts)
+            return (
+                mem_graph,
+                _collect_warnings(mem_facts),
+                list(_stale_files_cache.get(root_key, [])),
+            )
         base_facts = dict(mem_facts)
+        prior_hashes = dict(mem_hashes)
         disk_entries: dict[str, Any] = {
             p: build_cache_entry(mem_hashes[p], f) for p, f in mem_facts.items() if p in mem_hashes
         }
     else:
         disk_entries = load_cache(repo_root)
-        cached_hashes = {
+        prior_hashes = {
             p: entry["hash"]
             for p, entry in disk_entries.items()
             if isinstance(entry, dict) and isinstance(entry.get("hash"), str)
         }
-        changed, deleted = get_stale_files(cached_hashes, current_hashes)
+        changed, deleted = get_stale_files(prior_hashes, current_hashes)
         base_facts = {}
 
     file_facts: dict[str, FileFacts] = {}
+    effective_hashes: dict[str, str] = {}
     new_cache_entries: dict[str, Any] = {}
+    stale_files: list[dict[str, str]] = []
+    lkg_warnings: list[str] = []
 
     for posix_path, file_hash in current_hashes.items():
         if posix_path in changed:
             continue
         if posix_path in base_facts:
             file_facts[posix_path] = base_facts[posix_path]
+            effective_hashes[posix_path] = prior_hashes.get(posix_path, file_hash)
             new_cache_entries[posix_path] = disk_entries.get(
-                posix_path, build_cache_entry(file_hash, base_facts[posix_path])
+                posix_path, build_cache_entry(effective_hashes[posix_path], base_facts[posix_path])
             )
             continue
         entry = disk_entries.get(posix_path)
@@ -256,6 +295,7 @@ def ensure_graph(repo_root: Path) -> tuple[BlastGraph, list[str]]:
             try:
                 facts = deserialize_file_facts(entry["facts"])
                 file_facts[posix_path] = facts
+                effective_hashes[posix_path] = prior_hashes.get(posix_path, file_hash)
                 new_cache_entries[posix_path] = entry
                 continue
             except (KeyError, TypeError, ValueError) as exc:
@@ -273,18 +313,44 @@ def ensure_graph(repo_root: Path) -> tuple[BlastGraph, list[str]]:
             if fpath is None:
                 continue
             facts = parse_file(fpath, repo_root)
+            if facts.parse_status == "parse_error_stale":
+                prior_facts, prior_hash = _prior_valid_facts(
+                    posix_path, base_facts, disk_entries, prior_hashes
+                )
+                err_msg = facts.parse_error or (
+                    facts.warnings[0] if facts.warnings else f"syntax error in {posix_path}"
+                )
+                if prior_facts is not None and prior_hash is not None:
+                    file_facts[posix_path] = prior_facts
+                    effective_hashes[posix_path] = prior_hash
+                    new_cache_entries[posix_path] = build_cache_entry(prior_hash, prior_facts)
+                    stale_files.append({"error": err_msg, "file": posix_path})
+                    lkg_warnings.append(
+                        f"LKG cache preserved for {posix_path} due to parse error: {err_msg}"
+                    )
+                    continue
+                stale_files.append({"error": err_msg, "file": posix_path})
             file_facts[posix_path] = facts
+            effective_hashes[posix_path] = current_hashes[posix_path]
             new_cache_entries[posix_path] = build_cache_entry(
                 current_hashes[posix_path], facts
             )
 
-    warnings = _collect_warnings(file_facts)
+    stale_files.sort(key=lambda s: s["file"])
+    warnings = _collect_warnings(file_facts) + lkg_warnings
     if not save_cache(repo_root, new_cache_entries):
         warnings.append("cache write failed; running with in-memory index")
 
     resolution = resolve_references(file_facts, repo_root)
     graph = build_graph(resolution, file_facts)
-    _graph_cache[root_key] = (graph, file_facts, current_hashes)
+    _graph_cache[root_key] = (graph, file_facts, effective_hashes)
+    _stale_files_cache[root_key] = list(stale_files)
+    return graph, warnings, stale_files
+
+
+def ensure_graph(repo_root: Path) -> tuple[BlastGraph, list[str]]:
+    """Return a fresh BlastGraph and any deterministic indexing warnings."""
+    graph, warnings, _ = ensure_graph_state(repo_root)
     return graph, warnings
 
 
@@ -335,25 +401,139 @@ def run_get_blast_radius(
     repo_path: str | None = None,
     cap: int = DEFAULT_CAP,
     mcp_roots: list[Path] | None = None,
+    change_type: str = "signature",
+    mutation_kind: str = "breaking_change",
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    calibrated: bool = False,
 ) -> dict[str, Any]:
-    """Synchronous implementation of ``get_blast_radius``."""
+    """Synchronous implementation of consolidated ``get_blast_radius``."""
     try:
         repo_root = resolve_repo_root(
             repo_path, mcp_roots=mcp_roots, hint_filepath=filepath
         )
         rel_filepath = normalize_rel_filepath(filepath, repo_root)
         parsed_lines = parse_modified_lines(modified_lines)
-        graph, warnings = ensure_graph(repo_root)
+        graph, warnings, stale_files = ensure_graph_state(repo_root)
+        root_key = str(repo_root.resolve())
+        cached_entry = _graph_cache.get(root_key)
+        mem_facts_for_cov = cached_entry[1] if cached_entry is not None else None
         result = compute_blast_radius(
-            rel_filepath, parsed_lines, graph, cap=cap, repo_root=repo_root
+            rel_filepath,
+            parsed_lines,
+            graph,
+            cap=cap,
+            repo_root=repo_root,
+            change_type=change_type,
+            mutation_kind=mutation_kind,
+            max_tokens=max_tokens,
+            file_facts=mem_facts_for_cov,
         )
+        risk_res = assess_change_risk_result(
+            rel_filepath,
+            parsed_lines,
+            graph,
+            cap=cap,
+            repo_root=repo_root,
+            calibrated=calibrated,
+        )
+        static_affected_files = {
+            str(entry.get("file", ""))
+            for entry in result.get("affected", [])
+            if isinstance(entry, dict)
+        }
+        co_change_files = get_cochange_suggestions(
+            repo_root,
+            rel_filepath,
+            exclude_files=static_affected_files,
+        )
+        result["calibrated"] = risk_res["calibrated"]
+        result["co_change_files"] = co_change_files
+        result["contracts"] = risk_res["hidden_contracts"]
+        result["risk_factors"] = risk_res["factors"]
+        result["risk_level"] = risk_res["risk_level"]
+        result["risk_score"] = risk_res["risk_score"]
+        result["stale_files"] = stale_files
+        result["total_contracts"] = risk_res["total_contracts"]
+        warnings = list(warnings) + list(risk_res.get("warnings", []))
+
+        if cached_entry is not None:
+            _, mem_facts, mem_hashes = cached_entry
+            if rel_filepath in mem_facts:
+                high_fan_in = sorted({
+                    f
+                    for f, syms in graph._file_to_symbols.items()
+                    if any(len(graph.get_callers(qn)) >= 5 for qn in syms)
+                })
+                record_pre_edit_snapshot(
+                    repo_root,
+                    rel_filepath,
+                    mem_hashes.get(rel_filepath, ""),
+                    mem_facts[rel_filepath],
+                    modified_lines=parsed_lines,
+                    change_type=change_type,
+                    mutation_kind=mutation_kind,
+                    edit_scope=result.get("edit_scope"),
+                    high_fan_in_files=high_fan_in,
+                )
     except (ValueError, OSError) as exc:
         return canonicalize_dict({
             "affected": [],
+            "blind_spots": [],
+            "boundary_violations": [],
+            "calibrated": False,
+            "change_type": change_type,
+            "co_change_files": [],
+            "contracts": [],
             "error": str(exc),
+            "layer_2_modules": [],
+            "mutation_kind": mutation_kind,
+            "risk_factors": [],
+            "risk_level": "low",
+            "risk_score": 0,
             "source_definitions": [],
+            "stale_files": [],
             "test_files": [],
             "total_affected": 0,
+            "total_contracts": 0,
+            "truncated": False,
+        })
+    if warnings:
+        result["warnings"] = warnings
+    return canonicalize_dict(result)
+
+
+def run_get_symbol_context(
+    symbol: str,
+    scope: str = "repo",
+    include_body: bool = False,
+    repo_path: str | None = None,
+    cap: int = DEFAULT_CAP,
+    mcp_roots: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Synchronous implementation of consolidated ``get_symbol_context``."""
+    try:
+        repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
+        if not symbol or not symbol.strip():
+            raise ValueError("symbol must not be empty")
+        norm_scope = normalize_scope(scope, repo_root)
+        graph, warnings = ensure_graph(repo_root)
+        result = get_symbol_context_result(
+            symbol,
+            graph,
+            scope=norm_scope,
+            include_body=include_body,
+            cap=cap,
+            repo_root=repo_root,
+        )
+    except (ValueError, OSError) as exc:
+        return canonicalize_dict({
+            "ambiguous": False,
+            "callers": [],
+            "definitions": [],
+            "error": str(exc),
+            "grouped_callers": {},
+            "symbol": symbol,
+            "total_callers": 0,
             "truncated": False,
         })
     if warnings:
@@ -502,6 +682,7 @@ def run_verify_edit_impact(
     failed_tests: list[str] | None = None,
     passed_tests: list[str] | None = None,
     record_calibration: bool = False,
+    run_typecheck: bool = True,
     repo_path: str | None = None,
     cap: int = DEFAULT_CAP,
     mcp_roots: list[Path] | None = None,
@@ -511,7 +692,7 @@ def run_verify_edit_impact(
         repo_root = resolve_repo_root(
             repo_path, mcp_roots=mcp_roots, hint_filepath=filepath
         )
-        graph, graph_warnings = ensure_graph(repo_root)
+        graph, graph_warnings, stale_files = ensure_graph_state(repo_root)
         result = verify_edit_impact_result(
             graph=graph,
             repo_root=repo_root,
@@ -522,13 +703,19 @@ def run_verify_edit_impact(
             failed_tests=failed_tests,
             passed_tests=passed_tests,
             record_calibration=record_calibration,
+            run_typecheck=run_typecheck,
             cap=cap,
         )
+        result["stale_files"] = stale_files
     except (ValueError, OSError) as exc:
         return canonicalize_dict({
             "actual_changed_files": [],
             "actual_failed_files": [],
+            "ast_change_classifications": [],
+            "boundary_violations": [],
             "calibration_recorded": False,
+            "change_type_mismatch_warnings": [],
+            "diff_containment_warnings": [],
             "error": str(exc),
             "file_precision": None,
             "file_recall": None,
@@ -538,10 +725,13 @@ def run_verify_edit_impact(
             "missed_test_files": [],
             "passed_predicted_tests": [],
             "predicted_test_hits": [],
+            "reconciled_affected_files": [],
             "runner": "unknown",
+            "stale_files": [],
             "target_files": [],
             "test_recall": None,
             "truncated": False,
+            "typecheck_diagnostics": [],
             "unmodified_predicted_files": [],
         })
     merged_warnings = list(graph_warnings) + list(result.get("warnings", []))
@@ -607,49 +797,73 @@ def run_get_hidden_contracts(
 
 
 @mcp.tool(annotations=_READ_ONLY_TOOL)
-async def get_symbol_callers(
-    symbol_name: str,
-    scope: str = "repo",
-    repo_path: str | None = None,
-    ctx: Context | None = None,
-) -> dict[str, Any]:
-    """Return every static call site for a symbol across the repository."""
-    roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-    return run_get_symbol_callers(
-        symbol_name=symbol_name,
-        scope=scope,
-        repo_path=repo_path,
-        mcp_roots=roots,
-    )
-
-
-@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def get_blast_radius(
     filepath: str,
     modified_lines: int | list[int] | str,
+    change_type: str = "signature",
+    mutation_kind: str = "breaking_change",
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    calibrated: bool = False,
     repo_path: str | None = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """Map planned or modified lines to downstream files, affected functions, and tests."""
+    """Return impact, tests, risk score, contracts, blind spots, and edit scope."""
     roots = await _extract_mcp_roots(ctx) if repo_path is None else []
     return run_get_blast_radius(
         filepath=filepath,
         modified_lines=modified_lines,
+        change_type=change_type,
+        mutation_kind=mutation_kind,
+        max_tokens=max_tokens,
+        calibrated=calibrated,
         repo_path=repo_path,
         mcp_roots=roots,
     )
 
 
 @mcp.tool(annotations=_READ_ONLY_TOOL)
-async def get_type_definition(
+async def get_symbol_context(
     symbol: str,
+    scope: str = "repo",
+    include_body: bool = False,
     repo_path: str | None = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """Return signature, first docstring line, decorators, and annotations without the body."""
+    """Return signature, schema/JSX props, optional body, and callers for a symbol."""
     roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-    return run_get_type_definition(
+    return run_get_symbol_context(
         symbol=symbol,
+        scope=scope,
+        include_body=include_body,
+        repo_path=repo_path,
+        mcp_roots=roots,
+    )
+
+
+@mcp.tool(annotations=_CALIBRATION_WRITE_TOOL)
+async def verify_edit_impact(
+    filepath: str | None = None,
+    modified_lines: int | list[int] | str | None = None,
+    diff_text: str | None = None,
+    test_output: str = "",
+    failed_tests: list[str] | None = None,
+    passed_tests: list[str] | None = None,
+    record_calibration: bool = False,
+    run_typecheck: bool = True,
+    repo_path: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Verify diff containment, AST change type, typecheck diagnostics, and test impact."""
+    roots = await _extract_mcp_roots(ctx) if repo_path is None else []
+    return run_verify_edit_impact(
+        filepath=filepath,
+        modified_lines=modified_lines,
+        diff_text=diff_text,
+        test_output=test_output,
+        failed_tests=failed_tests,
+        passed_tests=passed_tests,
+        record_calibration=record_calibration,
+        run_typecheck=run_typecheck,
         repo_path=repo_path,
         mcp_roots=roots,
     )
@@ -661,7 +875,7 @@ async def trace_error(
     repo_path: str | None = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """Map a pasted stack trace to in-repo definitions, direct callers, and tests."""
+    """Map pasted stack frames to definitions, direct callers, and affected tests."""
     roots = await _extract_mcp_roots(ctx) if repo_path is None else []
     return run_trace_error(
         traceback_text=traceback_text,
@@ -678,89 +892,13 @@ async def get_architecture_view(
     layer_rules: dict[str, Any] | None = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """Return read-only architecture views derived from the dependency graph."""
+    """Return read-only graph architecture or calibration views across the repository."""
     roots = await _extract_mcp_roots(ctx) if repo_path is None else []
     return run_get_architecture_view(
         view=view,
         scope=scope,
         repo_path=repo_path,
         layer_rules=layer_rules,
-        mcp_roots=roots,
-    )
-
-
-@mcp.tool(annotations=_READ_ONLY_TOOL)
-async def assess_change_risk(
-    filepath: str,
-    modified_lines: int | list[int] | str,
-    repo_path: str | None = None,
-    calibrated: bool = False,
-    ctx: Context | None = None,
-) -> dict[str, Any]:
-    """Score change risk (0-100) with explainable factors and hidden contracts."""
-    roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-    return run_assess_change_risk(
-        filepath=filepath,
-        modified_lines=modified_lines,
-        repo_path=repo_path,
-        mcp_roots=roots,
-        calibrated=calibrated,
-    )
-
-
-@mcp.tool(annotations=_READ_ONLY_TOOL)
-async def get_hidden_contracts(
-    filepath: str | None = None,
-    scope: str = "repo",
-    repo_path: str | None = None,
-    ctx: Context | None = None,
-) -> dict[str, Any]:
-    """Return shared env keys, mutable module globals, and HTTP/RPC contracts."""
-    roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-    return run_get_hidden_contracts(
-        filepath=filepath,
-        scope=scope,
-        repo_path=repo_path,
-        mcp_roots=roots,
-    )
-
-
-@mcp.tool(annotations=_CALIBRATION_WRITE_TOOL)
-async def verify_edit_impact(
-    filepath: str | None = None,
-    modified_lines: int | list[int] | str | None = None,
-    diff_text: str | None = None,
-    test_output: str = "",
-    failed_tests: list[str] | None = None,
-    passed_tests: list[str] | None = None,
-    record_calibration: bool = False,
-    repo_path: str | None = None,
-    ctx: Context | None = None,
-) -> dict[str, Any]:
-    """Verify pre-edit predictions against diff and test output, optionally calibrating weights."""
-    roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-    return run_verify_edit_impact(
-        filepath=filepath,
-        modified_lines=modified_lines,
-        diff_text=diff_text,
-        test_output=test_output,
-        failed_tests=failed_tests,
-        passed_tests=passed_tests,
-        record_calibration=record_calibration,
-        repo_path=repo_path,
-        mcp_roots=roots,
-    )
-
-
-@mcp.tool(annotations=_READ_ONLY_TOOL)
-async def get_calibration_status(
-    repo_path: str | None = None,
-    ctx: Context | None = None,
-) -> dict[str, Any]:
-    """Return observed breakage calibration stats and adjusted factor weights."""
-    roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-    return run_get_calibration_status(
-        repo_path=repo_path,
         mcp_roots=roots,
     )
 

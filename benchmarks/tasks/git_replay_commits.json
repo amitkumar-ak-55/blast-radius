@@ -1,0 +1,15 @@
+{
+  "description": "Fixed 9 pre-v1.0.0 multi-file commits from early blastradius history for deterministic git-replay evaluation.",
+  "repo": "blastradius",
+  "commits": [
+    "49c4a37ba9ea43f99f597ad85efee74bf10bb7d6",
+    "42bf4816930808306d49acd27ee0a5ee39b94a1c",
+    "66c7580a8b0776667822a378877f2aa2dc57f855",
+    "6669298add9a543d980f243a1ce4a3545bc0e8b7",
+    "f9ae19fcce9cfbd76ec1fc1726d0e943ebd88fb0",
+    "eb198af73ab4b4ba0e80155b6c71695d49e2e623",
+    "8146fc48be6652e2755e6066efda653e16ee5b3c",
+    "ea49bf228fa3a4cc20096ed2b13b37428219d6fc",
+    "0d38e161a079d6af301aba57ab30157b24dffb6e"
+  ]
+}

@@ -10,7 +10,25 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
+
+from blastradius.extractors.models import (
+    AttrAccessRef,
+    BlindSpot,
+    ComponentPropSpec,
+    DependsRef,
+    FactoryReturn,
+    HttpClientCall,
+    HttpClientDef,
+    JsxPropRef,
+    MockRef,
+    NextRewrite,
+    PydanticModelInfo,
+    RouteDeclaration,
+    RouterInit,
+    RouterMount,
+)
 
 PYTHON_EXTENSIONS: tuple[str, ...] = (".py",)
 TS_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".js", ".jsx")
@@ -147,6 +165,25 @@ class FileFacts:
     exported_names: list[str] = field(default_factory=list)
     default_export: str = ""
     reexports: list[ImportInfo] = field(default_factory=list)
+    parse_status: Literal["ok", "parse_error_stale"] = "ok"
+    parse_error: str | None = None
+    depends_refs: list[DependsRef] = field(default_factory=list)
+    router_inits: list[RouterInit] = field(default_factory=list)
+    router_mounts: list[RouterMount] = field(default_factory=list)
+    route_declarations: list[RouteDeclaration] = field(default_factory=list)
+    factory_returns: list[FactoryReturn] = field(default_factory=list)
+    pydantic_models: list[PydanticModelInfo] = field(default_factory=list)
+    attr_accesses: list[AttrAccessRef] = field(default_factory=list)
+    is_client_component: bool = False
+    is_server_module: bool = False
+    app_router_role: str = ""
+    jsx_props: list[JsxPropRef] = field(default_factory=list)
+    component_props: list[ComponentPropSpec] = field(default_factory=list)
+    http_client_defs: list[HttpClientDef] = field(default_factory=list)
+    http_client_calls: list[HttpClientCall] = field(default_factory=list)
+    mock_refs: list[MockRef] = field(default_factory=list)
+    next_rewrites: list[NextRewrite] = field(default_factory=list)
+    blind_spots: list[BlindSpot] = field(default_factory=list)
 
 
 def posix_rel(path: Path, root: Path) -> str:
@@ -179,6 +216,17 @@ def module_path_for_file(posix_file: str) -> str:
     elif p == "index":
         return "index"
     return p.replace("/", ".")
+
+
+def _matches_extensions(rel_or_name: str, extensions: tuple[str, ...]) -> bool:
+    """Return True if path matches extensions or is a Next.js config file."""
+    if rel_or_name.endswith(extensions):
+        return True
+    if extensions == SUPPORTED_EXTENSIONS:
+        base = rel_or_name.rsplit("/", 1)[-1]
+        if base in ("next.config.mjs", "next.config.cjs"):
+            return True
+    return False
 
 
 def should_skip_dir(name: str) -> bool:
@@ -300,7 +348,7 @@ def _iter_files_git(
                 file=sys.stderr,
             )
             continue
-        if not rel_posix.endswith(extensions):
+        if not _matches_extensions(rel_posix, extensions):
             continue
         parts = rel_posix.split("/")
         if any(should_skip_dir(seg) for seg in parts[:-1]):
@@ -363,7 +411,7 @@ def _iter_files_walk(repo_root: Path, extensions: tuple[str, ...]) -> list[Path]
         dirnames[:] = kept_dirs
 
         for fname in sorted(filenames):
-            if not fname.endswith(extensions):
+            if not _matches_extensions(fname, extensions):
                 continue
             fpath = dp / fname
             rel = posix_rel(fpath, repo_root)
@@ -430,6 +478,16 @@ def _expr_name(node: ast.expr) -> str | None:
             parts.append(cur.id)
             return ".".join(reversed(parts))
     return None
+
+
+def _annotated_type_name(annotation: ast.expr) -> str | None:
+    """Return dotted type name, unwrapping ``Annotated[T, ...]`` when present."""
+    if isinstance(annotation, ast.Subscript):
+        outer = _expr_name(annotation.value)
+        if outer and outer.rsplit(".", 1)[-1] == "Annotated":
+            if isinstance(annotation.slice, ast.Tuple) and annotation.slice.elts:
+                return _expr_name(annotation.slice.elts[0])
+    return _expr_name(annotation)
 
 
 def _decorator_name(node: ast.expr) -> str:
@@ -745,7 +803,10 @@ class _FactExtractor(ast.NodeVisitor):
 
     def _make_qualified(self, name: str) -> str:
         module_prefix = module_path_for_file(self.file)
+        enclosing_kind = self._kind_stack[-1] if self._kind_stack else None
         if self._scope_stack:
+            if enclosing_kind in ("function", "method"):
+                return f"{module_prefix}.{'.'.join(self._scope_stack)}.<locals>.{name}"
             return f"{module_prefix}.{'.'.join(self._scope_stack)}.{name}"
         return f"{module_prefix}.{name}"
 
@@ -828,10 +889,13 @@ class _FactExtractor(ast.NodeVisitor):
         all_args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
         for a in all_args:
             if a.annotation:
-                ann_name = _expr_name(a.annotation)
+                ann_name = _annotated_type_name(a.annotation)
                 if ann_name:
                     local_types[a.arg] = ann_name
 
+        pushed_locals = enclosing_kind in ("function", "method")
+        if pushed_locals:
+            self._scope_stack.append("<locals>")
         self._scope_stack.append(node.name)
         self._kind_stack.append(kind)
         self._local_types_stack.append(local_types)
@@ -848,8 +912,11 @@ class _FactExtractor(ast.NodeVisitor):
         self._local_types_stack.pop()
         self._kind_stack.pop()
         self._scope_stack.pop()
+        if pushed_locals:
+            self._scope_stack.pop()
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        enclosing_kind = self._kind_stack[-1] if self._kind_stack else None
         qname = self._make_qualified(node.name)
         self._record_decorators(node.decorator_list, self._current_scope)
 
@@ -879,6 +946,9 @@ class _FactExtractor(ast.NodeVisitor):
             )
         )
 
+        pushed_locals = enclosing_kind in ("function", "method")
+        if pushed_locals:
+            self._scope_stack.append("<locals>")
         self._scope_stack.append(node.name)
         self._kind_stack.append("class")
         self._local_types_stack.append({})
@@ -887,6 +957,8 @@ class _FactExtractor(ast.NodeVisitor):
         self._local_types_stack.pop()
         self._kind_stack.pop()
         self._scope_stack.pop()
+        if pushed_locals:
+            self._scope_stack.pop()
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -916,7 +988,7 @@ class _FactExtractor(ast.NodeVisitor):
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if isinstance(node.target, ast.Name):
-            ann_name = _expr_name(node.annotation)
+            ann_name = _annotated_type_name(node.annotation)
             if ann_name:
                 self._current_locals[node.target.id] = ann_name
         self._record_type_refs(node.annotation, node.lineno)
@@ -1148,24 +1220,20 @@ def read_source_file(
     return posix, source, lines, []
 
 
-def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
-    """Parse a single Python or TypeScript/JS file into normalized FileFacts."""
-    posix, source, lines, warnings = read_source_file(filepath, repo_root)
-    lang = language_for_file(posix)
-    if source is None:
-        return FileFacts(file=posix, language=lang, warnings=warnings)
-
-    if lang == "typescript":
-        from blastradius.ts_parser import parse_ts_source
-
-        return parse_ts_source(posix, source, lines)
-
+def parse_python_source(posix: str, source: str, lines: list[str]) -> FileFacts:
+    """Parse already-decoded Python source text into FileFacts."""
     try:
         tree = ast.parse(source, filename=posix)
     except SyntaxError as exc:
         msg = f"syntax error in {posix}: {exc}"
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
-        return FileFacts(file=posix, language="python", warnings=[msg])
+        return FileFacts(
+            file=posix,
+            language="python",
+            warnings=[msg],
+            parse_status="parse_error_stale",
+            parse_error=msg,
+        )
 
     mod_globals = _collect_py_module_globals(tree)
     extractor = _FactExtractor(posix, lines, module_globals=mod_globals)
@@ -1183,7 +1251,38 @@ def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
         if d.qualified_name not in concrete_qnames
         or not any(dec == "overload" or dec.endswith(".overload") for dec in d.decorators)
     ]
+
+    from blastradius.extractors.blind_spots import extract_python_blind_spots
+    from blastradius.extractors.fastapi_pydantic import extract_fastapi_pydantic
+
+    mod_prefix = module_path_for_file(posix)
+    fp = extract_fastapi_pydantic(tree, posix, mod_prefix, lines)
+    extractor.facts.depends_refs.extend(fp.depends_refs)
+    extractor.facts.router_inits.extend(fp.router_inits)
+    extractor.facts.router_mounts.extend(fp.router_mounts)
+    extractor.facts.route_declarations.extend(fp.route_declarations)
+    extractor.facts.factory_returns.extend(fp.factory_returns)
+    extractor.facts.pydantic_models.extend(fp.pydantic_models)
+    extractor.facts.attr_accesses.extend(fp.attr_accesses)
+    extractor.facts.blind_spots.extend(
+        extract_python_blind_spots(tree, posix, mod_prefix, lines)
+    )
     return extractor.facts
+
+
+def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
+    """Parse a single Python or TypeScript/JS file into normalized FileFacts."""
+    posix, source, lines, warnings = read_source_file(filepath, repo_root)
+    lang = language_for_file(posix)
+    if source is None:
+        return FileFacts(file=posix, language=lang, warnings=warnings)
+
+    if lang == "typescript" or posix.endswith(".mjs"):
+        from blastradius.ts_parser import parse_ts_source
+
+        return parse_ts_source(posix, source, lines)
+
+    return parse_python_source(posix, source, lines)
 
 
 def index_repo(repo_root: Path) -> dict[str, FileFacts]:

@@ -1,0 +1,233 @@
+"""End-to-end v1.0.0 verification on fullstack_rbac_repo and committed benchmarks."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from blastradius import __version__
+from blastradius.server import (
+    _graph_cache,
+    ensure_graph_state,
+    run_get_blast_radius,
+    run_get_symbol_context,
+    run_verify_edit_impact,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+FULLSTACK_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "fullstack_rbac_repo"
+BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
+
+
+def test_fullstack_anchor_case_fastapi_di_pydantic_and_cross_stack() -> None:
+    """Verify nested FastAPI routers, DI factory closures, Pydantic DTOs, and HTTP contracts."""
+    _graph_cache.clear()
+    try:
+        graph, _, _ = ensure_graph_state(FULLSTACK_FIXTURE)
+        server_paths = {
+            ep.path
+            for _norm, items in graph._endpoints_by_norm_path.items()
+            for ep, _is_param in items
+            if ep.role == "server"
+        }
+        assert len(server_paths) >= 11
+        assert "/api/v1/auth/me" in server_paths
+        assert "/api/v1/orders/{order_id}/cancel" in server_paths
+        assert "/api/v1/admin/users/{user_id}/role" in server_paths
+
+        # Editing get_current_user reaches orders, auth, admin (via require_role closure), and TS
+        user_blast = run_get_blast_radius(
+            "backend/app/deps.py", 22, repo_path=str(FULLSTACK_FIXTURE), change_type="signature"
+        )
+        aff_files = {a["file"] for a in user_blast["affected"]}
+        assert {
+            "backend/app/routers/auth.py",
+            "backend/app/routers/orders.py",
+            "backend/app/routers/admin.py",
+            "frontend/src/lib/apiClient.ts",
+            "frontend/src/hooks/useAuth.ts",
+            "frontend/src/app/dashboard/page.tsx",
+        } <= aff_files
+
+        # Editing read_me surfaces explicit GET /api/v1/auth/me API contract to apiClient.ts
+        me_blast = run_get_blast_radius(
+            "backend/app/routers/auth.py",
+            20,
+            repo_path=str(FULLSTACK_FIXTURE),
+            change_type="return_type",
+        )
+        assert any(
+            c["kind"] == "api_contract" and c["name"] == "GET /api/v1/auth/me"
+            for c in me_blast["contracts"]
+        )
+        assert any(
+            a["file"] == "frontend/src/lib/apiClient.ts" and a["confidence"] == "direct"
+            for a in me_blast["affected"]
+        )
+
+        # TokenPayload schema change captures all dependencies, routers, and tests
+        dto_blast = run_get_blast_radius(
+            "backend/app/models/auth.py",
+            8,
+            repo_path=str(FULLSTACK_FIXTURE),
+            change_type="schema_or_dto",
+        )
+        test_files = {t["file"] for t in dto_blast["test_files"]}
+        assert {
+            "backend/tests/test_rbac_api.py",
+            "backend/tests/test_orders_api.py",
+            "frontend/src/components/Navbar.test.tsx",
+            "frontend/src/hooks/useAuth.test.ts",
+        } <= test_files
+    finally:
+        shutil.rmtree(FULLSTACK_FIXTURE / ".blastradius", ignore_errors=True)
+
+
+def test_fullstack_nextjs_edit_scope_jsx_props_and_mocks() -> None:
+    """Verify tight edit_scope in 300-line Navbar.tsx, JSX props, and vi.mock test hit."""
+    _graph_cache.clear()
+    try:
+        blast = run_get_blast_radius(
+            "frontend/src/components/Navbar.tsx",
+            213,
+            repo_path=str(FULLSTACK_FIXTURE),
+            change_type="jsx_prop",
+        )
+        scope = blast.get("edit_scope")
+        assert scope is not None
+        assert scope["file_total_lines"] >= 300
+        start, end = scope["editable_line_span"]
+        assert (end - start) <= 35
+
+        aff = {a["file"]: a["confidence"] for a in blast["affected"]}
+        assert aff["frontend/src/app/dashboard/page.tsx"] == "direct"
+        assert aff["frontend/src/app/layout.tsx"] == "via-import"
+        assert any(
+            t["file"] == "frontend/src/components/Navbar.test.tsx" for t in blast["test_files"]
+        )
+
+        ctx = run_get_symbol_context(
+            "ThemeIconButton", include_body=True, repo_path=str(FULLSTACK_FIXTURE)
+        )
+        assert ctx["definitions"]
+        assert "theme" in str(ctx["definitions"][0]) or ctx["callers"]
+        assert any(c["file"] == "frontend/src/app/dashboard/page.tsx" for c in ctx["callers"])
+    finally:
+        shutil.rmtree(FULLSTACK_FIXTURE / ".blastradius", ignore_errors=True)
+
+
+def test_fullstack_post_edit_verify_impact_diff_containment(tmp_path: Path) -> None:
+    """Verify verify_edit_impact flags undeclared breakage and un-updated callers on copy."""
+    repo_copy = tmp_path / "rbac"
+    shutil.copytree(
+        FULLSTACK_FIXTURE,
+        repo_copy,
+        ignore=shutil.ignore_patterns(".blastradius", "__pycache__", ".pytest_cache"),
+    )
+    _graph_cache.clear()
+    run_get_blast_radius(
+        "backend/app/deps.py", 29, repo_path=str(repo_copy), change_type="signature"
+    )
+
+    deps_path = repo_copy / "backend" / "app" / "deps.py"
+    old_src = deps_path.read_text(encoding="utf-8")
+    new_src = old_src.replace(
+        "def require_role(required_role: str)",
+        "def require_role(required_role: str, audit: bool)",
+    )
+    deps_path.write_text(new_src, encoding="utf-8")
+
+    diff_text = (
+        "--- a/backend/app/deps.py\n"
+        "+++ b/backend/app/deps.py\n"
+        "@@ -29 +29 @@\n"
+        "-def require_role(required_role: str) -> Callable[[TokenPayload], TokenPayload]:\n"
+        "+def require_role(required_role: str, audit: bool) -> "
+        "Callable[[TokenPayload], TokenPayload]:\n"
+    )
+    res = run_verify_edit_impact(
+        filepath="backend/app/deps.py",
+        modified_lines=29,
+        diff_text=diff_text,
+        failed_tests=["backend/tests/test_rbac_api.py"],
+        repo_path=str(repo_copy),
+        run_typecheck=False,
+    )
+    actual_changes = {c["actual_change"] for c in res["ast_change_classifications"]}
+    assert "signature_changed" in actual_changes
+    assert "backend/app/routers/admin.py" in res["unmodified_predicted_files"]
+    assert "backend/tests/test_rbac_api.py" in res["predicted_test_hits"]
+    assert res["missed_test_files"] == []
+    assert res["test_recall"] == 1.0
+
+
+def test_committed_fullstack_and_git_replay_benchmarks() -> None:
+    """Validate committed v1.0.0 fullstack and git-replay benchmark artifacts."""
+    assert __version__ == "1.0.0"
+    tasks = json.loads((BENCHMARKS_DIR / "tasks" / "tasks_fullstack.json").read_text("utf-8"))
+    fs_eval = json.loads((BENCHMARKS_DIR / "results" / "fullstack_eval.json").read_text("utf-8"))
+    git_eval = json.loads((BENCHMARKS_DIR / "results" / "git_replay_eval.json").read_text("utf-8"))
+
+    assert fs_eval["mode"] == "static_fullstack"
+    assert fs_eval["task_count"] == len(tasks) == 8
+    assert fs_eval["runs_per_task"] == 3
+    assert fs_eval["schema_overhead"]["tool_count"] == 5
+    assert fs_eval["schema_overhead"]["pct_reduction_vs_v05"] > 20.0
+    assert (
+        fs_eval["summary"]["v1_f1"]["median"]
+        > fs_eval["summary"]["lexical_baseline_f1"]["median"]
+    )
+    assert fs_eval["summary"]["v1_recall"]["median"] == 1.0
+    assert fs_eval["summary"]["v1_test_recall"]["median"] == 1.0
+
+    assert git_eval["mode"] == "git_replay"
+    assert git_eval["commit_count"] >= 5
+    assert (
+        git_eval["summary"]["v1_f1"]["mean"]
+        > git_eval["summary"]["lexical_baseline_f1"]["mean"]
+    )
+    assert (
+        git_eval["summary"]["v1_recall"]["mean"]
+        > git_eval["summary"]["lexical_baseline_recall"]["mean"]
+    )
+
+
+def test_pinned_git_replay_commits_exist_unless_shallow() -> None:
+    """Verify pinned 40-char git-replay SHAs exist on full clones; skip cleanly when shallow."""
+    manifest_path = BENCHMARKS_DIR / "tasks" / "git_replay_commits.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    commits = manifest["commits"]
+    assert len(commits) == 9
+    assert all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in commits)
+
+    shallow_proc = subprocess.run(
+        ["git", "rev-parse", "--is-shallow-repository"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if shallow_proc.returncode != 0:
+        pytest.skip("git repository metadata unavailable")
+    is_shallow = shallow_proc.stdout.strip().lower() == "true"
+
+    missing: list[str] = []
+    for sha in commits:
+        probe = subprocess.run(
+            ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode != 0:
+            missing.append(sha)
+
+    if missing and is_shallow:
+        pytest.skip("shallow git checkout; historical git-replay SHAs unavailable")
+    assert missing == [], f"Missing pinned git-replay commits in full clone: {missing}"

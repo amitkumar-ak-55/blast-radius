@@ -1,0 +1,221 @@
+{
+    "version": "1.40.2",
+    "time": "1796336582708",
+    "generalDiagnostics": [
+        {
+            "file": "backend/app/routers/orders.py",
+            "severity": "warning",
+            "message": "\"user\" is not accessed",
+            "range": {
+                "start": {
+                    "line": 15,
+                    "character": 16
+                },
+                "end": {
+                    "line": 15,
+                    "character": 20
+                }
+            },
+            "rule": "reportUnusedParameter"
+        },
+        {
+            "file": "backend/app/routers/orders.py",
+            "severity": "warning",
+            "message": "Function calls and mutable objects not allowed within parameter default value expression",
+            "range": {
+                "start": {
+                    "line": 15,
+                    "character": 37
+                },
+                "end": {
+                    "line": 15,
+                    "character": 62
+                }
+            },
+            "rule": "reportCallInDefaultInitializer"
+        },
+        {
+            "file": "backend/app/routers/orders.py",
+            "severity": "error",
+            "message": "Argument of type \"Literal[123]\" cannot be assigned to parameter \"user_id\" of type \"str | None\" in function \"list_orders_for_user\"\n\u00a0\u00a0Type \"Literal[123]\" is not assignable to type \"str | None\"\n\u00a0\u00a0\u00a0\u00a0\"Literal[123]\" is not assignable to \"str\"\n\u00a0\u00a0\u00a0\u00a0\"Literal[123]\" is not assignable to \"None\"",
+            "range": {
+                "start": {
+                    "line": 17,
+                    "character": 32
+                },
+                "end": {
+                    "line": 17,
+                    "character": 35
+                }
+            },
+            "rule": "reportArgumentType"
+        },
+        {
+            "file": "backend/app/routers/orders.py",
+            "severity": "warning",
+            "message": "Argument type is Any\n\u00a0\u00a0Argument corresponds to parameter \"id\" in function \"__init__\"",
+            "range": {
+                "start": {
+                    "line": 18,
+                    "character": 28
+                },
+                "end": {
+                    "line": 18,
+                    "character": 31
+                }
+            },
+            "rule": "reportAny"
+        },
+        {
+            "file": "backend/app/routers/orders.py",
+            "severity": "warning",
+            "message": "Argument type is Any\n\u00a0\u00a0Argument corresponds to parameter \"owner_id\" in function \"__init__\"",
+            "range": {
+                "start": {
+                    "line": 18,
+                    "character": 28
+                },
+                "end": {
+                    "line": 18,
+                    "character": 31
+                }
+            },
+            "rule": "reportAny"
+        },
+        {
+            "file": "backend/app/routers/orders.py",
+            "severity": "warning",
+            "message": "Argument type is Any\n\u00a0\u00a0Argument corresponds to parameter \"total_cents\" in function \"__init__\"",
+            "range": {
+                "start": {
+                    "line": 18,
+                    "character": 28
+                },
+                "end": {
+                    "line": 18,
+                    "character": 31
+                }
+            },
+            "rule": "reportAny"
+        },
+        {
+            "file": "backend/app/routers/orders.py",
+            "severity": "warning",
+            "message": "Argument type is Any\n\u00a0\u00a0Argument corresponds to parameter \"status\" in function \"__init__\"",
+            "range": {
+                "start": {
+                    "line": 18,
+                    "character": 28
+                },
+                "end": {
+                    "line": 18,
+                    "character": 31
+                }
+            },
+            "rule": "reportAny"
+        },
+        {
+            "file": "backend/app/routers/orders.py",
+            "severity": "warning",
+            "message": "Argument type is Any\n\u00a0\u00a0Argument corresponds to parameter \"owner\" in function \"__init__\"",
+            "range": {
+                "start": {
+                    "line": 18,
+                    "character": 28
+                },
+                "end": {
+                    "line": 18,
+                    "character": 31
+                }
+            },
+            "rule": "reportAny"
+        },
+        {
+            "file": "backend/app/routers/orders.py",
+            "severity": "warning",
+            "message": "\"payload\" is not accessed",
+            "range": {
+                "start": {
+                    "line": 23,
+                    "character": 4
+                },
+                "end": {
+                    "line": 23,
+                    "character": 11
+                }
+            },
+            "rule": "reportUnusedParameter"
+        },
+        {
+            "file": "backend/app/routers/orders.py",
+            "severity": "warning",
+            "message": "Function calls and mutable objects not allowed within parameter default value expression",
+            "range": {
+                "start": {
+                    "line": 24,
+                    "character": 25
+                },
+                "end": {
+                    "line": 24,
+                    "character": 50
+                }
+            },
+            "rule": "reportCallInDefaultInitializer"
+        },
+        {
+            "file": "backend/app/routers/orders.py",
+            "severity": "error",
+            "message": "Argument of type \"Literal['bad-type']\" cannot be assigned to parameter \"total_cents\" of type \"int\" in function \"__init__\"\n\u00a0\u00a0\"Literal['bad-type']\" is not assignable to \"int\"",
+            "range": {
+                "start": {
+                    "line": 30,
+                    "character": 20
+                },
+                "end": {
+                    "line": 30,
+                    "character": 30
+                }
+            },
+            "rule": "reportArgumentType"
+        },
+        {
+            "file": "backend/app/routers/orders.py",
+            "severity": "warning",
+            "message": "Function calls and mutable objects not allowed within parameter default value expression",
+            "range": {
+                "start": {
+                    "line": 38,
+                    "character": 25
+                },
+                "end": {
+                    "line": 38,
+                    "character": 50
+                }
+            },
+            "rule": "reportCallInDefaultInitializer"
+        },
+        {
+            "file": "backend/app/routers/orders.py",
+            "severity": "warning",
+            "message": "Function calls and mutable objects not allowed within parameter default value expression",
+            "range": {
+                "start": {
+                    "line": 47,
+                    "character": 25
+                },
+                "end": {
+                    "line": 47,
+                    "character": 50
+                }
+            },
+            "rule": "reportCallInDefaultInitializer"
+        }
+    ],
+    "summary": {
+        "filesAnalyzed": 1,
+        "errorCount": 2,
+        "warningCount": 11,
+        "informationCount": 0,
+        "timeInSec": 1.787
+    }
+}

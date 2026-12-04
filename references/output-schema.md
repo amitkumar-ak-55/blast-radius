@@ -1,14 +1,98 @@
 # Output Schema
 
-All tools return deterministic JSON with sorted keys, sorted lists, and POSIX paths relative to `repo_root` (never absolute paths, timestamps, or machine-specific values). Every response includes `truncated` (`bool`).
+All 5 consolidated MCP tools return deterministic JSON with sorted keys, sorted lists, and POSIX paths relative to `repo_root` (never absolute paths, timestamps, or machine-specific values). Every response includes `truncated` (`bool`).
 
 ## Common fields
 
-- `truncated` (`bool`): `true` if results were capped at the limit (default 50).
-- `warnings` (`list[str]`, optional): Present only when files were skipped (e.g., syntax error, non-UTF-8, binary, >1 MB, symlink escape) or the cache fell back to in-memory mode.
+- `truncated` (`bool`): `true` if results were capped by `cap` (default 50) or `max_tokens` (default 3500).
+- `warnings` (`list[str]`, optional): Present when files were skipped (syntax error, non-UTF-8, binary, >1 MB, symlink escape), LKG cache was preserved, or cache fell back to in-memory mode.
 - `error` (`string`, optional): Present when `repo_root` resolution, path containment (`filepath`, `repo_path`, `scope`), or input validation fails. Empty tool schema fields and `truncated: false` are still preserved.
 
-## `get_symbol_callers`
+## `get_blast_radius`
+
+Replaces `get_blast_radius`, `assess_change_risk`, and `get_hidden_contracts`. Accepts `filepath`, `modified_lines` (`int | list[int] | "start-end"`), `change_type` (`"internal_body" | "signature" | "return_type" | "schema_or_dto" | "jsx_prop" | "rename" | "delete"`), `mutation_kind` (`"additive_compatible" | "breaking_change"`), `max_tokens` (`int`, default `3500`), `calibrated` (`bool`, default `false`), and `repo_path`.
+
+```json
+{
+  "affected": [
+    {
+      "confidence": "direct",
+      "file": "routes.py",
+      "function": "handle_register",
+      "line": 18,
+      "snippet": "    user = create_user(name, email, password)"
+    }
+  ],
+  "blind_spots": [
+    {
+      "enclosing_symbol": "routes.handle_register",
+      "file": "routes.py",
+      "kind": "dynamic_attr",
+      "line": 24,
+      "severity": "high",
+      "snippet": "getattr(user, field_name)"
+    }
+  ],
+  "boundary_violations": [
+    {
+      "client_file": "frontend/components/ClientCard.tsx",
+      "import_chain": ["frontend/components/ClientCard.tsx", "frontend/lib/db.ts"],
+      "reason": "Client component imports server-only module",
+      "server_file": "frontend/lib/db.ts",
+      "severity": "high"
+    }
+  ],
+  "calibrated": false,
+  "change_type": "signature",
+  "co_change_files": [
+    {
+      "co_occurrences": 4,
+      "confidence": 0.85,
+      "file": "backend/app/schemas.py",
+      "reason": "Historically co-changed with backend/app/auth.py in 4 commits (85% time-decayed confidence)"
+    }
+  ],
+  "contracts": [],
+  "edit_scope": {
+    "advisory": "Restrict edits to lines 82-101 and top-level imports.",
+    "editable_line_span": [82, 101],
+    "file": "frontend/src/components/Navbar.tsx",
+    "file_total_lines": 342,
+    "target_symbol": "components.Navbar.ThemeIconButton"
+  },
+  "layer_2_modules": [
+    {
+      "count": 12,
+      "edge_types": ["depends_inject"],
+      "module": "backend/app/routers",
+      "sample_symbols": ["backend.app.routers.admin.list_users"]
+    }
+  ],
+  "mutation_kind": "breaking_change",
+  "risk_factors": [],
+  "risk_level": "medium",
+  "risk_score": 36,
+  "source_definitions": [],
+  "stale_files": [],
+  "test_files": [
+    {
+      "confidence": "direct",
+      "file": "tests/test_auth.py",
+      "references": ["create_user"],
+      "source": "static_graph"
+    }
+  ],
+  "total_affected": 6,
+  "total_contracts": 0,
+  "truncated": false
+}
+```
+
+Note: `edit_scope` and `migration_advisory` are included only when applicable (single targeted symbol inside a larger file `> symbol_loc + 20`, and breaking changes affecting `> 15` files respectively). `stale_files` lists any files currently holding a syntax error whose previous valid facts were preserved via LKG cache. `co_change_files` lists advisory code files (`>= 3` commits and `>= 0.55` time-decayed confidence, excluding bulk commits >25 files) not already linked in `affected`. `test_files[].source` is `"static_graph"`, `"runtime_coverage"`, or `"static_graph+runtime_coverage"`.
+
+## `get_symbol_context`
+
+Replaces `get_symbol_callers` and `get_type_definition`. Accepts `symbol`, `scope` (`"repo"` or relative POSIX path), `include_body` (`bool`, default `false`), and `repo_path`.
 
 ```json
 {
@@ -23,71 +107,6 @@ All tools return deterministic JSON with sorted keys, sorted lists, and POSIX pa
       "snippet": "    user = create_user(name, email, password)\n    return {"
     }
   ],
-  "definitions": [
-    {
-      "file": "auth.py",
-      "kind": "function",
-      "line": 5,
-      "name": "auth.create_user"
-    }
-  ],
-  "grouped_callers": {
-    "auth.create_user": [
-      {
-        "confidence": "direct",
-        "definition": "auth.create_user",
-        "enclosing_function": "handle_register",
-        "file": "routes.py",
-        "line": 20,
-        "snippet": "    user = create_user(name, email, password)\n    return {"
-      }
-    ]
-  },
-  "symbol": "auth.create_user",
-  "total_callers": 4,
-  "truncated": false
-}
-```
-
-Note: `enclosing_function` is `null` for module-level references (such as decorators or top-level script calls).
-
-## `get_blast_radius`
-
-```json
-{
-  "affected": [
-    {
-      "confidence": "direct",
-      "file": "routes.py",
-      "function": "handle_register",
-      "line": 18
-    }
-  ],
-  "source_definitions": [
-    {
-      "file": "auth.py",
-      "line_end": 11,
-      "line_start": 5,
-      "name": "create_user",
-      "qualified_name": "auth.create_user"
-    }
-  ],
-  "test_files": [
-    {
-      "confidence": "direct",
-      "file": "tests/test_auth.py",
-      "references": ["create_user"]
-    }
-  ],
-  "total_affected": 6,
-  "truncated": false
-}
-```
-
-## `get_type_definition`
-
-```json
-{
   "definitions": [
     {
       "base_classes": [],
@@ -107,225 +126,35 @@ Note: `enclosing_function` is `null` for module-level references (such as decora
       "signature": "def create_user(name: str, email: str, password: str) -> User"
     }
   ],
+  "grouped_callers": {},
   "symbol": "create_user",
+  "total_callers": 4,
   "truncated": false
 }
 ```
 
-## `trace_error`
-
-```json
-{
-  "callers": [
-    {
-      "confidence": "direct",
-      "definition": "src.components.UserCard.UserCard",
-      "enclosing_function": "ProfilePage",
-      "file": "src/pages/ProfilePage.tsx",
-      "line": 14,
-      "snippet": "  return <UserCard user={user} />;"
-    }
-  ],
-  "external_frames": 2,
-  "frames": [
-    {
-      "column": 12,
-      "direct_callers": [
-        {
-          "confidence": "direct",
-          "definition": "src.components.UserCard.UserCard",
-          "enclosing_function": "ProfilePage",
-          "file": "src/pages/ProfilePage.tsx",
-          "line": 14,
-          "snippet": "  return <UserCard user={user} />;"
-        }
-      ],
-      "enclosing_function": "UserCard",
-      "file": "src/components/UserCard.tsx",
-      "frame_index": 0,
-      "frame_symbol": "UserCard",
-      "line": 9,
-      "qualified_name": "src.components.UserCard.UserCard"
-    }
-  ],
-  "in_repo_frames": 1,
-  "test_files": [
-    {
-      "confidence": "direct",
-      "file": "src/components/UserCard.test.tsx",
-      "references": ["UserCard"]
-    }
-  ],
-  "total_callers": 1,
-  "total_frames": 3,
-  "truncated": false
-}
-```
-
-Notes:
-- External frames (`node_modules`, stdlib, `<anonymous>`, or paths outside `repo_root`) are counted in `external_frames` and never read or exposed as host paths.
-- `column` is omitted when the stack frame has no column number (for example, Python tracebacks).
-
-## `get_architecture_view`
-
-Returns read-only structural views derived from the dependency graph (`view` defaults to `"summary"`; valid values: `"summary"`, `"entry_points"`, `"core_modules"`, `"shared_utilities"`, `"critical_paths"`, `"module_boundaries"`, `"circular_dependencies"`, `"layers"`).
-
-### `view="summary"`
-
-```json
-{
-  "counts": {
-    "circular_dependencies": 0,
-    "core_modules": 10,
-    "critical_paths": 3,
-    "entry_points": 4,
-    "layer_violations": 0,
-    "layers": 3,
-    "module_boundaries": 2,
-    "shared_utilities": 5
-  },
-  "scope": "repo",
-  "sections": {
-    "circular_dependencies": [],
-    "core_modules": [],
-    "critical_paths": [],
-    "entry_points": [],
-    "layer_violations": [],
-    "layers": [],
-    "module_boundaries": [],
-    "shared_utilities": []
-  },
-  "truncated": false,
-  "view": "summary"
-}
-```
-
-### Specific views (`entry_points`, `core_modules`, `shared_utilities`, `critical_paths`, `module_boundaries`, `circular_dependencies`)
-
-```json
-{
-  "items": [],
-  "scope": "repo",
-  "total": 0,
-  "truncated": false,
-  "view": "entry_points"
-}
-```
-
-### `view="layers"`
-
-```json
-{
-  "configured": false,
-  "layers": [
-    {
-      "files": ["routes.py"],
-      "layer": 2
-    }
-  ],
-  "scope": "repo",
-  "total_layers": 1,
-  "total_violations": 0,
-  "truncated": false,
-  "view": "layers",
-  "violations": []
-}
-```
-
-## `get_hidden_contracts`
-
-Returns shared environment/config keys, mutated module-level globals, and matched HTTP/RPC route-client contracts.
-
-```json
-{
-  "contracts": [
-    {
-      "confidence": "direct",
-      "kind": "shared_env",
-      "name": "JWT_SECRET",
-      "sites": [
-        {
-          "file": "auth.py",
-          "line": 12,
-          "role": "read",
-          "symbol": "auth.create_token"
-        }
-      ]
-    }
-  ],
-  "scope": "repo",
-  "total_contracts": 1,
-  "truncated": false
-}
-```
-
-## `assess_change_risk`
-
-Computes an explainable `0–100` risk score (`"low"` `<25`, `"medium"` `25–49`, `"high"` `50–74`, `"critical"` `>=75`) from five deterministic factors alongside full blast-radius and hidden-contract results.
-
-```json
-{
-  "affected": [
-    {
-      "confidence": "direct",
-      "file": "routes.py",
-      "function": "handle_register",
-      "line": 18
-    }
-  ],
-  "calibrated": false,
-  "factors": [
-    {
-      "max_points": 35,
-      "name": "blast_radius",
-      "points": 16,
-      "reason": "2 direct callers, 5 total affected symbols"
-    },
-    {
-      "max_points": 15,
-      "name": "entry_exposure",
-      "points": 5,
-      "reason": "crosses package boundary"
-    },
-    {
-      "max_points": 20,
-      "name": "hidden_contracts",
-      "points": 5,
-      "reason": "1 shared state, 0 shared env, 0 API contract(s)"
-    },
-    {
-      "max_points": 10,
-      "name": "static_uncertainty",
-      "points": 0,
-      "reason": "0 name-match-only candidates"
-    },
-    {
-      "max_points": 20,
-      "name": "test_coverage",
-      "points": 10,
-      "reason": "1 affected test file found"
-    }
-  ],
-  "hidden_contracts": [],
-  "risk_level": "medium",
-  "risk_score": 36,
-  "source_definitions": [],
-  "test_files": [],
-  "total_affected": 5,
-  "total_contracts": 0,
-  "truncated": false
-}
-```
+Definitions include `pydantic_fields` / `from_attributes` for Pydantic `BaseModel` subclasses, `jsx_props` / `jsx_props_type` for typed React components, and `body` when `include_body=true`.
 
 ## `verify_edit_impact`
 
-Compares predicted blast radius against unified diffs (`diff_text` or read-only `git diff`) and parsed `pytest` / `vitest` / `jest` test outcomes, optionally recording calibration aggregates in `.blastradius/calibration.json`.
+Compares predicted blast radius against unified diffs (`diff_text` or read-only `git diff`), checks diff containment against `edit_scope`, reconciles AST-derived `change_type` against the pre-edit snapshot (or `HEAD` fallback), runs optional `basedpyright`/`pyright`/`tsc` diagnostics (`run_typecheck=true`), parses `pytest`/`vitest`/`jest` test output, and optionally records calibration in `.blastradius/calibration.json`.
 
 ```json
 {
   "actual_changed_files": ["routes.py"],
   "actual_failed_files": ["tests/test_routes.py"],
+  "ast_change_classifications": [
+    {
+      "actual_change": "signature_changed",
+      "file": "auth.py",
+      "mismatch": false,
+      "source_basis": "pre_edit_snapshot"
+    }
+  ],
+  "boundary_violations": [],
   "calibration_recorded": true,
+  "change_type_mismatch_warnings": [],
+  "diff_containment_warnings": [],
   "file_precision": 1.0,
   "file_recall": 1.0,
   "hit_files": ["routes.py"],
@@ -334,64 +163,49 @@ Compares predicted blast radius against unified diffs (`diff_text` or read-only 
   "missed_test_files": [],
   "passed_predicted_tests": [],
   "predicted_test_hits": ["tests/test_routes.py"],
+  "reconciled_affected_files": [],
   "runner": "pytest",
+  "stale_files": [],
   "target_files": ["auth.py"],
   "test_recall": 1.0,
   "truncated": false,
+  "typecheck_diagnostics": [],
+  "typecheck_status": "passed",
   "unmodified_predicted_files": []
 }
 ```
 
-## `get_calibration_status`
+`typecheck_status` is `"passed"`, `"errors_found"`, `"failed"`, or `"skipped"`. When both Python (`basedpyright`/`pyright`) and TypeScript (`tsc`) run, the combined status is the worst result across tools that ran (`failed` > `errors_found` > `passed`); `"skipped"` is returned only when no applicable binary (or `tsconfig.json` for TypeScript) is available or `run_typecheck=false`. Config/tool failures (`TS5xxx`, `TS18003`, `tsconfig*.json` errors, timeouts, crashes, or `basedpyright`/`pyright` exit code `>= 2`) set `"failed"` and are recorded in both `typecheck_notes` and `warnings`.
 
-Returns observed breakage rates per risk factor, hit rates per confidence tier, and suggested calibrated weights (active once `runs_count >= 5`).
+## `trace_error`
+
+Parses pasted Python, V8/Node/React, or Firefox stack traces into contained repository frames, enclosing definitions, callers, and affected test files.
 
 ```json
 {
-  "active": false,
-  "calibrated_weights": {
-    "blast_radius": 35,
-    "entry_exposure": 15,
-    "hidden_contracts": 20,
-    "static_uncertainty": 10,
-    "test_coverage": 20
-  },
-  "confidence_stats": {
-    "direct": {"confirmed_hits": 0, "hit_rate": 0.0, "predicted_count": 0},
-    "name-match-only": {"confirmed_hits": 0, "hit_rate": 0.0, "predicted_count": 0},
-    "via-import": {"confirmed_hits": 0, "hit_rate": 0.0, "predicted_count": 0}
-  },
-  "default_weights": {
-    "blast_radius": 35,
-    "entry_exposure": 15,
-    "hidden_contracts": 20,
-    "static_uncertainty": 10,
-    "test_coverage": 20
-  },
-  "factor_stats": {
-    "blast_radius": {"observed_breakage_rate": 0.0, "runs_with_breakage": 0, "triggered_runs": 0},
-    "entry_exposure": {"observed_breakage_rate": 0.0, "runs_with_breakage": 0, "triggered_runs": 0},
-    "hidden_contracts": {"observed_breakage_rate": 0.0, "runs_with_breakage": 0, "triggered_runs": 0},
-    "static_uncertainty": {"observed_breakage_rate": 0.0, "runs_with_breakage": 0, "triggered_runs": 0},
-    "test_coverage": {"observed_breakage_rate": 0.0, "runs_with_breakage": 0, "triggered_runs": 0}
-  },
-  "min_runs_required": 5,
-  "runs_count": 0,
+  "callers": [],
+  "external_frames": 2,
+  "frames": [],
+  "in_repo_frames": 1,
+  "test_files": [],
+  "total_callers": 1,
+  "total_frames": 3,
   "truncated": false
 }
 ```
+
+## `get_architecture_view`
+
+Replaces `get_architecture_view` and `get_calibration_status`. Valid `view` values: `"summary"`, `"entry_points"`, `"core_modules"`, `"shared_utilities"`, `"critical_paths"`, `"module_boundaries"`, `"circular_dependencies"`, `"layers"`, `"calibration"`.
+
+### `view="calibration"`
+
+Returns observed breakage calibration statistics and adjusted factor weights from `.blastradius/calibration.json` alongside `scope` and `view: "calibration"`.
 
 ## Confidence levels
 
 Results are sorted by confidence (`direct` -> `via-import` -> `name-match-only`), then file path, then line number, **before** truncation:
 
-1. `direct` — resolved directly through imports, local type bindings, or module definitions
-2. `via-import` — reachable transitively through downstream calls, inheritance, or import chains
-3. `name-match-only` — shares the symbol name (or dotted string path) without static confirmation
-
-## Modified lines format
-
-`get_blast_radius` accepts `modified_lines` as:
-- A single integer: `42`
-- A list of integers: `[42, 43, 44]`
-- A range string: `"42-50"`
+1. `direct` — confirmed through static import, local type binding, FastAPI DI, JSX prop, or HTTP contract
+2. `via-import` — reachable transitively through downstream calls, inheritance, barrel re-exports, or test mocks
+3. `name-match-only` — shares the symbol name or dotted string path without static confirmation

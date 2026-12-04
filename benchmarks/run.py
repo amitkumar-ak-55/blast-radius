@@ -20,8 +20,9 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+for _p in (str(REPO_ROOT), str(SRC_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from blastradius.server import (  # noqa: E402
     _graph_cache,
@@ -547,15 +548,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run BlastRadius benchmarks.")
     parser.add_argument(
         "--suite",
-        choices=["python", "typescript"],
+        choices=["python", "typescript", "fullstack"],
         default="python",
-        help="Benchmark language suite: pinned Python repos or TypeScript repos.",
+        help="Benchmark suite: pinned Python repos, TS repos, or local fullstack RBAC repo.",
     )
     parser.add_argument(
         "--mode",
-        choices=["static", "agent"],
+        choices=["static", "agent", "git-replay"],
         default="static",
-        help="Benchmark mode: static AST/recall/latency or live agent A/B.",
+        help="Benchmark mode: static AST/recall/latency, git-replay, or live agent A/B.",
     )
     parser.add_argument(
         "--repos-dir",
@@ -571,34 +572,66 @@ def main() -> int:
     parser.add_argument(
         "--workers", type=int, default=1, help="Parallel worker threads for agent mode."
     )
+    parser.add_argument(
+        "--max-commits",
+        type=int,
+        default=15,
+        help="Maximum code-only commits evaluated in git-replay mode.",
+    )
     parser.add_argument("--out", type=Path, default=None, help="Output JSON path.")
     args = parser.parse_args()
 
-    repos_cfg_path = TS_REPOS_CONFIG_PATH if args.suite == "typescript" else REPOS_CONFIG_PATH
-    tasks_cfg_path = TS_TASKS_PATH if args.suite == "typescript" else TASKS_PATH
-    repos_cfg = json.loads(repos_cfg_path.read_text(encoding="utf-8"))
-    tasks = json.loads(tasks_cfg_path.read_text(encoding="utf-8"))
-    if args.task_ids:
-        wanted = set(args.task_ids)
-        tasks = [t for t in tasks if t["id"] in wanted]
-
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    if args.mode == "static":
-        report = run_static_benchmark(tasks, repos_cfg, args.repos_dir, runs=args.runs)
-        default_name = "static_eval_ts.json" if args.suite == "typescript" else "static_eval.json"
-        out_path = args.out or (RESULTS_DIR / default_name)
-    else:
-        default_name = "agent_eval_ts.json" if args.suite == "typescript" else "agent_eval.json"
-        out_path = args.out or (RESULTS_DIR / default_name)
-        report = run_agent_benchmark(
-            tasks,
-            repos_cfg,
-            args.repos_dir,
-            runs=args.runs,
-            timeout_s=args.timeout,
-            workers=args.workers,
-            checkpoint_path=out_path,
+    if args.mode == "git-replay":
+        from benchmarks.eval_modes import run_git_replay_benchmark
+
+        out_path = args.out or (RESULTS_DIR / "git_replay_eval.json")
+        report = run_git_replay_benchmark(
+            REPO_ROOT, runs=args.runs, max_commits=args.max_commits
         )
+    elif args.suite == "fullstack" and args.mode == "static":
+        from benchmarks.eval_modes import run_fullstack_benchmark
+
+        fs_tasks = json.loads(
+            (BENCHMARKS_DIR / "tasks" / "tasks_fullstack.json").read_text(encoding="utf-8")
+        )
+        if args.task_ids:
+            wanted = set(args.task_ids)
+            fs_tasks = [t for t in fs_tasks if t["id"] in wanted]
+        fs_repo = REPO_ROOT / "tests" / "fixtures" / "fullstack_rbac_repo"
+        report = run_fullstack_benchmark(fs_tasks, fs_repo, runs=args.runs)
+        out_path = args.out or (RESULTS_DIR / "fullstack_eval.json")
+    else:
+        repos_cfg_path = (
+            TS_REPOS_CONFIG_PATH if args.suite == "typescript" else REPOS_CONFIG_PATH
+        )
+        tasks_cfg_path = TS_TASKS_PATH if args.suite == "typescript" else TASKS_PATH
+        repos_cfg = json.loads(repos_cfg_path.read_text(encoding="utf-8"))
+        tasks = json.loads(tasks_cfg_path.read_text(encoding="utf-8"))
+        if args.task_ids:
+            wanted = set(args.task_ids)
+            tasks = [t for t in tasks if t["id"] in wanted]
+
+        if args.mode == "static":
+            report = run_static_benchmark(tasks, repos_cfg, args.repos_dir, runs=args.runs)
+            default_name = (
+                "static_eval_ts.json" if args.suite == "typescript" else "static_eval.json"
+            )
+            out_path = args.out or (RESULTS_DIR / default_name)
+        else:
+            default_name = (
+                "agent_eval_ts.json" if args.suite == "typescript" else "agent_eval.json"
+            )
+            out_path = args.out or (RESULTS_DIR / default_name)
+            report = run_agent_benchmark(
+                tasks,
+                repos_cfg,
+                args.repos_dir,
+                runs=args.runs,
+                timeout_s=args.timeout,
+                workers=args.workers,
+                checkpoint_path=out_path,
+            )
 
     out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote benchmark results to {out_path}", file=sys.stderr)

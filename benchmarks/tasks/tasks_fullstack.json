@@ -1,0 +1,146 @@
+[
+  {
+    "id": "fs-py-get-current-user",
+    "filepath": "backend/app/deps.py",
+    "modified_lines": 22,
+    "symbol": "backend.app.deps.get_current_user",
+    "change_type": "signature",
+    "expected_caller_files": [
+      "backend/app/routers/admin.py",
+      "backend/app/routers/auth.py",
+      "backend/app/routers/orders.py",
+      "frontend/src/lib/apiClient.ts",
+      "frontend/src/hooks/useAuth.ts",
+      "frontend/src/app/dashboard/page.tsx"
+    ],
+    "expected_test_files": [
+      "backend/tests/test_orders_api.py",
+      "backend/tests/test_rbac_api.py",
+      "frontend/src/components/Navbar.test.tsx",
+      "frontend/src/hooks/useAuth.test.ts"
+    ]
+  },
+  {
+    "id": "fs-py-require-role",
+    "filepath": "backend/app/deps.py",
+    "modified_lines": 29,
+    "symbol": "backend.app.deps.require_role",
+    "change_type": "signature",
+    "expected_caller_files": [
+      "backend/app/routers/admin.py",
+      "frontend/src/lib/apiClient.ts",
+      "frontend/src/hooks/useAuth.ts",
+      "frontend/src/app/dashboard/page.tsx"
+    ],
+    "expected_test_files": [
+      "backend/tests/test_rbac_api.py",
+      "frontend/src/components/Navbar.test.tsx",
+      "frontend/src/hooks/useAuth.test.ts"
+    ]
+  },
+  {
+    "id": "fs-py-token-payload",
+    "filepath": "backend/app/models/auth.py",
+    "modified_lines": 8,
+    "symbol": "backend.app.models.auth.TokenPayload",
+    "change_type": "schema_or_dto",
+    "expected_caller_files": [
+      "backend/app/deps.py",
+      "backend/app/routers/admin.py",
+      "backend/app/routers/auth.py",
+      "backend/app/routers/orders.py",
+      "frontend/src/lib/apiClient.ts",
+      "frontend/src/hooks/useAuth.ts",
+      "frontend/src/app/dashboard/page.tsx"
+    ],
+    "expected_test_files": [
+      "backend/tests/test_orders_api.py",
+      "backend/tests/test_rbac_api.py",
+      "frontend/src/components/Navbar.test.tsx",
+      "frontend/src/hooks/useAuth.test.ts"
+    ]
+  },
+  {
+    "id": "fs-py-order-response",
+    "filepath": "backend/app/models/orders.py",
+    "modified_lines": 18,
+    "symbol": "backend.app.models.orders.OrderResponse",
+    "change_type": "schema_or_dto",
+    "expected_caller_files": [
+      "backend/app/routers/admin.py",
+      "backend/app/routers/orders.py",
+      "frontend/src/lib/apiClient.ts",
+      "frontend/src/hooks/useAuth.ts",
+      "frontend/src/app/dashboard/page.tsx"
+    ],
+    "expected_test_files": [
+      "backend/tests/test_orders_api.py",
+      "frontend/src/components/Navbar.test.tsx",
+      "frontend/src/hooks/useAuth.test.ts"
+    ]
+  },
+  {
+    "id": "fs-contract-read-me",
+    "filepath": "backend/app/routers/auth.py",
+    "modified_lines": 20,
+    "symbol": "backend.app.routers.auth.read_me",
+    "change_type": "return_type",
+    "expected_caller_files": [
+      "frontend/src/lib/apiClient.ts",
+      "frontend/src/hooks/useAuth.ts",
+      "frontend/src/app/dashboard/page.tsx"
+    ],
+    "expected_test_files": [
+      "backend/tests/test_rbac_api.py",
+      "frontend/src/components/Navbar.test.tsx",
+      "frontend/src/hooks/useAuth.test.ts"
+    ]
+  },
+  {
+    "id": "fs-contract-update-role",
+    "filepath": "backend/app/routers/admin.py",
+    "modified_lines": 23,
+    "symbol": "backend.app.routers.admin.update_user_role",
+    "change_type": "signature",
+    "expected_caller_files": [
+      "frontend/src/lib/apiClient.ts",
+      "frontend/src/hooks/useAuth.ts",
+      "frontend/src/app/dashboard/page.tsx"
+    ],
+    "expected_test_files": [
+      "backend/tests/test_rbac_api.py",
+      "frontend/src/components/Navbar.test.tsx",
+      "frontend/src/hooks/useAuth.test.ts"
+    ]
+  },
+  {
+    "id": "fs-ts-theme-icon-btn",
+    "filepath": "frontend/src/components/Navbar.tsx",
+    "modified_lines": 213,
+    "symbol": "ThemeIconButton",
+    "change_type": "jsx_prop",
+    "expected_caller_files": [
+      "frontend/src/components/Navbar.tsx",
+      "frontend/src/app/dashboard/page.tsx",
+      "frontend/src/app/layout.tsx"
+    ],
+    "expected_test_files": [
+      "frontend/src/components/Navbar.test.tsx"
+    ]
+  },
+  {
+    "id": "fs-ts-fetch-admin-users",
+    "filepath": "frontend/src/lib/apiClient.ts",
+    "modified_lines": 41,
+    "symbol": "fetchAdminUsers",
+    "change_type": "signature",
+    "expected_caller_files": [
+      "frontend/src/hooks/useAuth.ts",
+      "frontend/src/app/dashboard/page.tsx"
+    ],
+    "expected_test_files": [
+      "frontend/src/hooks/useAuth.test.ts",
+      "frontend/src/components/Navbar.test.tsx"
+    ]
+  }
+]

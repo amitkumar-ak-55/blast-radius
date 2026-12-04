@@ -1,0 +1,385 @@
+{
+  "fixture": "tests/fixtures/fullstack_rbac_repo",
+  "mode": "static_fullstack",
+  "runs_per_task": 3,
+  "schema_overhead": {
+    "baseline_v05": {
+      "chars": 5040,
+      "est_tokens": 1327,
+      "tools": 9
+    },
+    "bytes": 3663,
+    "chars": 3663,
+    "current_tools": [
+      "get_architecture_view",
+      "get_blast_radius",
+      "get_symbol_context",
+      "trace_error",
+      "verify_edit_impact"
+    ],
+    "delta_tokens_vs_v05": -363,
+    "est_tokens": 964,
+    "pct_reduction_vs_v05": 27.35,
+    "token_formula": "ceil(chars / 3.8)",
+    "tool_count": 5
+  },
+  "summary": {
+    "cold_query_ms": {
+      "max": 766.4906,
+      "mean": 698.4572,
+      "median": 691.0657,
+      "min": 642.2095
+    },
+    "confirmed_f1": {
+      "max": 1.0,
+      "mean": 0.9568,
+      "median": 0.9667,
+      "min": 0.8889
+    },
+    "confirmed_precision": {
+      "max": 1.0,
+      "mean": 0.9207,
+      "median": 0.9375,
+      "min": 0.8
+    },
+    "lexical_baseline_f1": {
+      "max": 0.7273,
+      "mean": 0.4207,
+      "median": 0.5,
+      "min": 0.0
+    },
+    "lexical_baseline_precision": {
+      "max": 1.0,
+      "mean": 0.75,
+      "median": 1.0,
+      "min": 0.0
+    },
+    "lexical_baseline_recall": {
+      "max": 0.5714,
+      "mean": 0.2985,
+      "median": 0.3333,
+      "min": 0.0
+    },
+    "v1_f1": {
+      "max": 1.0,
+      "mean": 0.9568,
+      "median": 0.9667,
+      "min": 0.8889
+    },
+    "v1_precision": {
+      "max": 1.0,
+      "mean": 0.9207,
+      "median": 0.9375,
+      "min": 0.8
+    },
+    "v1_recall": {
+      "max": 1.0,
+      "mean": 1.0,
+      "median": 1.0,
+      "min": 1.0
+    },
+    "v1_test_recall": {
+      "max": 1.0,
+      "mean": 1.0,
+      "median": 1.0,
+      "min": 1.0
+    },
+    "warm_query_ms": {
+      "max": 447.6465,
+      "mean": 384.2832,
+      "median": 375.7211,
+      "min": 351.3175
+    }
+  },
+  "task_count": 8,
+  "tasks": [
+    {
+      "change_type": "signature",
+      "cold_ms": {
+        "max": 724.054,
+        "mean": 669.1804,
+        "median": 642.8727,
+        "min": 640.6144
+      },
+      "confirmed_only": {
+        "f1": 0.9231,
+        "precision": 0.8571,
+        "recall": 1.0
+      },
+      "contracts_detected": 0,
+      "has_edit_scope": true,
+      "id": "fs-py-get-current-user",
+      "lexical_baseline": {
+        "f1": 0.5,
+        "precision": 1.0,
+        "recall": 0.3333,
+        "test_recall": 0.5
+      },
+      "v1_graph": {
+        "f1": 0.9231,
+        "missed_callers": [],
+        "precision": 0.8571,
+        "recall": 1.0,
+        "test_recall": 1.0
+      },
+      "warm_ms": {
+        "max": 352.4757,
+        "mean": 347.5244,
+        "median": 351.3175,
+        "min": 338.78
+      }
+    },
+    {
+      "change_type": "signature",
+      "cold_ms": {
+        "max": 672.4949,
+        "mean": 651.8364,
+        "median": 642.2095,
+        "min": 640.8049
+      },
+      "confirmed_only": {
+        "f1": 0.8889,
+        "precision": 0.8,
+        "recall": 1.0
+      },
+      "contracts_detected": 0,
+      "has_edit_scope": true,
+      "id": "fs-py-require-role",
+      "lexical_baseline": {
+        "f1": 0.4,
+        "precision": 1.0,
+        "recall": 0.25,
+        "test_recall": 0.3333
+      },
+      "v1_graph": {
+        "f1": 0.8889,
+        "missed_callers": [],
+        "precision": 0.8,
+        "recall": 1.0,
+        "test_recall": 1.0
+      },
+      "warm_ms": {
+        "max": 370.0035,
+        "mean": 360.7728,
+        "median": 356.6208,
+        "min": 355.6942
+      }
+    },
+    {
+      "change_type": "schema_or_dto",
+      "cold_ms": {
+        "max": 713.1014,
+        "mean": 671.915,
+        "median": 660.8746,
+        "min": 641.7691
+      },
+      "confirmed_only": {
+        "f1": 0.9333,
+        "precision": 0.875,
+        "recall": 1.0
+      },
+      "contracts_detected": 0,
+      "has_edit_scope": true,
+      "id": "fs-py-token-payload",
+      "lexical_baseline": {
+        "f1": 0.7273,
+        "precision": 1.0,
+        "recall": 0.5714,
+        "test_recall": 0.5
+      },
+      "v1_graph": {
+        "f1": 0.9333,
+        "missed_callers": [],
+        "precision": 0.875,
+        "recall": 1.0,
+        "test_recall": 1.0
+      },
+      "warm_ms": {
+        "max": 356.681,
+        "mean": 353.7779,
+        "median": 356.6427,
+        "min": 348.0101
+      }
+    },
+    {
+      "change_type": "schema_or_dto",
+      "cold_ms": {
+        "max": 780.7245,
+        "mean": 707.6027,
+        "median": 716.5443,
+        "min": 625.5392
+      },
+      "confirmed_only": {
+        "f1": 0.9091,
+        "precision": 0.8333,
+        "recall": 1.0
+      },
+      "contracts_detected": 0,
+      "has_edit_scope": false,
+      "id": "fs-py-order-response",
+      "lexical_baseline": {
+        "f1": 0.5714,
+        "precision": 1.0,
+        "recall": 0.4,
+        "test_recall": 0.3333
+      },
+      "v1_graph": {
+        "f1": 0.9091,
+        "missed_callers": [],
+        "precision": 0.8333,
+        "recall": 1.0,
+        "test_recall": 1.0
+      },
+      "warm_ms": {
+        "max": 362.4074,
+        "mean": 352.4068,
+        "median": 352.4137,
+        "min": 342.3994
+      }
+    },
+    {
+      "change_type": "return_type",
+      "cold_ms": {
+        "max": 746.7179,
+        "mean": 734.4397,
+        "median": 734.1825,
+        "min": 722.4186
+      },
+      "confirmed_only": {
+        "f1": 1.0,
+        "precision": 1.0,
+        "recall": 1.0
+      },
+      "contracts_detected": 1,
+      "has_edit_scope": true,
+      "id": "fs-contract-read-me",
+      "lexical_baseline": {
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "test_recall": 0.3333
+      },
+      "v1_graph": {
+        "f1": 1.0,
+        "missed_callers": [],
+        "precision": 1.0,
+        "recall": 1.0,
+        "test_recall": 1.0
+      },
+      "warm_ms": {
+        "max": 414.6592,
+        "mean": 388.8432,
+        "median": 402.7783,
+        "min": 349.092
+      }
+    },
+    {
+      "change_type": "signature",
+      "cold_ms": {
+        "max": 759.6077,
+        "mean": 685.3431,
+        "median": 665.5872,
+        "min": 630.8343
+      },
+      "confirmed_only": {
+        "f1": 1.0,
+        "precision": 1.0,
+        "recall": 1.0
+      },
+      "contracts_detected": 1,
+      "has_edit_scope": true,
+      "id": "fs-contract-update-role",
+      "lexical_baseline": {
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "test_recall": 0.3333
+      },
+      "v1_graph": {
+        "f1": 1.0,
+        "missed_callers": [],
+        "precision": 1.0,
+        "recall": 1.0,
+        "test_recall": 1.0
+      },
+      "warm_ms": {
+        "max": 423.0943,
+        "mean": 397.5653,
+        "median": 394.7996,
+        "min": 374.8019
+      }
+    },
+    {
+      "change_type": "jsx_prop",
+      "cold_ms": {
+        "max": 785.2141,
+        "mean": 763.6224,
+        "median": 758.896,
+        "min": 746.757
+      },
+      "confirmed_only": {
+        "f1": 1.0,
+        "precision": 1.0,
+        "recall": 1.0
+      },
+      "contracts_detected": 0,
+      "has_edit_scope": true,
+      "id": "fs-ts-theme-icon-btn",
+      "lexical_baseline": {
+        "f1": 0.5,
+        "precision": 1.0,
+        "recall": 0.3333,
+        "test_recall": 1.0
+      },
+      "v1_graph": {
+        "f1": 1.0,
+        "missed_callers": [],
+        "precision": 1.0,
+        "recall": 1.0,
+        "test_recall": 1.0
+      },
+      "warm_ms": {
+        "max": 739.524,
+        "mean": 533.1491,
+        "median": 447.6465,
+        "min": 412.2768
+      }
+    },
+    {
+      "change_type": "signature",
+      "cold_ms": {
+        "max": 862.0485,
+        "mean": 783.3073,
+        "median": 766.4906,
+        "min": 721.3827
+      },
+      "confirmed_only": {
+        "f1": 1.0,
+        "precision": 1.0,
+        "recall": 1.0
+      },
+      "contracts_detected": 1,
+      "has_edit_scope": true,
+      "id": "fs-ts-fetch-admin-users",
+      "lexical_baseline": {
+        "f1": 0.6667,
+        "precision": 1.0,
+        "recall": 0.5,
+        "test_recall": 0.5
+      },
+      "v1_graph": {
+        "f1": 1.0,
+        "missed_callers": [],
+        "precision": 1.0,
+        "recall": 1.0,
+        "test_recall": 1.0
+      },
+      "warm_ms": {
+        "max": 415.2975,
+        "mean": 408.5638,
+        "median": 412.0468,
+        "min": 398.347
+      }
+    }
+  ]
+}

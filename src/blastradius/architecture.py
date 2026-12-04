@@ -22,6 +22,7 @@ VALID_VIEWS = (
     "module_boundaries",
     "circular_dependencies",
     "layers",
+    "calibration",
 )
 
 _ENTRY_DECORATOR_RE = re.compile(
@@ -424,6 +425,30 @@ def get_architecture_view_result(
         raise ValueError("layer_rules must be a mapping when provided")
 
     norm_scope = normalize_scope(scope, repo_root=repo_root)
+
+    if clean_view == "calibration":
+        if repo_root is None:
+            from blastradius.cache import DEFAULT_FACTOR_MAX_POINTS, MIN_CALIBRATION_RUNS
+
+            return {
+                "active": False,
+                "calibrated_weights": dict(DEFAULT_FACTOR_MAX_POINTS),
+                "confidence_stats": {},
+                "default_weights": dict(DEFAULT_FACTOR_MAX_POINTS),
+                "factor_stats": {},
+                "min_runs_required": MIN_CALIBRATION_RUNS,
+                "runs_count": 0,
+                "scope": norm_scope,
+                "truncated": False,
+                "view": "calibration",
+                "warnings": ["cannot load calibration without repo_root"],
+            }
+        from blastradius.verify import get_calibration_status_result
+
+        cal = get_calibration_status_result(repo_root)
+        cal["scope"] = norm_scope
+        cal["view"] = "calibration"
+        return cal
 
     if clean_view in _LIST_VIEW_COMPUTERS:
         raw = _LIST_VIEW_COMPUTERS[clean_view](graph, norm_scope)
