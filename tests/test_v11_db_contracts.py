@@ -678,3 +678,125 @@ def test_ts_drizzle_no_false_positives_and_prisma_field_map(tmp_path: Path) -> N
     contracts = _contract_kinds(repo)
     assert ("db_table", "users") in contracts
     assert all(name not in ("items", "q") for _kind, name in contracts), contracts
+
+
+def test_schema_qualified_tables_match_and_isolate_cross_schema(tmp_path: Path) -> None:
+    repo = tmp_path / "schema_repo"
+    repo.mkdir()
+    _write(repo, "pyproject.toml", "[project]\nname='schema'\n")
+    _write(
+        repo,
+        "app/models.py",
+        "from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column\n\n"
+        "class Base(DeclarativeBase):\n    pass\n\n"
+        "class PublicUser(Base):\n"
+        '    __tablename__ = "users"\n'
+        '    __table_args__ = {"schema": "public"}\n'
+        "    id: Mapped[int] = mapped_column(primary_key=True)\n\n"
+        "class AuditUser(Base):\n"
+        '    __tablename__ = "users"\n'
+        '    __table_args__ = {"schema": "audit"}\n'
+        "    id: Mapped[int] = mapped_column(primary_key=True)\n",
+    )
+    _write(
+        repo,
+        "app/queries.py",
+        "from sqlalchemy import text\n\n"
+        "def read_public(conn):\n"
+        '    return conn.execute(text("SELECT id FROM public.users")).fetchall()\n\n'
+        "def read_audit(conn):\n"
+        '    return conn.execute(text("SELECT id FROM audit.users")).fetchall()\n',
+    )
+    _fresh(repo)
+    blast = run_get_blast_radius("app/models.py", 8, repo_path=str(repo), change_type="signature")
+    funcs = {(a["file"], a["function"]) for a in blast["affected"]}
+    assert ("app/queries.py", "read_public") in funcs, blast
+    assert ("app/queries.py", "read_audit") not in funcs, blast
+
+
+def test_alembic_dml_constraints_and_execute_blind_spot(tmp_path: Path) -> None:
+    repo = tmp_path / "alembic_extra"
+    repo.mkdir()
+    _write(repo, "pyproject.toml", "[project]\nname='alembic_extra'\n")
+    _write(
+        repo,
+        "app/models.py",
+        "from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column\n\n"
+        "class Base(DeclarativeBase):\n    pass\n\n"
+        "class Order(Base):\n"
+        '    __tablename__ = "orders"\n'
+        "    id: Mapped[int] = mapped_column(primary_key=True)\n"
+        "    user_id: Mapped[int] = mapped_column()\n",
+    )
+    _write(
+        repo,
+        "migrations/002_extra.py",
+        "import sqlalchemy as sa\n"
+        "from alembic import op\n\n"
+        "def upgrade() -> None:\n"
+        "    op.bulk_insert(sa.table('orders'), [{'id': 1}])\n"
+        "    op.create_unique_constraint('uq_orders_user', 'orders', ['user_id'])\n"
+        "    op.create_foreign_key('fk_orders_user', 'orders', 'users', ['user_id'], ['id'])\n"
+        "    op.drop_constraint('old_fk', 'orders')\n"
+        "    op.execute('UPDATE orders SET user_id = 1')\n"
+        "    tbl = 'orders'\n"
+        "    op.execute(f'DELETE FROM {tbl}')\n",
+    )
+    _fresh(repo)
+    graph, _, _ = ensure_graph_state(repo)
+    mig_facts = graph._file_facts["migrations/002_extra.py"]
+    tables = {(r.table_name, r.column_name, r.access_kind) for r in mig_facts.db_table_refs}
+    assert ("orders", None, "migration") in tables
+    assert ("orders", "user_id", "migration") in tables
+    assert ("users", "id", "migration") in tables
+    assert ("orders", None, "raw_sql") in tables
+    assert any(b.kind == "raw_sql_interpolation" for b in mig_facts.blind_spots), (
+        mig_facts.blind_spots
+    )
+
+
+def test_legacy_model_query_and_prisma_singular_relation_skip(tmp_path: Path) -> None:
+    repo = tmp_path / "legacy_query"
+    repo.mkdir()
+    _write(repo, "pyproject.toml", "[project]\nname='legacy'\n")
+    _write(
+        repo,
+        "prisma/schema.prisma",
+        "model Post {\n"
+        "  id       Int  @id\n"
+        "  authorId Int\n"
+        "  author   User @relation(fields: [authorId], references: [id])\n"
+        "}\n",
+    )
+    _write(
+        repo,
+        "app/models.py",
+        "from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column\n\n"
+        "class Base(DeclarativeBase):\n    pass\n\n"
+        "class User(Base):\n"
+        '    __tablename__ = "users"\n'
+        "    id: Mapped[int] = mapped_column(primary_key=True)\n",
+    )
+    _write(
+        repo,
+        "app/service.py",
+        "from app.models import User\n\n"
+        "class SearchClient:\n"
+        "    @staticmethod\n"
+        "    def query(q: str) -> list[str]:\n"
+        "        return [q]\n\n"
+        "def find_active():\n"
+        "    return User.query.filter_by(id=1).all()\n\n"
+        "def run_search(req):\n"
+        "    return SearchClient.query('users'), req.query.get('q')\n",
+    )
+    _fresh(repo)
+    graph, _, _ = ensure_graph_state(repo)
+    post_def = graph._file_facts["prisma/schema.prisma"].db_table_defs[0]
+    assert "authorId" in post_def.columns
+    assert "author" not in post_def.columns
+
+    blast = run_get_blast_radius("app/models.py", 6, repo_path=str(repo), change_type="signature")
+    funcs = {(a["file"], a["function"]) for a in blast["affected"]}
+    assert ("app/service.py", "find_active") in funcs, blast
+    assert ("app/service.py", "run_search") not in funcs, blast

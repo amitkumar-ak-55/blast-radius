@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from blastradius.extractors.db_resolver import DbContractRecord, resolve_db_contracts
 from blastradius.extractors.fastapi_resolver import resolve_fastapi_pydantic
 from blastradius.extractors.nextjs_resolver import BoundaryViolation, resolve_nextjs_react
+from blastradius.extractors.structured_types_inheritance import resolve_structured_inheritance
 from blastradius.indexer import TS_EXTENSIONS, module_path_for_file
 
 _BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins))
@@ -1179,9 +1180,29 @@ def resolve_references(
     edges.extend(db_res.edges)
 
     structured_types: dict[str, StructuredTypeInfo] = {}
-    for facts in file_facts.values():
+    type_files: dict[str, str] = {}
+    for posix_file, facts in sorted(file_facts.items()):
         for st in facts.structured_types:
             structured_types[st.type_symbol] = st
+            type_files[st.type_symbol] = posix_file
+
+    def _resolve_structured_base(symbol: str, base_expr: str) -> str | None:
+        source_file = type_files.get(symbol)
+        if source_file is None:
+            return None
+        resolved = _resolve_symbol_ref(
+            base_expr,
+            import_map.get(source_file, {}),
+            qualified_index,
+            reexport_aliases,
+            module_index,
+            module_path_for_file(source_file),
+        )
+        return resolved[0] if resolved is not None else None
+
+    structured_types = resolve_structured_inheritance(
+        structured_types, _resolve_structured_base
+    )
     for posix_file, facts in sorted(file_facts.items()):
         mod_prefix = module_path_for_file(posix_file)
         file_imports = import_map.get(posix_file, {})

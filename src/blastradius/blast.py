@@ -360,7 +360,14 @@ def _compute_blast_radius_full(
             a.function or "",
         )
     )
-    test_files = graph.find_test_files(source_defs, affected_objs)
+    test_discovery_affected = affected_objs
+    if is_additive_schema_target or mutation_kind == "additive_compatible":
+        test_discovery_affected = [
+            dep
+            for qn in source_defs
+            for dep in graph.get_reverse_dependencies(qn, max_depth=max(max_depth, 6))
+        ]
+    test_files = graph.find_test_files(source_defs, test_discovery_affected)
     return posix_file, source_defs, source_definitions, affected_objs, test_files
 
 

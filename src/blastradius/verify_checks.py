@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from blastradius.cache import load_pre_edit_snapshot
+from blastradius.extractors.structured_types_inheritance import effective_types_for_file
 from blastradius.graph import BlastGraph
 from blastradius.indexer import (
     FileFacts,
     language_for_file,
+    module_path_for_file,
     parse_file,
     parse_python_source,
 )
@@ -208,8 +210,12 @@ def _classify_ast_diff(
 
     # Dataclass / TypedDict / NamedTuple schema checks
     saw_dataclass_additive = False
-    all_pre_st = {m.type_symbol: m for m in pre.structured_types}
-    all_post_st = {m.type_symbol: m for m in post.structured_types}
+    all_pre_st = effective_types_for_file(
+        tuple(pre.structured_types), module_path_for_file(pre.file)
+    )
+    all_post_st = effective_types_for_file(
+        tuple(post.structured_types), module_path_for_file(post.file)
+    )
     pre_st = (
         {s: m for s, m in all_pre_st.items() if s in pre_defs}
         if target_lines
@@ -222,6 +228,7 @@ def _classify_ast_diff(
             return "symbol_deleted"
         if (
             s_pre.kind != s_post.kind
+            or s_pre.bases != s_post.bases
             or s_pre.frozen != s_post.frozen
             or s_pre.kw_only != s_post.kw_only
             or s_pre.total != s_post.total

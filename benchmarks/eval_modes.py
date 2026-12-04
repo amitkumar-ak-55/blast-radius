@@ -55,6 +55,24 @@ def _f1_score(precision: float, recall: float) -> float:
     return (2.0 * precision * recall) / (precision + recall) if precision + recall > 0 else 0.0
 
 
+def _score_git_replay_prediction(
+    pred_affected: set[str],
+    pred_tests: set[str],
+    gt_code: set[str],
+    gt_tests: set[str],
+) -> dict[str, float]:
+    """Score one git-replay predictor on code callers and test_recall consistently."""
+    if gt_code:
+        pred_target = {f for f in pred_affected if not is_test_file(f)}
+        expected = gt_code
+    else:
+        pred_target = pred_affected | pred_tests
+        expected = gt_tests
+    prec, rec, f1 = _eval_sets(pred_target, expected)
+    _, test_rec, _ = _eval_sets(pred_tests, gt_tests)
+    return {"f1": f1, "precision": prec, "recall": rec, "test_recall": test_rec}
+
+
 def measure_mcp_schema_overhead() -> dict[str, Any]:
     """Measure live consolidated MCP tool schema chars/bytes and token estimate."""
     tool_manager = getattr(mcp, "_tool_manager", None)
@@ -430,6 +448,7 @@ def run_git_replay_benchmark(
                 continue
             target_file, target_line, sym_name = pick
             gt_all = {f for f in code_files if f != target_file and (snap_dir / f).is_file()}
+            gt_code = {f for f in gt_all if not is_test_file(f)}
             gt_tests = {f for f in gt_all if is_test_file(f)}
             if not gt_all:
                 skipped["too_few_code_files"] += 1
@@ -444,16 +463,14 @@ def run_git_replay_benchmark(
                 skipped["no_parent_or_target"] += 1
                 continue
 
-            pred_all = {
+            pred_affected = {
                 a["file"] for a in blast.get("affected", []) if a["file"] != target_file
-            } | {t["file"] for t in blast.get("test_files", [])}
+            }
             pred_tests = {t["file"] for t in blast.get("test_files", [])}
             lex_callers, lex_tests = _lexical_grep_baseline(snap_dir, sym_name, target_file)
 
-            v1_p, v1_r, v1_f1 = _eval_sets(pred_all, gt_all)
-            _, v1_tr, _ = _eval_sets(pred_tests, gt_tests)
-            lex_p, lex_r, lex_f1 = _eval_sets(lex_callers | lex_tests, gt_all)
-            _, lex_tr, _ = _eval_sets(lex_tests, gt_tests)
+            v1_metrics = _score_git_replay_prediction(pred_affected, pred_tests, gt_code, gt_tests)
+            lex_metrics = _score_git_replay_prediction(lex_callers, lex_tests, gt_code, gt_tests)
 
             ast_routed: dict[str, Any] | None = None
             try:
@@ -482,21 +499,19 @@ def run_git_replay_benchmark(
                                 change_type=ast_ct,
                                 mutation_kind=ast_mk,
                             )
-                            ast_pred = {
+                            ast_affected = {
                                 a["file"] for a in blast_ast.get("affected", [])
                                 if a["file"] != target_file
-                            } | {t["file"] for t in blast_ast.get("test_files", [])}
+                            }
                             ast_tests = {t["file"] for t in blast_ast.get("test_files", [])}
-                            ap, ar, af1 = _eval_sets(ast_pred, gt_all)
-                            _, _, atr = _eval_sets(ast_tests, gt_tests)
+                            ast_metrics = _score_git_replay_prediction(
+                                ast_affected, ast_tests, gt_code, gt_tests
+                            )
                             ast_routed = {
                                 "change_type": ast_ct,
                                 "mutation_kind": ast_mk,
                                 "actual_change": actual,
-                                "f1": af1,
-                                "precision": ap,
-                                "recall": ar,
-                                "test_recall": atr,
+                                **ast_metrics,
                             }
             except (OSError, subprocess.SubprocessError):
                 ast_routed = None
@@ -505,15 +520,10 @@ def run_git_replay_benchmark(
                 "commit": sha[:10],
                 "expected_impacted": sorted(gt_all),
                 "expected_tests": sorted(gt_tests),
-                "lexical_baseline": {
-                    "f1": lex_f1,
-                    "precision": lex_p,
-                    "recall": lex_r,
-                    "test_recall": lex_tr,
-                },
+                "lexical_baseline": lex_metrics,
                 "symbol": sym_name,
                 "target_file": target_file,
-                "v1_graph": {"f1": v1_f1, "precision": v1_p, "recall": v1_r, "test_recall": v1_tr},
+                "v1_graph": v1_metrics,
                 "ast_routed": ast_routed,
             })
             _graph_cache.clear()
@@ -548,6 +558,9 @@ def run_git_replay_benchmark(
             ),
             "ast_routed_recall": _stats(
                 [c["ast_routed"]["recall"] for c in evaluated if c.get("ast_routed")]
+            ),
+            "ast_routed_test_recall": _stats(
+                [c["ast_routed"]["test_recall"] for c in evaluated if c.get("ast_routed")]
             ),
             "ast_routed_count": sum(1 for c in evaluated if c.get("ast_routed")),
         },

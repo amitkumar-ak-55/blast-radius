@@ -11,15 +11,18 @@ import ast
 from dataclasses import dataclass
 
 from blastradius.extractors.blind_spots import _is_dynamic_sql_expr
-from blastradius.extractors.db_sql_helpers import (
+from blastradius.extractors.db_alembic_helpers import (
     ALEMBIC_COLUMN_METHODS,
+    ALEMBIC_EXTRA_METHODS,
     ALEMBIC_INDEX_METHODS,
     ALEMBIC_TABLE_METHODS,
+    extract_alembic_refs,
+)
+from blastradius.extractors.db_sql_helpers import (
     RAW_SQL_SINKS,
     ast_const_str,
     ast_expr_name,
     ast_kw_node,
-    extract_alembic_refs,
     extract_column_call_names,
     extract_sa_columns,
     extract_sql_table_names,
@@ -271,6 +274,13 @@ class _SqlAlchemyVisitor(ast.NodeVisitor):
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if (
+            id(node) not in self._call_func_ids
+            and isinstance(node.value, ast.Name)
+            and node.attr == "query"
+            and node.value.id[:1].isupper()
+        ):
+            self._add_ref(f"sym:{node.value.id}", None, node.lineno, "query")
+        elif (
             self._scope_stack
             and id(node) not in self._call_func_ids
             and isinstance(node.value, ast.Name)
@@ -294,7 +304,14 @@ class _SqlAlchemyVisitor(ast.NodeVisitor):
         head = raw.split(".", 1)[0] if "." in raw else ""
 
         if head == "op" or raw.startswith("alembic.op."):
-            if short in ALEMBIC_TABLE_METHODS | ALEMBIC_COLUMN_METHODS | ALEMBIC_INDEX_METHODS:
+            if short == "execute":
+                self._handle_raw_sql_sink(node, node.lineno)
+            elif short in (
+                ALEMBIC_TABLE_METHODS
+                | ALEMBIC_COLUMN_METHODS
+                | ALEMBIC_INDEX_METHODS
+                | ALEMBIC_EXTRA_METHODS
+            ):
                 self.refs.extend(
                     extract_alembic_refs(node, short, self.file, self._enclosing_symbol())
                 )
@@ -338,7 +355,11 @@ class _SqlAlchemyVisitor(ast.NodeVisitor):
         return False
 
     def _handle_raw_sql_sink(self, node: ast.Call, line: int) -> None:
-        expr = ast_kw_node(node, "statement") or (node.args[0] if node.args else None)
+        expr = (
+            ast_kw_node(node, "statement")
+            or ast_kw_node(node, "sqltext")
+            or (node.args[0] if node.args else None)
+        )
         if expr is None:
             return
         if _is_dynamic_sql_expr(expr):

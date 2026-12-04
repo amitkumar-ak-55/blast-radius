@@ -6,11 +6,11 @@ Before an agent modifies a shared function, class, or method, BlastRadius identi
 
 BlastRadius answers one question: *if this code changes, what else must change and which tests verify it?* It is not a code explanation tool and does not replace a type checker or test suite.
 
-## What's New in v1.1.0
+## What's New in v1.1.0 / v1.1.1
 
-- **ORM & Database Table Contracts (`db_contract`):** Tracks SQLAlchemy models, Alembic migrations, `schema.prisma` models (`.prisma`), Drizzle tables, and explicit SQL execution sinks (`text`, `execute`, `$queryRaw`, `query`) via canonical `TABLE:<name>` hubs.
-- **Dataclass, `TypedDict` & `NamedTuple` Precision:** Models field-level schema slots and additive-compatible filtering for `@dataclass`, `TypedDict`, and `NamedTuple` (`namedtuple(...)` / `typing.NamedTuple` treated as positional-breaking), lifting `FileFacts` commit precision on `git_replay_eval.json` from `0.2632` (`v1_graph`) to `0.5000` (`ast_routed`).
-- **Next.js App Router Server Actions (`"use server"`):** Extracts module-level and inline `"use server"` actions, binds `<form action={...}>`, `<button formAction={...}>`, `useActionState` / `useFormState`, and direct `await action(...)` calls as `server_action` edges (`rpc` contracts), and stops `"use client"` boundary checks cleanly at valid `"use server"` modules while still flagging `server-only` imports.
+- **ORM & Database Table Contracts (`db_contract`):** Tracks SQLAlchemy models (including `__table_args__ = {"schema": ...}`), Alembic migrations (including `bulk_insert`, `create_foreign_key`, `drop_constraint`, `create_unique_constraint`, `op.execute`), `schema.prisma` models (`.prisma`), Drizzle tables, legacy `Model.query`, and explicit SQL execution sinks (`text`, `execute`, `$queryRaw`, `query`) via canonical `TABLE:<name>` hubs.
+- **Dataclass, `TypedDict` & `NamedTuple` Precision (`v1.1.1` inheritance & test-recall fix):** Models field-level schema slots (including inherited `@dataclass` and `TypedDict` subclasses), base-class/inherited-field breaking checks, and additive-compatible pruning that preserves mapped `test_files` (`namedtuple(...)` / `typing.NamedTuple` treated as positional-breaking).
+- **Next.js App Router Server Actions (`"use server"`):** Extracts module-level and inline `"use server"` actions (including `export { impl as alias }` re-exports), binds `<form action={...}>`, `<button formAction={...}>`, `useActionState` / `useFormState`, and direct `await action(...)` calls as `server_action` edges (`rpc` contracts), and stops `"use client"` boundary checks cleanly at valid `"use server"` modules while still flagging `server-only` imports.
 
 ## Known Limitations
 
@@ -38,15 +38,22 @@ Graphify builds a repository-wide graph aimed at architecture navigation and exp
 
 ### 1. Run the MCP server
 
-Run directly from GitHub with `uvx`:
+Run directly from PyPI with `uvx`:
+
+```bash
+uvx blastradius-skill
+```
+
+Or install from PyPI into an environment with `pip`:
+
+```bash
+pip install blastradius-skill
+```
+
+Or install from GitHub source:
 
 ```bash
 uvx --from git+https://github.com/amitkumar-ak-55/blast-radius.git blastradius-skill
-```
-
-Or install into an environment with `pip`:
-
-```bash
 pip install git+https://github.com/amitkumar-ak-55/blast-radius.git
 ```
 
@@ -237,7 +244,7 @@ Raw benchmark data is committed in [benchmarks/results/static_eval.json](benchma
 
 Timing (cold/warm latency) figures are environment-dependent: they were captured when the committed results were generated and vary by host, Python version, and disk speed, so absolute values differ from machine to machine. Re-run locally with `benchmarks/run.py` for your own numbers.
 
-### Python Static Analysis Evaluation (18 tasks, 3 pinned repos, n = 3 runs per task)
+### Python Static Analysis Evaluation (pinned `v1.0.0` run, 18 tasks, 3 pinned repos, n = 3 runs per task)
 
 Evaluated across `pallets/itsdangerous` (`672971d`, 15 files), `pytest-dev/pluggy` (`baa68a2`, 36 files), and `pallets/click` (`08b803c`, 91 files), running `get_symbol_callers`, `get_blast_radius`, and `get_type_definition` on 18 refactoring targets (`6` per repository; cold index vs. cached warm query):
 
@@ -252,7 +259,7 @@ Evaluated across `pallets/itsdangerous` (`672971d`, 15 files), `pytest-dev/plugg
 
 The one partial test-recall case (`pluggy-06-raise-wrapfail`) missed `testing/test_invocations.py` because that test invokes the target indirectly through `pluggy`'s dynamic `PluginManager.hook()` dispatch rather than a direct static call.
 
-### TypeScript Static Analysis Evaluation (8 tasks, 2 pinned repos, n = 3 runs per task)
+### TypeScript Static Analysis Evaluation (pinned `v1.0.0` run, 8 tasks, 2 pinned repos, n = 3 runs per task)
 
 Evaluated across `sindresorhus/ky` (`3541888`, 98 files) and `immerjs/immer` (`b80ac34`, 54 files), running `get_symbol_callers`, `get_blast_radius`, and `get_type_definition` on 8 refactoring targets (`4` per repository; cold index vs. cached warm query):
 
@@ -267,15 +274,15 @@ Evaluated across `sindresorhus/ky` (`3541888`, 98 files) and `immerjs/immer` (`b
 
 ### Full-Stack FastAPI + Next.js Evaluation (8 tasks, `fullstack_rbac_repo`, n = 3 runs per task, Windows)
 
-Evaluated on the 26-file cross-stack monorepo **synthetic fixture built for this tool** ([tests/fixtures/fullstack_rbac_repo](tests/fixtures/fullstack_rbac_repo)) covering nested FastAPI `APIRouter` prefixes, `Depends` closures (`require_role`), Pydantic DTOs, `axios.create` baseURL HTTP contracts (`api_contract`), and Next.js App Router / JSX props, comparing BlastRadius `v1.1.0` against a naive identifier grep baseline:
+Evaluated on the 26-file cross-stack monorepo **synthetic fixture built for this tool** ([tests/fixtures/fullstack_rbac_repo](tests/fixtures/fullstack_rbac_repo)) covering nested FastAPI `APIRouter` prefixes, `Depends` closures (`require_role`), Pydantic DTOs, `axios.create` baseURL HTTP contracts (`api_contract`), and Next.js App Router / JSX props, comparing BlastRadius `v1.1.1` against a naive identifier grep baseline:
 
-| Metric | BlastRadius v1.1.0 (Median / Mean) | Naive Lexical Grep Baseline (Median / Mean) |
+| Metric | BlastRadius v1.1.1 (Median / Mean) | Naive Lexical Grep Baseline (Median / Mean) |
 | --- | --- | --- |
 | Caller-file recall | 1.000 / 1.000 | 0.333 / 0.299 |
 | Caller-file precision | 0.938 / 0.921 | 1.000 / 0.750 |
 | Caller F1 | 0.967 / 0.957 | 0.500 / 0.421 |
 | Test-file recall | 1.000 / 1.000 | — |
-| Cold / Warm query latency | 442.8 ms / 198.1 ms (median) · 457.0 ms / 210.9 ms (mean) | — |
+| Cold / Warm query latency | 369.8 ms / 171.5 ms (median) · 373.1 ms / 169.5 ms (mean) | — |
 
 MCP schema overhead measured live from `mcp._tool_manager.list_tools()` (`ceil(chars / 3.8)`): `3,663 chars` (`964` est. tokens across 5 tools) vs. v0.5.0 baseline `5,040 chars` (`1,327` est. tokens across 9 tools), saving `363` estimated tokens (`-27.35%`).
 
@@ -283,14 +290,14 @@ MCP schema overhead measured live from `mcp._tool_manager.list_tools()` (`ceil(c
 
 Replayed across 9 pinned historical multi-file code commits from this repository's own early history ([git_replay_commits.json](benchmarks/tasks/git_replay_commits.json); `git archive` read-only parent snapshots; highest parent-caller modified symbol targeted per commit):
 
-| Metric | BlastRadius v1.1.0 `v1_graph` (Median / Mean) | BlastRadius v1.1.0 `ast_routed` (Median / Mean) | Naive Lexical Grep Baseline (Median / Mean) |
+| Metric | BlastRadius v1.1.1 `v1_graph` (Median / Mean) | BlastRadius v1.1.1 `ast_routed` (Median / Mean) | Naive Lexical Grep Baseline (Median / Mean) |
 | --- | --- | --- | --- |
-| Combined caller + test recall | 0.417 / 0.459 | 0.286 / 0.411 | 0.000 / 0.101 |
-| Test-file recall | 1.000 / 0.704 | — | 0.333 / 0.482 |
-| Combined precision | 0.143 / 0.229 | 0.143 / 0.255 | 0.000 / 0.138 |
-| Combined F1 | 0.250 / 0.267 | 0.250 / 0.265 | 0.000 / 0.116 |
+| Caller recall | 0.444 / 0.462 | 0.286 / 0.415 | 0.000 / 0.101 |
+| Test-file recall | 1.000 / 0.704 | 1.000 / 0.704 | 0.333 / 0.482 |
+| Caller precision | 0.200 / 0.259 | 0.200 / 0.328 | 0.000 / 0.137 |
+| Caller F1 | 0.333 / 0.300 | 0.333 / 0.294 | 0.000 / 0.116 |
 
-On commit `42bf481693` (`@dataclass FileFacts` additive field expansion), `ast_routed` lifts precision from `0.2632` (`v1_graph`) to `0.5000` (`actual_change = "dataclass_schema_additive"`). Milestone feature commits in a small library often create or update independent modules alongside a core change, capping single-symbol static F1 (`0.250` median / `0.267` mean); historical `co_change_files` complements static traversal once multi-file commits accumulate. On git-replay, precision (`0.143` median / `0.229` mean) is lower than recall (`0.417` median / `0.459` mean) likely because static analysis is an over-approximation: it reports name-match-only candidates, transitive dependents, and cross-stack HTTP contracts that may not actually change in a given commit (false positives), while its transitive reach catches most truly-affected files (higher recall).
+On commit `42bf481693` (`@dataclass FileFacts` additive field expansion, `actual_change = "dataclass_schema_additive"`), `v1_graph` scores Precision `0.3846` / Recall `0.7143` / F1 `0.5000` / Test Recall `1.0000`, whereas `ast_routed` (evaluating non-test code callers separately from preserved `test_files`) scores Precision `1.0000` / Recall `0.2857` / F1 `0.4444` / Test Recall `1.0000`. This illustrates the precision/recall trade-off of `additive_compatible` pruning on hub dataclasses: narrowing `affected` removes passive type-annotation false positives (`0.3846` → `1.0000` code precision) while keeping mapped `test_files` intact (`1.0000` test recall), at the cost of lower caller recall when downstream modules still adapt to the new optional fields. Milestone feature commits in a small library often create or update independent modules alongside a core change, capping single-symbol static F1 (`0.333` median / `0.300` mean); historical `co_change_files` complements static traversal once multi-file commits accumulate. On git-replay, precision (`0.200` median / `0.259` mean) is lower than recall (`0.444` median / `0.462` mean) likely because static analysis is an over-approximation: it reports name-match-only candidates, transitive dependents, and cross-stack HTTP contracts that may not actually change in a given commit (false positives), while its transitive reach catches most truly-affected files (higher recall).
 
 ### Live Agent A/B Harness
 

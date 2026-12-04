@@ -1,10 +1,10 @@
 # BlastRadius `v1.1.0` (Stage 4) Master Engineering Plan & Risk Guide
 
-> **Verified Stage 4 Release Baseline (`main` @ `a8c8304` -> `release/v1.1.0`, version `1.1.0`):**
-> - **Package:** `blastradius-skill` `1.1.0` (`pyproject.toml`, `requires-python = ">=3.10"`, runtime deps `networkx>=3.0`, `mcp>=1.0`, `tree-sitter>=0.23`, `tree-sitter-typescript>=0.23`)
+> **Verified Stage 4 Release Baseline (`main` @ `c409cbb` -> `release/v1.1.1`, version `1.1.1`):**
+> - **Package:** `blastradius-skill` `1.1.1` (`pyproject.toml`, `requires-python = ">=3.10"`, runtime deps `networkx>=3.0`, `mcp>=1.0`, `tree-sitter>=0.23`, `tree-sitter-typescript>=0.23`)
 > - **MCP Surface (5 consolidated tools):** `get_blast_radius`, `get_symbol_context`, `verify_edit_impact`, `trace_error`, `get_architecture_view` (`schema_overhead`: `5` tools, `964` est. tokens in `benchmarks/results/fullstack_eval.json`)
-> - **Quality & CI Gates:** `pytest -q` (`127 passed, 4 skipped` on Windows `main` @ `a8c8304`, Python 3.14.5), `mypy src/blastradius` (strict `disallow_untyped_defs = true`, `38` source files), `ruff check src tests scripts evals benchmarks`, `python scripts/install_check.py --stdio`, 6/6 GitHub Actions CI matrix green
-> - **Benchmark Baselines:** `fullstack_eval.json` (`8` tasks, `n=3`, Windows) median `confirmed_f1 = 0.9667` (`v1_f1 = 0.9667`); `git_replay_eval.json` `9` commits (`n=1`, Windows; `42bf481693` on `@dataclass FileFacts`: `v1_graph` `precision = 0.2632` vs `ast_routed` `precision = 0.5000`, `actual_change = "dataclass_schema_additive"`)
+> - **Quality & CI Gates:** `pytest -q`, `mypy src/blastradius` (strict `disallow_untyped_defs = true`), `ruff check src tests scripts evals benchmarks`, `python evals/run_evals.py`, `python scripts/install_check.py --stdio`
+> - **Benchmark Baselines (`Windows`):** `fullstack_eval.json` (`8` tasks, `n=3`) median `confirmed_f1 = 0.9667` (`v1_f1 = 0.9667`); `git_replay_eval.json` `9` commits (`n=1`; `42bf481693` on `@dataclass FileFacts`: `v1_graph` P=`0.3846` / R=`0.7143` / F1=`0.5000` / TestR=`1.0000` vs `ast_routed` P=`1.0000` / R=`0.2857` / F1=`0.4444` / TestR=`1.0000`, `actual_change = "dataclass_schema_additive"`)
 > - **Cache Schema:** `_CACHE_VERSION = 9` in `src/blastradius/cache.py`
 
 ---
@@ -488,7 +488,8 @@ Stage 4 (`4A` PR #3, `4B` PR #4, `4C` PR #5) is merged to `main` and synced for 
    - [x] All new modules `< 400` lines; `git status` clean with zero scratch/cache artifacts.
 2. **Quantitative Non-Regression & Precision Gates (`benchmarks/run.py`):**
    - [x] `fullstack_eval.json`: `schema_overhead.tool_count == 5`, `schema_overhead.est_tokens == 964 <= 964`, median `confirmed_f1 == 0.9667 >= 0.9667`.
-   - [x] `git_replay_eval.json`: AST-routed mode lifts precision on commit `42bf481693` (`FileFacts`, `v1_graph` `0.2632` -> `ast_routed` `0.5000`, `actual_change = "dataclass_schema_additive"`).
-3. **Documentation & Release (`v1.1.0`):**
+   - [x] `git_replay_eval.json`: `42bf481693` (`FileFacts`, `actual_change = "dataclass_schema_additive"`): `v1_graph` P=`0.3846` / R=`0.7143` / F1=`0.5000` / TestR=`1.0000` vs `ast_routed` P=`1.0000` / R=`0.2857` / F1=`0.4444` / TestR=`1.0000` (with mapped `test_files` preserved under additive pruning).
+3. **Documentation & Release (`v1.1.0` + `v1.1.1`):**
    - [x] Synced `references/output-schema.md`, `SKILL.md`, `references/limitations.md`, `README.md`, and `plan.md` with observed post-Stage-4 counts and platform annotations.
-   - [ ] Bump `version = "1.1.0"` in `pyproject.toml` and `src/blastradius/__init__.py`, open release PR to `main`, wait for all 6 CI matrix jobs green, merge, publish GitHub Release tagged `v1.1.0` (triggers `.github/workflows/publish.yml` OIDC publish to PyPI), and run post-publish `uvx blastradius-skill@1.1.0 doctor` smoke test from an empty temp directory.
+   - [x] `v1.1.0` released to PyPI and smoke-verified (`BlastRadius 1.1.0 doctor [OK]`).
+   - [ ] `v1.1.1` patch on `release/v1.1.1`: D1–D6 correctness, inheritance, schema-qualifier, Alembic/SQLAlchemy, test-recall preservation, and honest metrics/docs sync (`pyproject.toml` + `__init__.py` bumped to `1.1.1`).
