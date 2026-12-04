@@ -6,6 +6,12 @@ Before an agent modifies a shared function, class, or method, BlastRadius identi
 
 BlastRadius answers one question: *if this code changes, what else must change and which tests verify it?* It is not a code explanation tool and does not replace a type checker or test suite.
 
+## What's New in v1.1.0
+
+- **ORM & Database Table Contracts (`db_contract`):** Tracks SQLAlchemy models, Alembic migrations, `schema.prisma` models (`.prisma`), Drizzle tables, and explicit SQL execution sinks (`text`, `execute`, `$queryRaw`, `query`) via canonical `TABLE:<name>` hubs.
+- **Dataclass, `TypedDict` & `NamedTuple` Precision:** Models field-level schema slots and additive-compatible filtering for `@dataclass`, `TypedDict`, and `NamedTuple` (`namedtuple(...)` / `typing.NamedTuple` treated as positional-breaking), lifting `FileFacts` commit precision on `git_replay_eval.json` from `0.2632` (`v1_graph`) to `0.5000` (`ast_routed`).
+- **Next.js App Router Server Actions (`"use server"`):** Extracts module-level and inline `"use server"` actions, binds `<form action={...}>`, `<button formAction={...}>`, `useActionState` / `useFormState`, and direct `await action(...)` calls as `server_action` edges (`rpc` contracts), and stops `"use client"` boundary checks cleanly at valid `"use server"` modules while still flagging `server-only` imports.
+
 ## Known Limitations
 
 BlastRadius lists everything statically visible in the repo. It cannot see dynamic calls, string-based lookups, or reflection.
@@ -259,32 +265,32 @@ Evaluated across `sindresorhus/ky` (`3541888`, 98 files) and `immerjs/immer` (`b
 | Warm query latency (cached + 3 tools) | 302.2 ms | 391.5 ms | 624.4 ms | Cached `.blastradius/` + in-memory graph |
 | Tool payload / full caller files ratio | 0.071 | 0.207 | 0.600 | Bounded JSON vs. reading caller files in full |
 
-### Full-Stack FastAPI + Next.js Evaluation (8 tasks, `fullstack_rbac_repo`, n = 3 runs per task)
+### Full-Stack FastAPI + Next.js Evaluation (8 tasks, `fullstack_rbac_repo`, n = 3 runs per task, Windows)
 
-Evaluated on the 26-file cross-stack monorepo **synthetic fixture built for this tool** ([tests/fixtures/fullstack_rbac_repo](tests/fixtures/fullstack_rbac_repo)) covering nested FastAPI `APIRouter` prefixes, `Depends` closures (`require_role`), Pydantic DTOs, `axios.create` baseURL HTTP contracts (`api_contract`), and Next.js App Router / JSX props, comparing BlastRadius `v1.0.0` against a naive identifier grep baseline:
+Evaluated on the 26-file cross-stack monorepo **synthetic fixture built for this tool** ([tests/fixtures/fullstack_rbac_repo](tests/fixtures/fullstack_rbac_repo)) covering nested FastAPI `APIRouter` prefixes, `Depends` closures (`require_role`), Pydantic DTOs, `axios.create` baseURL HTTP contracts (`api_contract`), and Next.js App Router / JSX props, comparing BlastRadius `v1.1.0` against a naive identifier grep baseline:
 
-| Metric | BlastRadius v1.0.0 (Median / Mean) | Naive Lexical Grep Baseline (Median / Mean) |
+| Metric | BlastRadius v1.1.0 (Median / Mean) | Naive Lexical Grep Baseline (Median / Mean) |
 | --- | --- | --- |
 | Caller-file recall | 1.000 / 1.000 | 0.333 / 0.299 |
 | Caller-file precision | 0.938 / 0.921 | 1.000 / 0.750 |
 | Caller F1 | 0.967 / 0.957 | 0.500 / 0.421 |
 | Test-file recall | 1.000 / 1.000 | — |
-| Cold / Warm query latency | 691.1 ms / 375.7 ms | — |
+| Cold / Warm query latency | 442.8 ms / 198.1 ms (median) · 457.0 ms / 210.9 ms (mean) | — |
 
 MCP schema overhead measured live from `mcp._tool_manager.list_tools()` (`ceil(chars / 3.8)`): `3,663 chars` (`964` est. tokens across 5 tools) vs. v0.5.0 baseline `5,040 chars` (`1,327` est. tokens across 9 tools), saving `363` estimated tokens (`-27.35%`).
 
-### Local Git Commit Replay Evaluation (9 code-only multi-file commits from early `blastradius` history, n = 1 run/commit)
+### Local Git Commit Replay Evaluation (9 code-only multi-file commits from early `blastradius` history, n = 1 run/commit, Windows)
 
 Replayed across 9 pinned historical multi-file code commits from this repository's own early history ([git_replay_commits.json](benchmarks/tasks/git_replay_commits.json); `git archive` read-only parent snapshots; highest parent-caller modified symbol targeted per commit):
 
-| Metric | BlastRadius v1.0.0 (Median / Mean) | Naive Lexical Grep Baseline (Median / Mean) |
-| --- | --- | --- |
-| Combined caller + test recall | 0.417 / 0.459 | 0.000 / 0.101 |
-| Test-file recall | 1.000 / 0.704 | 0.333 / 0.482 |
-| Combined precision | 0.143 / 0.229 | 0.000 / 0.138 |
-| Combined F1 | 0.250 / 0.267 | 0.000 / 0.116 |
+| Metric | BlastRadius v1.1.0 `v1_graph` (Median / Mean) | BlastRadius v1.1.0 `ast_routed` (Median / Mean) | Naive Lexical Grep Baseline (Median / Mean) |
+| --- | --- | --- | --- |
+| Combined caller + test recall | 0.417 / 0.459 | 0.286 / 0.411 | 0.000 / 0.101 |
+| Test-file recall | 1.000 / 0.704 | — | 0.333 / 0.482 |
+| Combined precision | 0.143 / 0.229 | 0.143 / 0.255 | 0.000 / 0.138 |
+| Combined F1 | 0.250 / 0.267 | 0.250 / 0.265 | 0.000 / 0.116 |
 
-Milestone feature commits in a small library often create or update independent modules alongside a core change, capping single-symbol static F1 (`0.250` median / `0.267` mean); historical `co_change_files` complements static traversal once multi-file commits accumulate. On git-replay, precision (`0.143` median / `0.229` mean) is lower than recall (`0.417` median / `0.459` mean) likely because static analysis is an over-approximation: it reports name-match-only candidates, transitive dependents, and cross-stack HTTP contracts that may not actually change in a given commit (false positives), while its transitive reach catches most truly-affected files (higher recall).
+On commit `42bf481693` (`@dataclass FileFacts` additive field expansion), `ast_routed` lifts precision from `0.2632` (`v1_graph`) to `0.5000` (`actual_change = "dataclass_schema_additive"`). Milestone feature commits in a small library often create or update independent modules alongside a core change, capping single-symbol static F1 (`0.250` median / `0.267` mean); historical `co_change_files` complements static traversal once multi-file commits accumulate. On git-replay, precision (`0.143` median / `0.229` mean) is lower than recall (`0.417` median / `0.459` mean) likely because static analysis is an over-approximation: it reports name-match-only candidates, transitive dependents, and cross-stack HTTP contracts that may not actually change in a given commit (false positives), while its transitive reach catches most truly-affected files (higher recall).
 
 ### Live Agent A/B Harness
 

@@ -23,6 +23,15 @@
         "precision": 0.0,
         "recall": 0.0,
         "test_recall": 1.0
+      },
+      "ast_routed": {
+        "change_type": "signature",
+        "mutation_kind": "breaking_change",
+        "actual_change": "signature_changed",
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "test_recall": 0.0
       }
     },
     {
@@ -50,6 +59,15 @@
         "precision": 0.2632,
         "recall": 0.7143,
         "test_recall": 1.0
+      },
+      "ast_routed": {
+        "change_type": "schema_or_dto",
+        "mutation_kind": "additive_compatible",
+        "actual_change": "dataclass_schema_additive",
+        "f1": 0.3636,
+        "precision": 0.5,
+        "recall": 0.2857,
+        "test_recall": 0.0
       }
     },
     {
@@ -68,6 +86,15 @@
       "symbol": "_verify_stdio_mcp",
       "target_file": "scripts/install_check.py",
       "v1_graph": {
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "test_recall": 1.0
+      },
+      "ast_routed": {
+        "change_type": "signature",
+        "mutation_kind": "breaking_change",
+        "actual_change": "body_only",
         "f1": 0.0,
         "precision": 0.0,
         "recall": 0.0,
@@ -96,6 +123,15 @@
         "precision": 0.0,
         "recall": 0.0,
         "test_recall": 0.0
+      },
+      "ast_routed": {
+        "change_type": "signature",
+        "mutation_kind": "breaking_change",
+        "actual_change": "body_only",
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "test_recall": 0.0
       }
     },
     {
@@ -119,6 +155,15 @@
         "precision": 0.2,
         "recall": 1.0,
         "test_recall": 1.0
+      },
+      "ast_routed": {
+        "change_type": "signature",
+        "mutation_kind": "breaking_change",
+        "actual_change": "signature_changed",
+        "f1": 0.3333,
+        "precision": 0.2,
+        "recall": 1.0,
+        "test_recall": 0.6667
       }
     },
     {
@@ -138,6 +183,15 @@
       "symbol": "_extract_mcp_roots",
       "target_file": "src/blastradius/server.py",
       "v1_graph": {
+        "f1": 1.0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "test_recall": 1.0
+      },
+      "ast_routed": {
+        "change_type": "signature",
+        "mutation_kind": "breaking_change",
+        "actual_change": "body_only",
         "f1": 1.0,
         "precision": 1.0,
         "recall": 1.0,
@@ -178,6 +232,15 @@
         "precision": 0.4545,
         "recall": 0.4167,
         "test_recall": 0.3333
+      },
+      "ast_routed": {
+        "change_type": "signature",
+        "mutation_kind": "breaking_change",
+        "actual_change": "body_only",
+        "f1": 0.4348,
+        "precision": 0.4545,
+        "recall": 0.4167,
+        "test_recall": 0.3333
       }
     },
     {
@@ -199,6 +262,15 @@
         "precision": 0.1429,
         "recall": 1.0,
         "test_recall": 1.0
+      },
+      "ast_routed": {
+        "change_type": "signature",
+        "mutation_kind": "breaking_change",
+        "actual_change": "body_only",
+        "f1": 0.25,
+        "precision": 0.1429,
+        "recall": 1.0,
+        "test_recall": 0.0
       }
     },
     {
@@ -222,6 +294,15 @@
       "symbol": "_expr_name",
       "target_file": "src/blastradius/indexer.py",
       "v1_graph": {
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "test_recall": 0.0
+      },
+      "ast_routed": {
+        "change_type": "signature",
+        "mutation_kind": "breaking_change",
+        "actual_change": "body_only",
         "f1": 0.0,
         "precision": 0.0,
         "recall": 0.0,
@@ -285,6 +366,25 @@
       "mean": 0.7037,
       "median": 1.0,
       "min": 0.0
-    }
+    },
+    "ast_routed_f1": {
+      "max": 1.0,
+      "mean": 0.2646,
+      "median": 0.25,
+      "min": 0.0
+    },
+    "ast_routed_precision": {
+      "max": 1.0,
+      "mean": 0.2553,
+      "median": 0.1429,
+      "min": 0.0
+    },
+    "ast_routed_recall": {
+      "max": 1.0,
+      "mean": 0.4114,
+      "median": 0.2857,
+      "min": 0.0
+    },
+    "ast_routed_count": 9
   }
 }

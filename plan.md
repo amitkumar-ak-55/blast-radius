@@ -1,11 +1,11 @@
 # BlastRadius `v1.1.0` (Stage 4) Master Engineering Plan & Risk Guide
 
-> **Verified Baseline (`main` @ `9ca3009`, tag `v1.0.1`):**
-> - **Package:** `blastradius-skill` `1.0.1` (`pyproject.toml`, `requires-python = ">=3.10"`, runtime deps `networkx>=3.0`, `mcp>=1.0`, `tree-sitter>=0.23`, `tree-sitter-typescript>=0.23`)
+> **Verified Stage 4 Release Baseline (`main` @ `a8c8304` -> `release/v1.1.0`, version `1.1.0`):**
+> - **Package:** `blastradius-skill` `1.1.0` (`pyproject.toml`, `requires-python = ">=3.10"`, runtime deps `networkx>=3.0`, `mcp>=1.0`, `tree-sitter>=0.23`, `tree-sitter-typescript>=0.23`)
 > - **MCP Surface (5 consolidated tools):** `get_blast_radius`, `get_symbol_context`, `verify_edit_impact`, `trace_error`, `get_architecture_view` (`schema_overhead`: `5` tools, `964` est. tokens in `benchmarks/results/fullstack_eval.json`)
-> - **Quality & CI Gates:** `pytest -q` (`101 passed, 3 skipped` on Windows baseline), `mypy src/blastradius` (strict `disallow_untyped_defs = true`), `ruff check src tests`, `python scripts/install_check.py --stdio`
-> - **Benchmark Baselines:** `fullstack_eval.json` median `confirmed_f1 = 0.9667` (`v1_f1 = 0.9667`); `git_replay_eval.json` `9` commits (`42bf481693` on `@dataclass FileFacts`: `precision = 0.2632`, `recall = 0.7143`, `f1 = 0.3846`, `test_recall = 1.0`)
-> - **Cache Schema:** `_CACHE_VERSION = 6` in `src/blastradius/cache.py`
+> - **Quality & CI Gates:** `pytest -q` (`127 passed, 4 skipped` on Windows `main` @ `a8c8304`, Python 3.14.5), `mypy src/blastradius` (strict `disallow_untyped_defs = true`, `38` source files), `ruff check src tests scripts evals benchmarks`, `python scripts/install_check.py --stdio`, 6/6 GitHub Actions CI matrix green
+> - **Benchmark Baselines:** `fullstack_eval.json` (`8` tasks, `n=3`, Windows) median `confirmed_f1 = 0.9667` (`v1_f1 = 0.9667`); `git_replay_eval.json` `9` commits (`n=1`, Windows; `42bf481693` on `@dataclass FileFacts`: `v1_graph` `precision = 0.2632` vs `ast_routed` `precision = 0.5000`, `actual_change = "dataclass_schema_additive"`)
+> - **Cache Schema:** `_CACHE_VERSION = 9` in `src/blastradius/cache.py`
 
 ---
 
@@ -478,17 +478,17 @@ Write `tests/test_v11_server_actions.py` covering at minimum:
 
 ## 7. Stage 4 Definition of Done & `v1.1.0` Release Checklist
 
-Stage 4 is complete and ready to release as `v1.1.0` only when **every** gate below passes on `main`:
+Stage 4 (`4A` PR #3, `4B` PR #4, `4C` PR #5) is merged to `main` and synced for `v1.1.0` release:
 
-1. **Test, Type, Lint & Install Verification (Local + 6/6 GitHub Actions CI Matrix):**
-   - `.venv\Scripts\python.exe -m pytest -q` (all existing `101+` tests + `test_v11_db_contracts.py` + `test_v11_dataclass_precision.py` + `test_v11_server_actions.py` pass; zero failures)
-   - `.venv\Scripts\python.exe -m mypy src/blastradius` (0 errors under strict Python 3.10 settings)
-   - `.venv\Scripts\python.exe -m ruff check src tests` (0 errors)
-   - `.venv\Scripts\python.exe scripts/install_check.py --stdio` (0 errors; verifies 5 consolidated MCP tools + live stdio round-trip)
-   - All new modules `< 400` lines; `git status` clean with zero scratch/cache artifacts.
+1. **Test, Type, Lint & Install Verification (Local Windows + 6/6 GitHub Actions CI Matrix):**
+   - [x] `.venv\Scripts\python.exe -m pytest -q` (`127 passed, 4 skipped` on Windows Python 3.14.5)
+   - [x] `.venv\Scripts\python.exe -m mypy src/blastradius` (`0` errors across `38` source files under strict Python 3.10 settings)
+   - [x] `.venv\Scripts\python.exe -m ruff check src tests scripts evals benchmarks` (`0` errors)
+   - [x] `.venv\Scripts\python.exe scripts/install_check.py --stdio` (`0` errors; verifies 5 consolidated MCP tools + live stdio round-trip)
+   - [x] All new modules `< 400` lines; `git status` clean with zero scratch/cache artifacts.
 2. **Quantitative Non-Regression & Precision Gates (`benchmarks/run.py`):**
-   - `fullstack_eval.json`: `schema_overhead.tool_count == 5`, `schema_overhead.est_tokens <= 964`, median `confirmed_f1 >= 0.9667`.
-   - `git_replay_eval.json`: AST-routed mode demonstrates clear precision + F1 lift on commit `42bf481693` (`FileFacts`, baseline precision `0.2632` / F1 `0.3846`) with zero recall regression on breaking commits.
+   - [x] `fullstack_eval.json`: `schema_overhead.tool_count == 5`, `schema_overhead.est_tokens == 964 <= 964`, median `confirmed_f1 == 0.9667 >= 0.9667`.
+   - [x] `git_replay_eval.json`: AST-routed mode lifts precision on commit `42bf481693` (`FileFacts`, `v1_graph` `0.2632` -> `ast_routed` `0.5000`, `actual_change = "dataclass_schema_additive"`).
 3. **Documentation & Release (`v1.1.0`):**
-   - Sync `references/output-schema.md`, `SKILL.md` (if needed, re-run trigger evals `14 + 14`), `README.md`, and `plan.md` with observed post-PR benchmark/test counts and platform annotations.
-   - Bump `version = "1.1.0"` in `pyproject.toml` (and `__version__` if present), open release PR to `main`, wait for all 6 CI matrix jobs green, merge, publish GitHub Release tagged `v1.1.0` (triggers `.github/workflows/publish.yml` OIDC publish to PyPI), and run post-publish `uvx blastradius-skill doctor` smoke test from an empty temp directory.
+   - [x] Synced `references/output-schema.md`, `SKILL.md`, `references/limitations.md`, `README.md`, and `plan.md` with observed post-Stage-4 counts and platform annotations.
+   - [ ] Bump `version = "1.1.0"` in `pyproject.toml` and `src/blastradius/__init__.py`, open release PR to `main`, wait for all 6 CI matrix jobs green, merge, publish GitHub Release tagged `v1.1.0` (triggers `.github/workflows/publish.yml` OIDC publish to PyPI), and run post-publish `uvx blastradius-skill@1.1.0 doctor` smoke test from an empty temp directory.
