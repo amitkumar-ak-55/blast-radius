@@ -90,6 +90,15 @@ Replaces `get_blast_radius`, `assess_change_risk`, and `get_hidden_contracts`. A
 
 Note: `edit_scope` and `migration_advisory` are included only when applicable (single targeted symbol inside a larger file `> symbol_loc + 20`, and breaking changes affecting `> 15` files respectively). `stale_files` lists any files currently holding a syntax error whose previous valid facts were preserved via LKG cache. `co_change_files` lists advisory code files (`>= 3` commits and `>= 0.55` time-decayed confidence, excluding bulk commits >25 files) not already linked in `affected`. `test_files[].source` is `"static_graph"`, `"runtime_coverage"`, or `"static_graph+runtime_coverage"`.
 
+### `contracts[].kind` values
+
+- `shared_env` — two or more non-test files read/write the same environment key.
+- `shared_state` — two or more functions read/mutate the same module global.
+- `api_contract` — an HTTP client endpoint matches a backend server route (same path/method).
+- `db_table` — two or more distinct non-test files touch the same canonical database table. Roles: `def:sqlalchemy`, `def:prisma`, `def:drizzle` (schema producers) and `ref:query`, `ref:migration`, `ref:raw_sql` (schema consumers). Table names are normalized (case-insensitive, schema qualifiers and quotes stripped) so SQLAlchemy models, Prisma `@@map` names, Drizzle `pgTable` names, Alembic migrations, and raw SQL statements all share one `TABLE:<name>` hub. Confidence is `direct` when a reference resolves to a registered table definition, otherwise `name-match-only`.
+
+`db_contract` is a directional traversal edge (consumer -> table hub -> producer) and never produces symmetric query <-> query fan-out; virtual `TABLE:*` hub nodes are excluded from user-visible `affected` output.
+
 ## `get_symbol_context`
 
 Replaces `get_symbol_callers` and `get_type_definition`. Accepts `symbol`, `scope` (`"repo"` or relative POSIX path), `include_body` (`bool`, default `false`), and `repo_path`.

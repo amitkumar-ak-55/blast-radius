@@ -165,6 +165,30 @@ class BlindSpot:
 
 
 @dataclass(frozen=True)
+class DbTableDef:
+    """A database table definition extracted from SQLAlchemy, Prisma, or Drizzle."""
+
+    table_name: str
+    model_symbol: str
+    file: str
+    columns: tuple[str, ...]
+    line: int
+    orm: str  # "sqlalchemy" | "alembic" | "prisma" | "drizzle"
+
+
+@dataclass(frozen=True)
+class DbTableRef:
+    """An ORM query, migration step, or raw SQL reference touching a DB table."""
+
+    table_name: str
+    column_name: str | None
+    caller_symbol: str
+    file: str
+    line: int
+    access_kind: str  # "query" | "migration" | "raw_sql"
+
+
+@dataclass(frozen=True)
 class ComponentPropSpec:
     """Known prop names accepted by a typed TS/TSX React component."""
 
@@ -244,6 +268,30 @@ def deserialize_component_prop_spec(data: dict[str, Any]) -> ComponentPropSpec:
         component_symbol=str(data["component_symbol"]),
         prop_names=tuple(str(p) for p in data.get("prop_names", [])),
         props_type=str(data.get("props_type", "")),
+    )
+
+
+def deserialize_db_table_def(data: dict[str, Any]) -> DbTableDef:
+    """Reconstruct a frozen DbTableDef from cached JSON data."""
+    return DbTableDef(
+        table_name=str(data["table_name"]),
+        model_symbol=str(data["model_symbol"]),
+        file=str(data["file"]),
+        columns=tuple(str(c) for c in data.get("columns", [])),
+        line=int(data["line"]),
+        orm=str(data["orm"]),
+    )
+
+
+def deserialize_db_table_ref(data: dict[str, Any]) -> DbTableRef:
+    """Reconstruct a frozen DbTableRef from cached JSON data."""
+    return DbTableRef(
+        table_name=str(data["table_name"]),
+        column_name=None if data.get("column_name") is None else str(data["column_name"]),
+        caller_symbol=str(data["caller_symbol"]),
+        file=str(data["file"]),
+        line=int(data["line"]),
+        access_kind=str(data["access_kind"]),
     )
 
 

@@ -209,8 +209,8 @@ class _PyBlindSpotVisitor(ast.NodeVisitor):
         ):
             self._add_spot(node.lineno, "kwargs_passthrough", "medium")
 
-        # Raw SQL interpolation in execute(...) / text(...)
-        if short in ("execute", "executemany", "text") and node.args:
+        # Raw SQL interpolation in execute(...) / text(...) / exec_driver_sql(...)
+        if short in ("execute", "executemany", "text", "exec_driver_sql") and node.args:
             if _is_dynamic_sql_expr(node.args[0]):
                 self._add_spot(node.lineno, "raw_sql_interpolation", "high")
 

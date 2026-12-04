@@ -17,6 +17,8 @@ from blastradius.extractors.models import (
     AttrAccessRef,
     BlindSpot,
     ComponentPropSpec,
+    DbTableDef,
+    DbTableRef,
     DependsRef,
     FactoryReturn,
     HttpClientCall,
@@ -32,7 +34,8 @@ from blastradius.extractors.models import (
 
 PYTHON_EXTENSIONS: tuple[str, ...] = (".py",)
 TS_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".js", ".jsx")
-SUPPORTED_EXTENSIONS: tuple[str, ...] = PYTHON_EXTENSIONS + TS_EXTENSIONS
+PRISMA_EXTENSIONS: tuple[str, ...] = (".prisma",)
+SUPPORTED_EXTENSIONS: tuple[str, ...] = PYTHON_EXTENSIONS + TS_EXTENSIONS + PRISMA_EXTENSIONS
 
 # Directories to always skip during indexing.
 SKIP_DIRS: frozenset[str] = frozenset({
@@ -174,6 +177,8 @@ class FileFacts:
     factory_returns: list[FactoryReturn] = field(default_factory=list)
     pydantic_models: list[PydanticModelInfo] = field(default_factory=list)
     attr_accesses: list[AttrAccessRef] = field(default_factory=list)
+    db_table_defs: list[DbTableDef] = field(default_factory=list)
+    db_table_refs: list[DbTableRef] = field(default_factory=list)
     is_client_component: bool = False
     is_server_module: bool = False
     app_router_role: str = ""
@@ -193,11 +198,16 @@ def posix_rel(path: Path, root: Path) -> str:
 
 def language_for_file(posix_file: str) -> str:
     """Return the logical language identifier for a source file."""
+    if posix_file.endswith(PRISMA_EXTENSIONS):
+        return "prisma"
     return "typescript" if posix_file.endswith(TS_EXTENSIONS) else "python"
 
 
 def module_path_for_file(posix_file: str) -> str:
     """Convert a POSIX relative file path to a dotted module path."""
+    if posix_file.endswith(".prisma"):
+        p = posix_file[: -len(".prisma")]
+        return p.replace("/", ".")
     if posix_file.endswith(".py"):
         p = posix_file.removesuffix(".py")
         if p.endswith("/__init__"):
@@ -1253,7 +1263,9 @@ def parse_python_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     ]
 
     from blastradius.extractors.blind_spots import extract_python_blind_spots
+    from blastradius.extractors.db_sqlalchemy import extract_sqlalchemy_db
     from blastradius.extractors.fastapi_pydantic import extract_fastapi_pydantic
+    from blastradius.extractors.models import finalize_blind_spots
 
     mod_prefix = module_path_for_file(posix)
     fp = extract_fastapi_pydantic(tree, posix, mod_prefix, lines)
@@ -1264,8 +1276,16 @@ def parse_python_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     extractor.facts.factory_returns.extend(fp.factory_returns)
     extractor.facts.pydantic_models.extend(fp.pydantic_models)
     extractor.facts.attr_accesses.extend(fp.attr_accesses)
-    extractor.facts.blind_spots.extend(
-        extract_python_blind_spots(tree, posix, mod_prefix, lines)
+    sa = extract_sqlalchemy_db(tree, posix, mod_prefix, lines)
+    extractor.facts.db_table_defs.extend(sa.db_table_defs)
+    extractor.facts.db_table_refs.extend(sa.db_table_refs)
+    extractor.facts.definitions.extend(sa.definitions)
+    extractor.facts.blind_spots = list(
+        finalize_blind_spots([
+            *extractor.facts.blind_spots,
+            *sa.blind_spots,
+            *extract_python_blind_spots(tree, posix, mod_prefix, lines),
+        ])
     )
     return extractor.facts
 
@@ -1276,6 +1296,11 @@ def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
     lang = language_for_file(posix)
     if source is None:
         return FileFacts(file=posix, language=lang, warnings=warnings)
+
+    if lang == "prisma":
+        from blastradius.extractors.db_ts_orm import parse_prisma_schema
+
+        return parse_prisma_schema(posix, source, lines)
 
     if lang == "typescript" or posix.endswith(".mjs"):
         from blastradius.ts_parser import parse_ts_source
