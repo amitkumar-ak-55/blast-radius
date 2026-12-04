@@ -119,7 +119,7 @@ def parse_prisma_schema(file_posix: str, source: str, lines: list[str]) -> FileF
                         mapped_table = mm.group(1)
                 continue
             parts = raw_line.split()
-            if len(parts) < 2 or _RELATION_SKIP.search(parts[1]):
+            if len(parts) < 2 or _RELATION_SKIP.search(parts[1]) or "@relation" in raw_line:
                 continue
             field_name = parts[0]
             if field_name not in columns:

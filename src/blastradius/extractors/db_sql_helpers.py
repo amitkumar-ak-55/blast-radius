@@ -5,8 +5,6 @@ from __future__ import annotations
 import ast
 import re
 
-from blastradius.extractors.models import DbTableRef
-
 _SQL_KEYWORD_RE = re.compile(
     r"\b(?:FROM|JOIN|INTO|UPDATE|ALTER\s+TABLE|TRUNCATE\s+TABLE)\s+"
     r"([`\"']?[A-Za-z_][A-Za-z0-9_]*(?:\.[`\"']?[A-Za-z_][A-Za-z0-9_]*[`\"']?)?[`\"']?)",
@@ -29,9 +27,6 @@ RAW_SQL_SINKS: frozenset[str] = frozenset({
     "fetchone",
     "raw",
 })
-ALEMBIC_TABLE_METHODS: frozenset[str] = frozenset({"create_table", "drop_table", "rename_table"})
-ALEMBIC_COLUMN_METHODS: frozenset[str] = frozenset({"add_column", "drop_column", "alter_column"})
-ALEMBIC_INDEX_METHODS: frozenset[str] = frozenset({"create_index", "drop_index"})
 
 _SQLALCHEMY_BASES: frozenset[str] = frozenset({
     "Base",
@@ -48,6 +43,19 @@ _SQLALCHEMY_DOTTED_BASES: frozenset[str] = frozenset({
 })
 
 
+def _strip_identifier(part: str) -> str:
+    return part.strip().strip('"\'`[]')
+
+
+def normalize_table_name(name: str) -> str:
+    """Canonical table key preserving an explicit schema qualifier."""
+    parts = [_strip_identifier(part) for part in name.strip().split(".")]
+    parts = [part for part in parts if part]
+    if not parts:
+        return ""
+    return ".".join(parts[-2:]).lower()
+
+
 def extract_sql_table_names(sql: str) -> list[str]:
     """Return deduplicated table names referenced in a SQL string."""
     if not SQL_DML_DDL_RE.search(sql):
@@ -55,11 +63,10 @@ def extract_sql_table_names(sql: str) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
     for match in _SQL_KEYWORD_RE.finditer(sql):
-        raw_ident = match.group(1)
-        part = raw_ident.split(".")[-1].strip('"`\'')
-        if part and part not in seen:
-            seen.add(part)
-            found.append(part)
+        table_name = normalize_table_name(match.group(1))
+        if table_name and table_name not in seen:
+            seen.add(table_name)
+            found.append(table_name)
     return found
 
 
@@ -191,6 +198,24 @@ def has_sa_class_markers(node: ast.ClassDef) -> bool:
     return False
 
 
+def _extract_sa_schema(node: ast.ClassDef) -> str | None:
+    for stmt in node.body:
+        if not isinstance(stmt, ast.Assign):
+            continue
+        if not any(isinstance(t, ast.Name) and t.id == "__table_args__" for t in stmt.targets):
+            continue
+        val = stmt.value
+        if isinstance(val, ast.Tuple) and val.elts and isinstance(val.elts[-1], ast.Dict):
+            val = val.elts[-1]
+        if isinstance(val, ast.Dict):
+            for k, v in zip(val.keys, val.values, strict=True):
+                if k is not None and ast_const_str(k) == "schema":
+                    schema = ast_const_str(v)
+                    if schema and schema.strip():
+                        return schema.strip()
+    return None
+
+
 def resolve_sa_table_name(node: ast.ClassDef, has_markers: bool) -> tuple[str | None, bool]:
     """Return ``(table_name, is_dynamic_blind_spot)`` for a SQLAlchemy/SQLModel class."""
     if _is_abstract_model(node):
@@ -212,12 +237,18 @@ def resolve_sa_table_name(node: ast.ClassDef, has_markers: bool) -> tuple[str | 
                     tablename_value = ast_const_str(stmt.value)
                     if tablename_value is None:
                         return None, True
+    schema = _extract_sa_schema(node)
     if tablename_value and tablename_value.strip():
-        return tablename_value.strip(), False
+        tbl = tablename_value.strip()
+        return (f"{schema}.{tbl}" if schema and "." not in tbl else tbl), False
     if sqlmodel_base:
-        return (node.name.lower(), False) if _has_sqlmodel_table_true(node) else (None, False)
+        if not _has_sqlmodel_table_true(node):
+            return None, False
+        tbl = node.name.lower()
+        return (f"{schema}.{tbl}" if schema else tbl), False
     if any(is_sqlalchemy_base(b) for b in node.bases) and has_markers:
-        return node.name.lower(), False
+        tbl = node.name.lower()
+        return (f"{schema}.{tbl}" if schema else tbl), False
     return None, False
 
 
@@ -255,110 +286,3 @@ def extract_sa_columns(node: ast.ClassDef) -> list[str]:
                     for explicit in explicit_names:
                         add_col(explicit)
     return columns
-
-
-def _arg_or_kw_str(call: ast.Call, idx: int, *kw_names: str) -> str | None:
-    for kw_name in kw_names:
-        val = ast_kw_str(call, kw_name)
-        if val:
-            return val
-    if len(call.args) > idx:
-        return ast_const_str(call.args[idx]) or ast_expr_name(call.args[idx])
-    return None
-
-
-def _column_name_from_arg(expr: ast.expr) -> str | None:
-    literal = ast_const_str(expr)
-    if literal:
-        return literal
-    if is_column_call(expr, ("Column",)):
-        assert isinstance(expr, ast.Call)
-        cols = extract_column_call_names(expr)
-        return cols[0] if cols else None
-    return ast_expr_name(expr)
-
-
-def extract_alembic_refs(
-    node: ast.Call,
-    short: str,
-    file_posix: str,
-    caller_symbol: str,
-) -> list[DbTableRef]:
-    """Extract Alembic ``op.*`` migration references preserving table and column names."""
-    refs: list[DbTableRef] = []
-    line = node.lineno
-
-    def add(table: str, col_name: str | None = None) -> None:
-        refs.append(
-            DbTableRef(
-                table_name=table,
-                column_name=col_name,
-                caller_symbol=caller_symbol,
-                file=file_posix,
-                line=line,
-                access_kind="migration",
-            )
-        )
-
-    if short == "create_table":
-        tbl = _arg_or_kw_str(node, 0, "table_name", "table")
-        if tbl:
-            add(tbl, None)
-            for arg in node.args[1:]:
-                if is_column_call(arg, ("Column",)):
-                    assert isinstance(arg, ast.Call)
-                    for col_item in extract_column_call_names(arg):
-                        add(tbl, col_item)
-        return refs
-
-    if short == "drop_table":
-        tbl = _arg_or_kw_str(node, 0, "table_name", "table")
-        if tbl:
-            add(tbl, None)
-        return refs
-
-    if short == "rename_table":
-        old_tbl = _arg_or_kw_str(node, 0, "old_table_name", "table_name")
-        new_tbl = _arg_or_kw_str(node, 1, "new_table_name")
-        if old_tbl:
-            add(old_tbl, None)
-        if new_tbl and new_tbl != old_tbl:
-            add(new_tbl, None)
-        return refs
-
-    if short in ALEMBIC_COLUMN_METHODS:
-        tbl = _arg_or_kw_str(node, 0, "table_name", "table")
-        if not tbl:
-            return refs
-        col_val: str | None = ast_kw_str(node, "column_name") or ast_kw_str(node, "column")
-        if col_val is None:
-            kw_col = ast_kw_node(node, "column")
-            if kw_col is not None:
-                col_val = _column_name_from_arg(kw_col)
-        if col_val is None and len(node.args) > 1:
-            col_val = _column_name_from_arg(node.args[1])
-        add(tbl, col_val)
-        new_col = ast_kw_str(node, "new_column_name")
-        if new_col and new_col != col_val:
-            add(tbl, new_col)
-        return refs
-
-    if short in ALEMBIC_INDEX_METHODS:
-        tbl = ast_kw_str(node, "table_name") or (
-            ast_const_str(node.args[1]) if len(node.args) > 1 else None
-        )
-        if not tbl:
-            return refs
-        cols_node = ast_kw_node(node, "columns") or (
-            node.args[2] if short == "create_index" and len(node.args) > 2 else None
-        )
-        added_col = False
-        if isinstance(cols_node, (ast.List, ast.Tuple)):
-            for elt in cols_node.elts:
-                c_name = ast_const_str(elt)
-                if c_name:
-                    add(tbl, c_name)
-                    added_col = True
-        if not added_col:
-            add(tbl, None)
-    return refs

@@ -159,7 +159,7 @@ def module_actions(
                     continue
                 _add(
                     alias or orig,
-                    f"{mod_prefix}.{alias or orig}",
+                    f"{mod_prefix}.{orig}",
                     alias == "default",
                     is_async(fn),
                     fn.start_point.row + 1,

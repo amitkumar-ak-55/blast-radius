@@ -4,11 +4,11 @@ description: >-
   Check call sites, transitive downstream dependencies, risk score, blind spots,
   and affected tests before editing shared Python or TypeScript/TSX code, and
   map browser/Node/Python stack traces with trace_error. Use when planning
-  multi-file edits, changing signatures, DTO/Pydantic/dataclass fields, JSX props,
-  ORM/DB models (SQLAlchemy, Prisma), Next.js Server Actions ("use server"), or
-  FastAPI/Next.js contracts, or verifying diffs with verify_edit_impact. Do NOT
-  trigger on trivial single-function local edits such as renaming a local
-  variable or tweaking formatting inside one function body.
+  multi-file edits, changing signatures, DTO/Pydantic/dataclass/TypedDict fields,
+  JSX props, ORM/DB models (SQLAlchemy, Alembic, Prisma, Drizzle), Next.js Server
+  Actions ("use server"), or FastAPI/Next.js contracts, or verifying diffs with
+  verify_edit_impact. Do NOT trigger on trivial single-function local edits such
+  as renaming a local variable or tweaking formatting inside one function body.
 ---
 
 # BlastRadius

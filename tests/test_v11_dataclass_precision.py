@@ -158,10 +158,10 @@ def test_typeddict_namedtuple_and_ast_diff_classification() -> None:
     ) == "dataclass_schema_breaking"
 
 
-def test_cache_roundtrip_v8_structured_types(tmp_path: Path) -> None:
-    repo = tmp_path / "cache_v8"
+def test_cache_roundtrip_v9_structured_types(tmp_path: Path) -> None:
+    repo = tmp_path / "cache_v9"
     repo.mkdir()
-    _write(repo, "pyproject.toml", "[project]\nname='v8'\n")
+    _write(repo, "pyproject.toml", "[project]\nname='v9'\n")
     _write(
         repo,
         "types_mod.py",
@@ -272,6 +272,89 @@ def test_classify_ast_diff_multi_class_does_not_mask_breaking_edit() -> None:
     assert _classify_ast_diff(pre_facts, post_facts) == "dataclass_schema_breaking"
 
 
+def test_inherited_typeddict_and_dataclass_fields_merged(tmp_path: Path) -> None:
+    repo = tmp_path / "inheritance_repo"
+    repo.mkdir()
+    _write(repo, "pyproject.toml", "[project]\nname='inherit'\n")
+    _write(
+        repo,
+        "base.py",
+        "from dataclasses import dataclass\n"
+        "from typing import TypedDict\n\n"
+        "class BaseTD(TypedDict):\n"
+        "    id: int\n\n"
+        "@dataclass\n"
+        "class BaseDC:\n"
+        "    id: int\n",
+    )
+    _write(
+        repo,
+        "child.py",
+        "from dataclasses import dataclass\n"
+        "from base import BaseDC, BaseTD\n\n"
+        "class ChildTD(BaseTD):\n"
+        "    id: str\n"
+        "    name: str\n\n"
+        "@dataclass\n"
+        "class ChildDC(BaseDC):\n"
+        "    id: str\n"
+        "    name: str\n",
+    )
+    _fresh(repo)
+    facts = ensure_graph_state(repo)[0]._file_facts["child.py"]
+    by_symbol = {st.type_symbol: st for st in facts.structured_types}
+    assert by_symbol["child.ChildTD"].kind == "typed_dict"
+
+    td_ctx = run_get_symbol_context("ChildTD", repo_path=str(repo))
+    td_fields = {
+        f["name"]: f["annotation"] for f in td_ctx["definitions"][0]["structured_fields"]
+    }
+    assert td_fields == {"id": "str", "name": "str"}
+
+    dc_ctx = run_get_symbol_context("ChildDC", repo_path=str(repo))
+    dc_fields = {
+        f["name"]: f["annotation"] for f in dc_ctx["definitions"][0]["structured_fields"]
+    }
+    assert dc_fields == {"id": "str", "name": "str"}
+
+
+def test_base_replacement_and_inherited_field_change_are_breaking() -> None:
+    pre_src = (
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\n"
+        "class Base:\n"
+        "    id: int\n\n"
+        "@dataclass\n"
+        "class Child(Base):\n"
+        "    name: str\n"
+    )
+    pre_facts = parse_python_source("mod.py", pre_src, pre_src.splitlines())
+    child_line = next(d.line_start for d in pre_facts.definitions if d.name == "Child")
+
+    base_type_src = pre_src.replace("class Base:\n    id: int", "class Base:\n    id: str")
+    assert (
+        _classify_ast_diff(
+            pre_facts,
+            parse_python_source("mod.py", base_type_src, base_type_src.splitlines()),
+            target_lines=[child_line],
+        )
+        == "dataclass_schema_breaking"
+    )
+
+    base_replace_src = pre_src.replace(
+        "@dataclass\nclass Child(Base):",
+        "@dataclass\nclass Other:\n    id: int\n\n@dataclass\nclass Child(Other):",
+    )
+    assert (
+        _classify_ast_diff(
+            pre_facts,
+            parse_python_source("mod.py", base_replace_src, base_replace_src.splitlines()),
+            target_lines=[child_line],
+        )
+        == "dataclass_schema_breaking"
+    )
+
+
 def test_typeddict_dict_spread_kept_under_additive_pruning(tmp_path: Path) -> None:
     repo = tmp_path / "td_spread_repo"
     repo.mkdir()
@@ -309,3 +392,42 @@ def test_typeddict_dict_spread_kept_under_additive_pruning(tmp_path: Path) -> No
     aff_files = {a["file"] for a in res["affected"]}
     assert "spread_user.py" in aff_files
     assert "reader_only.py" not in aff_files
+
+
+def test_additive_pruning_preserves_mapped_test_files(tmp_path: Path) -> None:
+    repo = tmp_path / "td_test_recall_repo"
+    repo.mkdir()
+    _write(repo, "pyproject.toml", "[project]\nname='tdrecall'\n")
+    _write(
+        repo,
+        "models.py",
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\n"
+        "class Item:\n"
+        "    id: int\n"
+        "    note: str = ''\n",
+    )
+    _write(
+        repo,
+        "reader.py",
+        "from models import Item\n\n"
+        "def format_item(item: Item) -> str:\n"
+        "    return f'{item.id}'\n",
+    )
+    _write(
+        repo,
+        "tests/test_reader.py",
+        "from reader import format_item\n\n"
+        "def test_format() -> None:\n"
+        "    assert format_item is not None\n",
+    )
+    _fresh(repo)
+    res = run_get_blast_radius(
+        "models.py",
+        4,
+        repo_path=str(repo),
+        change_type="schema_or_dto",
+        mutation_kind="additive_compatible",
+    )
+    assert "reader.py" not in {a["file"] for a in res["affected"]}
+    assert "tests/test_reader.py" in {tf["file"] for tf in res["test_files"]}

@@ -19,6 +19,7 @@ from blastradius.extractors.structured_types_helpers import (
     _parse_dataclass_field,
     _unwrap_typeddict_req,
 )
+from blastradius.extractors.structured_types_inheritance import typed_dict_class_ids
 
 
 @dataclass(frozen=True)
@@ -32,9 +33,15 @@ class StructuredTypesExtraction:
 class _StructuredTypeVisitor(ast.NodeVisitor):
     """AST visitor collecting dataclass/TypedDict/NamedTuple schemas and usages."""
 
-    def __init__(self, file_posix: str, mod_prefix: str) -> None:
+    def __init__(
+        self,
+        file_posix: str,
+        mod_prefix: str,
+        typed_dict_class_ids: set[int] | None = None,
+    ) -> None:
         self.file = file_posix
         self._mod_prefix = mod_prefix
+        self._typed_dict_class_ids = typed_dict_class_ids or set()
         self._scope_stack: list[str] = []
         self._kind_stack: list[str] = []
         self._local_types_stack: list[dict[str, str]] = [{}]
@@ -113,7 +120,7 @@ class _StructuredTypeVisitor(ast.NodeVisitor):
                     total=True,
                 )
             )
-        elif "TypedDict" in base_shorts:
+        elif id(node) in self._typed_dict_class_ids:
             total = True
             for kw in node.keywords:
                 if kw.arg == "total" and isinstance(kw.value, ast.Constant):
@@ -331,7 +338,11 @@ def extract_structured_types(
     mod_prefix: str,
 ) -> StructuredTypesExtraction:
     """Extract @dataclass, TypedDict, NamedTuple schemas and consumer usages."""
-    visitor = _StructuredTypeVisitor(file_posix=file_posix, mod_prefix=mod_prefix)
+    visitor = _StructuredTypeVisitor(
+        file_posix=file_posix,
+        mod_prefix=mod_prefix,
+        typed_dict_class_ids=typed_dict_class_ids(tree),
+    )
     visitor.visit(tree)
     return StructuredTypesExtraction(
         structured_types=tuple(visitor.types),

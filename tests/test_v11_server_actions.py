@@ -114,7 +114,9 @@ def test_module_actions_form_hooks_calls_boundary_and_contracts(tmp_path: Path) 
     assert defs["createOrder"].kind == "module_action"
     assert defs["createOrder"].symbol == "app.actions.createOrder"
     assert defs["submitDefault"].is_default is True
-    assert defs["createOrderAlias"].symbol == "app.actions.createOrderAlias"
+    # Re-export aliases keep the alias name for lookups but target the real
+    # implementation symbol so blast traversal reaches the client caller.
+    assert defs["createOrderAlias"].symbol == "app.actions.createOrderImpl"
     assert all(d.is_async for d in defs.values())
 
     edges = {
@@ -125,7 +127,7 @@ def test_module_actions_form_hooks_calls_boundary_and_contracts(tmp_path: Path) 
     form_qn = "app.order-form.OrderForm"
     assert (form_qn, 7, "app.actions.createOrder") in edges  # useActionState
     assert (form_qn, 13, "app.actions.createOrder") in edges  # hook alias -> form
-    assert (form_qn, 14, "app.actions.createOrderAlias") in edges  # button
+    assert (form_qn, 14, "app.actions.createOrderImpl") in edges  # button alias
     assert (form_qn, 15, "app.actions.submitDefault") in edges  # input
     assert (
         "app.order-form.OrderForm.<locals>.handleSubmit",
@@ -161,6 +163,16 @@ def test_module_actions_form_hooks_calls_boundary_and_contracts(tmp_path: Path) 
         for c in blast["contracts"]
     ), blast["contracts"]
     assert blast["boundary_violations"] == []
+
+    # Modifying the implementation reaches the client that calls the re-export alias.
+    blast_impl = run_get_blast_radius(
+        "app/actions.ts", 19, repo_path=str(repo), change_type="signature"
+    )
+    assert "error" not in blast_impl, blast_impl
+    assert any(
+        a["file"] == "app/order-form.tsx" and a["confidence"] == "direct"
+        for a in blast_impl["affected"]
+    ), blast_impl
 
     symbol_ctx = run_get_symbol_context("createOrder", repo_path=str(repo))
     caller_lines = {

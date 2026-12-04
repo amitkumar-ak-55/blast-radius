@@ -169,7 +169,7 @@ def test_fullstack_post_edit_verify_impact_diff_containment(tmp_path: Path) -> N
 
 def test_committed_fullstack_and_git_replay_benchmarks() -> None:
     """Validate committed fullstack and git-replay benchmark artifacts."""
-    assert __version__ == "1.1.0"
+    assert __version__ == "1.1.1"
     tasks = json.loads((BENCHMARKS_DIR / "tasks" / "tasks_fullstack.json").read_text("utf-8"))
     fs_eval = json.loads((BENCHMARKS_DIR / "results" / "fullstack_eval.json").read_text("utf-8"))
     git_eval = json.loads((BENCHMARKS_DIR / "results" / "git_replay_eval.json").read_text("utf-8"))
@@ -196,6 +196,7 @@ def test_committed_fullstack_and_git_replay_benchmarks() -> None:
         git_eval["summary"]["v1_recall"]["mean"]
         > git_eval["summary"]["lexical_baseline_recall"]["mean"]
     )
+    assert "ast_routed_test_recall" in git_eval["summary"]
 
 
 def test_pinned_git_replay_commits_exist_unless_shallow() -> None:
@@ -356,3 +357,27 @@ def test_build_codex_cmd_and_tool_reminder_use_venv_and_5_tools() -> None:
     assert "get_symbol_context" in fa._TOOL_REMINDER
     assert "verify_edit_impact" in fa._TOOL_REMINDER
     assert "get_symbol_callers" not in fa._TOOL_REMINDER
+
+
+def test_git_replay_scoring_separates_code_precision_from_test_recall() -> None:
+    """_score_git_replay_prediction isolates non-test code precision from test_files."""
+    from benchmarks.eval_modes import _score_git_replay_prediction
+
+    # When gt_code is non-empty, predicted test_files must not inflate code denominator,
+    # while test_recall uses recall (1.0 when gt_tests is empty, or hit ratio otherwise).
+    m = _score_git_replay_prediction(
+        pred_affected={"src/a.py", "tests/test_a.py"},
+        pred_tests={"tests/test_a.py", "tests/test_b.py"},
+        gt_code={"src/a.py", "src/b.py"},
+        gt_tests=set(),
+    )
+    assert m == {"f1": 0.6667, "precision": 1.0, "recall": 0.5, "test_recall": 1.0}
+
+    # Test-only external commit (gt_code empty): evaluates predicted test coverage cleanly.
+    m_test_only = _score_git_replay_prediction(
+        pred_affected=set(),
+        pred_tests={"tests/test_a.py"},
+        gt_code=set(),
+        gt_tests={"tests/test_a.py", "tests/test_c.py"},
+    )
+    assert m_test_only == {"f1": 0.6667, "precision": 1.0, "recall": 0.5, "test_recall": 0.5}

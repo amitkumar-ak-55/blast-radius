@@ -23,6 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from blastradius.extractors.db_sql_helpers import normalize_table_name
 from blastradius.extractors.models import DbTableDef, DbTableRef
 from blastradius.indexer import FileFacts
 
@@ -38,9 +39,24 @@ def _delegate_name(model_name: str) -> str:
     return model_name[0].lower() + model_name[1:]
 
 
-def _normalize_table(name: str) -> str:
-    """Canonical table key: strip whitespace/quotes and lowercase."""
-    return name.strip().strip('"\'`').lower()
+def _match_ref_table(
+    norm: str,
+    norm_to_defs: dict[str, list[DbTableDef]],
+) -> tuple[str, str]:
+    """Return (hub_name, confidence) for a normalized reference."""
+    if norm in norm_to_defs:
+        return norm, "direct"
+    if "." not in norm:
+        candidates = sorted({
+            table for table in norm_to_defs if table.rsplit(".", 1)[-1] == norm
+        })
+        if len(candidates) == 1:
+            return candidates[0], "name-match-only"
+        return norm, "name-match-only"
+    unqualified = norm.rsplit(".", 1)[-1]
+    if unqualified in norm_to_defs:
+        return unqualified, "name-match-only"
+    return norm, "name-match-only"
 
 
 @dataclass(frozen=True)
@@ -83,17 +99,14 @@ def _resolve_ref_table(
         defn = symbol_to_def.get(resolved[0])
         if defn is None:
             return None, None
-        return _normalize_table(defn.table_name), resolved[2]
+        return normalize_table_name(defn.table_name), resolved[2]
     if table.startswith("prisma:"):
         delegate = table[len("prisma:") :]
         defn = delegate_to_def.get(delegate)
         if defn is None:
             return None, None
-        return _normalize_table(defn.table_name), "direct"
-    norm = _normalize_table(table)
-    if norm in norm_to_defs:
-        return norm, "direct"
-    return norm, "name-match-only"
+        return normalize_table_name(defn.table_name), "direct"
+    return _match_ref_table(normalize_table_name(table), norm_to_defs)
 
 
 def resolve_db_contracts(
@@ -113,7 +126,7 @@ def resolve_db_contracts(
     delegate_to_def: dict[str, DbTableDef] = {}
     for facts in file_facts.values():
         for defn in facts.db_table_defs:
-            norm = _normalize_table(defn.table_name)
+            norm = normalize_table_name(defn.table_name)
             norm_to_defs.setdefault(norm, []).append(defn)
             symbol_to_def[defn.model_symbol] = defn
             if defn.orm == "prisma":
@@ -127,7 +140,7 @@ def resolve_db_contracts(
         (d for facts in file_facts.values() for d in facts.db_table_defs),
         key=lambda d: (d.file, d.line, d.model_symbol),
     ):
-        norm = _normalize_table(defn.table_name)
+        norm = normalize_table_name(defn.table_name)
         records.append(
             DbContractRecord(
                 table_name=norm,

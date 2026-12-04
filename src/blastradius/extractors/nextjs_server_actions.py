@@ -271,7 +271,13 @@ def resolve_server_actions(
     for _posix_file, facts in sorted(file_facts.items()):
         for defn in facts.server_action_defs:
             actions_by_file.setdefault(defn.file, []).append(defn)
-            action_by_symbol.setdefault(defn.symbol, defn)
+            existing = action_by_symbol.get(defn.symbol)
+            is_canonical = defn.symbol.rsplit(".", 1)[-1] == defn.action_name
+            existing_canonical = existing is not None and (
+                existing.symbol.rsplit(".", 1)[-1] == existing.action_name
+            )
+            if existing is None or (is_canonical and not existing_canonical):
+                action_by_symbol[defn.symbol] = defn
 
     edges: list[ResolvedEdge] = []
     client_endpoints: list[ContractEndpoint] = []
