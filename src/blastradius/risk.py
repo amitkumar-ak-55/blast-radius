@@ -160,11 +160,19 @@ def assess_change_risk_result(
     state_count = sum(1 for c in contracts if c.kind == "shared_state")
     env_count = sum(1 for c in contracts if c.kind == "shared_env")
     api_count = sum(1 for c in contracts if c.kind == "api_contract")
-    contract_pts = min(10, state_count * 5) + min(5, env_count * 2) + min(5, api_count * 5)
+    db_count = sum(1 for c in contracts if c.kind == "db_table")
+    contract_pts = (
+        min(10, state_count * 5)
+        + min(5, env_count * 2)
+        + min(5, api_count * 5)
+        + min(10, db_count * 5)
+    )
     contract_pts = min(20, contract_pts)
     contract_reason = (
         f"{state_count} shared state, {env_count} shared env, {api_count} API contract(s)"
     )
+    if db_count:
+        contract_reason = f"{contract_reason}, {db_count} DB table(s)"
 
     # Factor 5: Static uncertainty (0..10)
     nmo_count = sum(1 for a in affected_objs if a.confidence == "name-match-only") + sum(

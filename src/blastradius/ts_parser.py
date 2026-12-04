@@ -1365,6 +1365,7 @@ def parse_ts_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     extractor._flush_pending_overloads()
 
     from blastradius.extractors.blind_spots import extract_ts_blind_spots
+    from blastradius.extractors.db_ts_orm import extract_ts_db
     from blastradius.extractors.nextjs_react import extract_nextjs_react
 
     mod_prefix = module_path_for_file(posix)
@@ -1379,6 +1380,10 @@ def parse_ts_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     extractor.facts.mock_refs.extend(nj.mock_refs)
     extractor.facts.next_rewrites.extend(nj.next_rewrites)
     extractor.facts.contract_endpoints.extend(nj.route_endpoints)
+    tdb = extract_ts_db(tree.root_node, posix, mod_prefix, src_bytes, lines)
+    extractor.facts.db_table_defs.extend(tdb.db_table_defs)
+    extractor.facts.db_table_refs.extend(tdb.db_table_refs)
+    extractor.facts.definitions.extend(tdb.definitions)
     extractor.facts.blind_spots.extend(
         extract_ts_blind_spots(tree.root_node, posix, mod_prefix, src_bytes, lines)
     )

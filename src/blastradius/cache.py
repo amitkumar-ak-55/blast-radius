@@ -23,6 +23,8 @@ from blastradius.extractors.models import (
     MockRef,
     NextRewrite,
     deserialize_component_prop_spec,
+    deserialize_db_table_def,
+    deserialize_db_table_ref,
     deserialize_depends_ref,
     deserialize_pydantic_model,
     deserialize_route_declaration,
@@ -43,7 +45,7 @@ from blastradius.indexer import (
 
 _CACHE_DIR_NAME = ".blastradius"
 _CACHE_FILE_NAME = "cache.json"
-_CACHE_VERSION = 6
+_CACHE_VERSION = 7
 _CALIBRATION_FILE_NAME = "calibration.json"
 _CALIBRATION_VERSION = 1
 _ACTIVE_SESSION_FILE_NAME = "active_session.json"
@@ -374,6 +376,12 @@ def deserialize_file_facts(data: dict[str, Any]) -> FileFacts:
             deserialize_pydantic_model(pm) for pm in data.get("pydantic_models", [])
         ],
         attr_accesses=[AttrAccessRef(**a) for a in data.get("attr_accesses", [])],
+        db_table_defs=[
+            deserialize_db_table_def(d) for d in data.get("db_table_defs", [])
+        ],
+        db_table_refs=[
+            deserialize_db_table_ref(d) for d in data.get("db_table_refs", [])
+        ],
         is_client_component=bool(data.get("is_client_component", False)),
         is_server_module=bool(data.get("is_server_module", False)),
         app_router_role=str(data.get("app_router_role", "")),

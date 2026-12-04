@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
+from blastradius.extractors.db_resolver import DbContractRecord, resolve_db_contracts
 from blastradius.extractors.fastapi_resolver import resolve_fastapi_pydantic
 from blastradius.extractors.nextjs_resolver import BoundaryViolation, resolve_nextjs_react
 from blastradius.indexer import TS_EXTENSIONS, module_path_for_file
@@ -83,6 +84,7 @@ class ResolutionResult:
     component_props: dict[str, ComponentPropSpec] = field(default_factory=dict)
     extra_client_endpoints: tuple[ContractEndpoint, ...] = ()
     boundary_violations: tuple[BoundaryViolation, ...] = ()
+    db_contracts: tuple[DbContractRecord, ...] = field(default_factory=tuple)
 
 
 def _resolve_relative_import(from_file: str, module_str: str) -> str | None:
@@ -1154,6 +1156,23 @@ def resolve_references(
     )
     edges.extend(nj_res.edges)
 
+    db_res = resolve_db_contracts(
+        file_facts,
+        import_map,
+        module_index,
+        qualified_index,
+        reexport_aliases,
+        resolve_symbol=lambda expr, f: _resolve_symbol_ref(
+            expr,
+            import_map.get(f, {}),
+            qualified_index,
+            reexport_aliases,
+            module_index,
+            module_path_for_file(f),
+        ),
+    )
+    edges.extend(db_res.edges)
+
     return ResolutionResult(
         edges=edges,
         reexport_aliases=reexport_aliases,
@@ -1163,4 +1182,5 @@ def resolve_references(
         component_props=nj_res.component_props,
         extra_client_endpoints=nj_res.extra_client_endpoints,
         boundary_violations=nj_res.boundary_violations,
+        db_contracts=db_res.records,
     )

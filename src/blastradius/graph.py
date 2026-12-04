@@ -12,6 +12,7 @@ import networkx as nx
 from blastradius.indexer import module_path_for_file
 
 if TYPE_CHECKING:
+    from blastradius.extractors.db_resolver import DbContractRecord
     from blastradius.extractors.models import ComponentPropSpec, PydanticModelInfo
     from blastradius.extractors.nextjs_resolver import BoundaryViolation
     from blastradius.indexer import ContractEndpoint, EnvKeyRef, FileFacts, StateAccess
@@ -31,11 +32,13 @@ _TRAVERSAL_EDGE_TYPES: frozenset[str] = frozenset({
     "api_contract",
     "pydantic_field",
     "jsx_prop",
+    "db_contract",
 })
 _TRANSPARENT_EDGE_TYPES: frozenset[str] = frozenset({
     "re_export",
     "depends_factory",
     "jsx_prop_slot",
+    "db_contract_slot",
 })
 _MAX_TRANSPARENT_HOPS = 6
 
@@ -176,6 +179,10 @@ class BlastGraph:
         self._pydantic_models: dict[str, PydanticModelInfo] = dict(resolution.pydantic_models)
         self._component_props: dict[str, ComponentPropSpec] = dict(resolution.component_props)
         self._boundary_violations: tuple[BoundaryViolation, ...] = resolution.boundary_violations
+        self._db_contracts: tuple[DbContractRecord, ...] = tuple(resolution.db_contracts)
+        self._db_tables_by_name: dict[str, list[DbContractRecord]] = {}
+        for rec in self._db_contracts:
+            self._db_tables_by_name.setdefault(rec.table_name, []).append(rec)
         self._bare_name_index: dict[str, list[str]] = {}
         self._file_to_symbols: dict[str, list[str]] = {}
 
@@ -204,6 +211,21 @@ class BlastGraph:
                 line_end=0,
                 kind="jsx_prop_slot",
                 signature=slot_qn,
+                docstring="",
+                decorators=[],
+                parameter_annotations={},
+                return_annotation="",
+                base_classes=[],
+            )
+        for table_name in sorted(self._db_tables_by_name):
+            table_node = f"TABLE:{table_name}"
+            self._graph.add_node(
+                table_node,
+                file="",
+                line_start=0,
+                line_end=0,
+                kind="db_table_slot",
+                signature=table_node,
                 docstring="",
                 decorators=[],
                 parameter_annotations={},
@@ -451,7 +473,7 @@ class BlastGraph:
             self._graph.nodes[node].get("file", "")
             for node in best_record
             if self._graph.nodes.get(node, {}).get("kind", "")
-            not in ("module", "jsx_prop_slot", "pydantic_field_slot")
+            not in ("module", "jsx_prop_slot", "pydantic_field_slot", "db_table_slot")
         }
 
         result: list[AffectedInfo] = []
@@ -824,6 +846,39 @@ class BlastGraph:
                 ContractMatch(
                     kind="api_contract",
                     name=f"{method_label} {norm_path}",
+                    confidence=conf,
+                    sites=sites,
+                )
+            )
+
+        # 4. Shared database tables (db_table contracts)
+        for table_name in sorted(self._db_tables_by_name):
+            recs = self._db_tables_by_name[table_name]
+            non_test_recs = [r for r in recs if not is_test_file(r.file)]
+            if not non_test_recs:
+                continue
+            distinct_files = {r.file for r in non_test_recs}
+            if len(distinct_files) < 2:
+                continue
+            conf = "direct"
+            for r in non_test_recs:
+                conf = _worst_confidence(conf, r.confidence)
+            sites = sorted(
+                (
+                    {
+                        "file": r.file,
+                        "line": r.line,
+                        "role": r.role,
+                        "symbol": r.symbol,
+                    }
+                    for r in non_test_recs
+                ),
+                key=lambda s: (s["file"], s["line"], s["role"], s["symbol"]),
+            )
+            matches.append(
+                ContractMatch(
+                    kind="db_table",
+                    name=table_name,
                     confidence=conf,
                     sites=sites,
                 )

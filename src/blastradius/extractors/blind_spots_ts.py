@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from blastradius.extractors.db_sql_helpers import SQL_DML_DDL_RE
 from blastradius.extractors.models import (
     HTTP_VERBS,
     BlindSpot,
@@ -145,6 +146,7 @@ def extract_ts_blind_spots(
             ln = node.start_point.row + 1
             if fn is not None:
                 callee = _ts_callee(fn, src_bytes) or ""
+                short = callee.rsplit(".", 1)[-1]
                 if fn.type == "import" or callee == "import":
                     if args is not None and args.named_children:
                         arg0 = args.named_children[0]
@@ -166,6 +168,22 @@ def extract_ts_blind_spots(
                                 _add(ln, "computed_url", "medium", scope_stack)
                         elif arg0.type != "string":
                             _add(ln, "computed_url", "medium", scope_stack)
+                # Raw SQL through client.query(...) / client.raw(...) with an
+                # interpolated template string or string concat containing SQL.
+                elif short in ("query", "raw") and args is not None and args.named_children:
+                    arg0 = args.named_children[0]
+                    has_subst = arg0.type == "template_string" and any(
+                        ch.type == "template_substitution" for ch in arg0.named_children
+                    )
+                    if (has_subst or arg0.type == "binary_expression") and SQL_DML_DDL_RE.search(
+                        _ts_text(arg0, src_bytes)
+                    ):
+                        _add(ln, "dynamic_sql", "high", scope_stack)
+                # Unsafe Prisma raw SQL tagged templates are parsed as
+                # call_expression (tag`...`) by tree-sitter-typescript:
+                # prisma.$queryRawUnsafe`SELECT * FROM ...`
+                elif callee.rsplit(".", 1)[-1] in ("$queryRawUnsafe", "$executeRawUnsafe"):
+                    _add(ln, "dynamic_sql", "high", scope_stack)
 
         for ch in node.children:
             _walk(ch, scope_stack, kind_stack)
