@@ -465,7 +465,9 @@ def run_git_replay_benchmark(
                         pre_facts = _parse_source_text(target_file, pre_text)
                         post_facts = _parse_source_text(target_file, post_text)
                         if pre_facts is not None and post_facts is not None:
-                            actual = _classify_ast_diff(pre_facts, post_facts)
+                            actual = _classify_ast_diff(
+                                pre_facts, post_facts, target_lines=[target_line]
+                            )
                             ast_ct, ast_mk = _ast_query_for(actual)
                             blast_ast = run_get_blast_radius(
                                 target_file,

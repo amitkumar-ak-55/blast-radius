@@ -175,21 +175,47 @@ def _load_git_head_facts(repo_root: Path, rel_file: str) -> FileFacts | None:
     return parse_python_source(rel_file, text, lines)
 
 
-def _classify_ast_diff(pre: FileFacts, post: FileFacts | None) -> str:
+def _classify_ast_diff(
+    pre: FileFacts,
+    post: FileFacts | None,
+    target_lines: list[int] | None = None,
+) -> str:
     """Deterministically classify AST differences between pre-edit and post-edit FileFacts."""
     if post is None:
         return "symbol_deleted"
 
-    pre_defs = {d.qualified_name: d for d in pre.definitions if d.kind != "module"}
-    post_defs = {d.qualified_name: d for d in post.definitions if d.kind != "module"}
+    all_pre_defs = {d.qualified_name: d for d in pre.definitions if d.kind != "module"}
+    all_post_defs = {d.qualified_name: d for d in post.definitions if d.kind != "module"}
+
+    if target_lines:
+        targeted_qns = {
+            qn
+            for qn, d in all_pre_defs.items()
+            if any(d.line_start <= ln <= d.line_end for ln in target_lines)
+        }
+        pre_defs = (
+            {qn: d for qn, d in all_pre_defs.items() if qn in targeted_qns}
+            if targeted_qns
+            else all_pre_defs
+        )
+    else:
+        pre_defs = all_pre_defs
+    post_defs = all_post_defs
 
     for qn in pre_defs:
         if qn not in post_defs:
             return "symbol_deleted"
 
     # Dataclass / TypedDict / NamedTuple schema checks
-    pre_st = {m.type_symbol: m for m in pre.structured_types}
-    post_st = {m.type_symbol: m for m in post.structured_types}
+    saw_dataclass_additive = False
+    all_pre_st = {m.type_symbol: m for m in pre.structured_types}
+    all_post_st = {m.type_symbol: m for m in post.structured_types}
+    pre_st = (
+        {s: m for s, m in all_pre_st.items() if s in pre_defs}
+        if target_lines
+        else all_pre_st
+    )
+    post_st = all_post_st
     for sym, s_pre in pre_st.items():
         s_post = post_st.get(sym)
         if s_post is None:
@@ -226,10 +252,16 @@ def _classify_ast_diff(pre: FileFacts, post: FileFacts | None) -> str:
                     return "dataclass_schema_breaking"
                 added_additive = True
         if added_additive:
-            return "dataclass_schema_additive"
+            saw_dataclass_additive = True
 
-    # Pydantic model schema checks
-    pre_pm = {m.model_symbol: m for m in pre.pydantic_models}
+    # Pydantic model schema checks (skip symbols already owned by structured_types)
+    saw_pydantic_additive = False
+    pre_pm = {
+        m.model_symbol: m
+        for m in pre.pydantic_models
+        if m.model_symbol not in all_pre_st
+        and (not target_lines or m.model_symbol in pre_defs)
+    }
     post_pm = {m.model_symbol: m for m in post.pydantic_models}
     for sym, m_pre in pre_pm.items():
         m_post = post_pm.get(sym)
@@ -252,7 +284,7 @@ def _classify_ast_diff(pre: FileFacts, post: FileFacts | None) -> str:
                     return "pydantic_schema_breaking"
                 added_additive = True
         if added_additive:
-            return "pydantic_schema_additive"
+            saw_pydantic_additive = True
 
     # React JSX component prop changes
     pre_cp = {c.component_symbol: c for c in pre.component_props}
@@ -274,6 +306,11 @@ def _classify_ast_diff(pre: FileFacts, post: FileFacts | None) -> str:
             if pre.file.endswith((".tsx", ".jsx")) and d_pre.name[:1].isupper():
                 return "jsx_props_changed"
             return "signature_changed"
+
+    if saw_dataclass_additive:
+        return "dataclass_schema_additive"
+    if saw_pydantic_additive:
+        return "pydantic_schema_additive"
 
     return "body_only"
 

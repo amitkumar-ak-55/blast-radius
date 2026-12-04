@@ -301,6 +301,14 @@ class _StructuredTypeVisitor(ast.NodeVisitor):
                     )
                 )
 
+    def visit_Dict(self, node: ast.Dict) -> None:
+        for k_node, v_node in zip(node.keys, node.values, strict=False):
+            if k_node is None and isinstance(v_node, ast.Name):
+                recv = self._local_types_stack[-1].get(v_node.id, "")
+                if recv:
+                    self._add_usage(recv, "unpack_or_serialize", node.lineno)
+        self.generic_visit(node)
+
     def visit_Call(self, node: ast.Call) -> None:
         callee = ast_expr_name(node.func)
         if callee:

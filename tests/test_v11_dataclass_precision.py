@@ -240,4 +240,72 @@ def test_42bf481693_filefacts_classifies_as_dataclass_schema_additive() -> None:
     post_text = post_proc.stdout.decode("utf-8-sig")
     pre_facts = parse_python_source(target, pre_text, _lines(pre_proc.stdout))
     post_facts = parse_python_source(target, post_text, _lines(post_proc.stdout))
-    assert _classify_ast_diff(pre_facts, post_facts) == "dataclass_schema_additive"
+    ff_def = next(d for d in pre_facts.definitions if d.name == "FileFacts")
+    assert (
+        _classify_ast_diff(pre_facts, post_facts, target_lines=[ff_def.line_start])
+        == "dataclass_schema_additive"
+    )
+
+
+def test_classify_ast_diff_multi_class_does_not_mask_breaking_edit() -> None:
+    pre_src = (
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\n"
+        "class Alpha:\n"
+        "    a: int\n\n"
+        "@dataclass\n"
+        "class Beta:\n"
+        "    b: str\n"
+    )
+    post_src = (
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\n"
+        "class Alpha:\n"
+        "    a: int\n"
+        "    extra: int = 0\n\n"
+        "@dataclass\n"
+        "class Beta:\n"
+        "    b: int\n"
+    )
+    pre_facts = parse_python_source("multi.py", pre_src, pre_src.splitlines())
+    post_facts = parse_python_source("multi.py", post_src, post_src.splitlines())
+    assert _classify_ast_diff(pre_facts, post_facts) == "dataclass_schema_breaking"
+
+
+def test_typeddict_dict_spread_kept_under_additive_pruning(tmp_path: Path) -> None:
+    repo = tmp_path / "td_spread_repo"
+    repo.mkdir()
+    _write(repo, "pyproject.toml", "[project]\nname='tdspread'\n")
+    _write(
+        repo,
+        "types_td.py",
+        "from typing import NotRequired, TypedDict\n\n"
+        "class Cfg(TypedDict, total=True):\n"
+        "    host: str\n"
+        "    port: NotRequired[int]\n",
+    )
+    _write(
+        repo,
+        "spread_user.py",
+        "from types_td import Cfg\n\n"
+        "def clone_cfg(cfg: Cfg) -> dict:\n"
+        "    return {**cfg, 'extra': True}\n",
+    )
+    _write(
+        repo,
+        "reader_only.py",
+        "from types_td import Cfg\n\n"
+        "def read_host(cfg: Cfg) -> str:\n"
+        "    return cfg['host']\n",
+    )
+    _fresh(repo)
+    res = run_get_blast_radius(
+        "types_td.py",
+        3,
+        repo_path=str(repo),
+        change_type="schema_or_dto",
+        mutation_kind="additive_compatible",
+    )
+    aff_files = {a["file"] for a in res["affected"]}
+    assert "spread_user.py" in aff_files
+    assert "reader_only.py" not in aff_files
