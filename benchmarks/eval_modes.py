@@ -18,7 +18,13 @@ from typing import Any
 
 from blastradius.git_cochange import parse_git_numstat_log
 from blastradius.graph import is_test_file
-from blastradius.indexer import FileFacts, iter_source_files, language_for_file, parse_python_source, posix_rel
+from blastradius.indexer import (
+    FileFacts,
+    iter_source_files,
+    language_for_file,
+    parse_python_source,
+    posix_rel,
+)
 from blastradius.server import (
     _graph_cache,
     ensure_graph_state,
