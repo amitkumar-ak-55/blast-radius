@@ -243,15 +243,21 @@ def _build_codex_cmd(work_repo: Path, with_tools: bool, prompt: str) -> list[str
         str(work_repo),
     ]
     if with_tools:
+        py_posix = Path(sys.executable).as_posix()
         src_posix = SRC_DIR.as_posix()
         repo_posix = work_repo.as_posix()
+        env_val = f'{{PYTHONPATH="{src_posix}",BLASTRADIUS_REPO_ROOT="{repo_posix}"}}'
         cmd.extend([
             "-c",
-            'mcp_servers.blastradius.command="python"',
+            f'mcp_servers.blastradius.command="{py_posix}"',
             "-c",
             'mcp_servers.blastradius.args=["-m","blastradius.server"]',
             "-c",
-            f'mcp_servers.blastradius.env={{PYTHONPATH="{src_posix}",BLASTRADIUS_REPO_ROOT="{repo_posix}"}}',
+            f"mcp_servers.blastradius.env={env_val}",
+            "-c",
+            "mcp_servers.blastradius.startup_timeout_sec=30",
+            "-c",
+            "mcp_servers.blastradius.required=true",
         ])
     cmd.append("-")
     if codex_bin.lower().endswith(".ps1"):
@@ -324,15 +330,22 @@ def _verify_task_edit(
     if py_rel:
         env["PYTHONPATH"] = str(work_repo / py_rel)
 
-    test_proc = subprocess.run(
-        task["test_command"],
-        cwd=str(work_repo),
-        env=env,
-        shell=True,
-        capture_output=True,
-        text=True,
-    )
-    tests_passed = test_proc.returncode == 0
+    test_command = task.get("test_command")
+    if test_command:
+        test_proc = subprocess.run(
+            test_command,
+            cwd=str(work_repo),
+            env=env,
+            shell=True,
+            capture_output=True,
+            text=True,
+        )
+        tests_passed = test_proc.returncode == 0
+    else:
+        # No acceptance command configured (e.g. frontend task without vitest):
+        # do not fail the trial on a missing test runner.
+        tests_passed = True
+        test_proc = None  # type: ignore[assignment]
 
     changed_out = subprocess.check_output(
         ["git", "-C", str(work_repo), "status", "--porcelain"],
@@ -352,7 +365,8 @@ def _verify_task_edit(
 
     # Check stale occurrences of old_symbol for rename tasks
     stale_files: list[str] = []
-    if task["kind"].startswith("rename_"):
+    kind = task.get("kind") or ""
+    if kind.startswith("rename_"):
         pattern = re.compile(rf"\b{re.escape(task['old_symbol'])}\b")
         for rel in [task["filepath"], *task["expected_caller_files"]]:
             fpath = work_repo / rel
@@ -371,7 +385,10 @@ def _verify_task_edit(
     ]
 
     passed = tests_passed and target_changed and not stale_files
-    test_tail = ((test_proc.stdout or "") + "\n" + (test_proc.stderr or ""))[-400:]
+    if test_proc is not None:
+        test_tail = ((test_proc.stdout or "") + "\n" + (test_proc.stderr or ""))[-400:]
+    else:
+        test_tail = "no acceptance command configured"
     return {
         "passed": passed,
         "tests_passed": tests_passed,
@@ -601,6 +618,25 @@ def main() -> int:
         fs_repo = REPO_ROOT / "tests" / "fixtures" / "fullstack_rbac_repo"
         report = run_fullstack_benchmark(fs_tasks, fs_repo, runs=args.runs)
         out_path = args.out or (RESULTS_DIR / "fullstack_eval.json")
+    elif args.suite == "fullstack" and args.mode == "agent":
+        from benchmarks.fullstack_agent import run_fullstack_agent_benchmark
+
+        fs_tasks = json.loads(
+            (BENCHMARKS_DIR / "tasks" / "tasks_fullstack.json").read_text(encoding="utf-8")
+        )
+        if args.task_ids:
+            wanted = set(args.task_ids)
+            fs_tasks = [t for t in fs_tasks if t["id"] in wanted]
+        fs_repo = REPO_ROOT / "tests" / "fixtures" / "fullstack_rbac_repo"
+        report = run_fullstack_agent_benchmark(
+            fs_tasks,
+            fs_repo,
+            runs=args.runs,
+            timeout_s=args.timeout,
+            workers=args.workers,
+            checkpoint_path=args.out,
+        )
+        out_path = args.out or (RESULTS_DIR / "agent_ab_eval.json")
     else:
         repos_cfg_path = (
             TS_REPOS_CONFIG_PATH if args.suite == "typescript" else REPOS_CONFIG_PATH

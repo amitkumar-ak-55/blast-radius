@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -231,3 +232,127 @@ def test_pinned_git_replay_commits_exist_unless_shallow() -> None:
     if missing and is_shallow:
         pytest.skip("shallow git checkout; historical git-replay SHAs unavailable")
     assert missing == [], f"Missing pinned git-replay commits in full clone: {missing}"
+
+
+def test_run_fullstack_agent_benchmark_mocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise run_fullstack_agent_benchmark with a mocked Codex subprocess.
+
+    Verifies the JSON schema, out_of_scope_lines calculation, and that a
+    throwaway git repo is initialized -- without making real LLM API calls.
+    """
+    import benchmarks.fullstack_agent as fa
+
+    _graph_cache.clear()
+    tasks = [
+        {
+            "id": "fs-py-get-current-user",
+            "filepath": "backend/app/deps.py",
+            "modified_lines": 22,
+            "symbol": "backend.app.deps.get_current_user",
+            "change_type": "signature",
+            "expected_caller_files": ["backend/app/routers/auth.py"],
+            "expected_test_files": ["backend/tests/test_rbac_api.py"],
+            "agent_prompt": "Change get_current_user.",
+            "kind": "signature",
+            "test_command": "pytest backend/tests -q",
+        }
+    ]
+
+    jsonl = "\n".join(
+        [
+            '{"type":"turn.started"}',
+            '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":0}}',
+            '{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"get_blast_radius"}}',
+            '{"type":"item.completed","item":{"type":"command_execution"}}',
+        ]
+    )
+
+    class _FakeCompletedProcess:
+        def __init__(self, returncode: int, stdout: str, stderr: str = "") -> None:
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    original_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+        if "codex" in cmd_str:
+            return _FakeCompletedProcess(0, jsonl)
+        if "pytest" in cmd_str:
+            return _FakeCompletedProcess(0, "collected 0 items\n\nno tests ran\n")
+        return original_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    report = fa.run_fullstack_agent_benchmark(tasks, FULLSTACK_FIXTURE, runs=1, timeout_s=60)
+
+    assert report["mode"] == "agent_fullstack"
+    assert report["fixture"] == "tests/fixtures/fullstack_rbac_repo"
+    assert report["task_count"] == 1
+    assert report["runs_per_condition"] == 1
+    assert "schema_overhead" in report
+    assert report["schema_overhead"]["tool_count"] == 5
+    assert report["schema_overhead"]["pct_reduction_vs_v05"] > 20.0
+
+    runs = report["runs"]
+    assert len(runs) == 2  # without_tools + with_tools
+    assert {r["condition"] for r in runs} == {"without_tools", "with_tools"}
+
+    for r in runs:
+        assert r["task_id"] == "fs-py-get-current-user"
+        assert r["repo"] == "fullstack_rbac_repo"
+        assert r["run"] == 1
+        assert r["wall_time_s"] >= 0
+        assert r["turns"] == 1
+        assert r["input_tokens"] == 100
+        assert r["output_tokens"] == 50
+        assert r["total_tool_calls"] == 2
+        for key in (
+            "passed",
+            "target_changed",
+            "changed_files",
+            "unexpected_edits",
+            "stale_files",
+        ):
+            assert key in r
+        # Line-level containment metrics (no edits were made by the mocked agent).
+        assert r["out_of_scope_lines"] == 0
+        assert "diff_containment_warnings" in r
+        assert isinstance(r["diff_containment_warnings"], list)
+
+    # Condition summaries present and well-formed.
+    for cond in ("without_tools", "with_tools"):
+        s = report["summary"][cond]
+        for key in (
+            "runs",
+            "passed",
+            "pass_rate",
+            "wall_time_s",
+            "turns",
+            "total_tool_calls",
+            "input_tokens",
+            "output_tokens",
+            "wrong_edit_count",
+            "median_out_of_scope_lines",
+        ):
+            assert key in s
+        assert s["median_out_of_scope_lines"] == 0
+
+
+def test_build_codex_cmd_and_tool_reminder_use_venv_and_5_tools() -> None:
+    """_build_codex_cmd pins sys.executable, startup timeout, required=true, and 5-tool names."""
+    import benchmarks.fullstack_agent as fa
+    from benchmarks.run import _build_codex_cmd
+
+    cmd = _build_codex_cmd(FULLSTACK_FIXTURE, with_tools=True, prompt="hi")
+    py_posix = Path(sys.executable).as_posix()
+    assert f'mcp_servers.blastradius.command="{py_posix}"' in cmd
+    assert "mcp_servers.blastradius.startup_timeout_sec=30" in cmd
+    assert "mcp_servers.blastradius.required=true" in cmd
+    assert "get_blast_radius" in fa._TOOL_REMINDER
+    assert "get_symbol_context" in fa._TOOL_REMINDER
+    assert "verify_edit_impact" in fa._TOOL_REMINDER
+    assert "get_symbol_callers" not in fa._TOOL_REMINDER

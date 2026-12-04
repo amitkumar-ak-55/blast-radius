@@ -18,7 +18,10 @@
       "backend/tests/test_rbac_api.py",
       "frontend/src/components/Navbar.test.tsx",
       "frontend/src/hooks/useAuth.test.ts"
-    ]
+    ],
+    "agent_prompt": "Change `get_current_user` in `backend/app/deps.py` to also require an active organization on the returned payload. Update every caller and test so the suite passes.",
+    "kind": "signature",
+    "test_command": "pytest backend/tests -q"
   },
   {
     "id": "fs-py-require-role",
@@ -36,7 +39,10 @@
       "backend/tests/test_rbac_api.py",
       "frontend/src/components/Navbar.test.tsx",
       "frontend/src/hooks/useAuth.test.ts"
-    ]
+    ],
+    "agent_prompt": "Make `require_role` in `backend/app/deps.py` accept a list of allowed roles instead of a single role, and update every route caller and test.",
+    "kind": "signature",
+    "test_command": "pytest backend/tests -q"
   },
   {
     "id": "fs-py-token-payload",
@@ -58,7 +64,10 @@
       "backend/tests/test_rbac_api.py",
       "frontend/src/components/Navbar.test.tsx",
       "frontend/src/hooks/useAuth.test.ts"
-    ]
+    ],
+    "agent_prompt": "Add a required `tenant_id: str` field (no default) to `TokenPayload` in `backend/app/models/auth.py` and update every constructor call site and test.",
+    "kind": "schema_or_dto",
+    "test_command": "pytest backend/tests -q"
   },
   {
     "id": "fs-py-order-response",
@@ -94,7 +103,10 @@
       "backend/tests/test_rbac_api.py",
       "frontend/src/components/Navbar.test.tsx",
       "frontend/src/hooks/useAuth.test.ts"
-    ]
+    ],
+    "agent_prompt": "Change `read_me` in `backend/app/routers/auth.py` to return a `role_label: str` field alongside the user id, update the frontend contract consumer, and keep tests passing.",
+    "kind": "return_type",
+    "test_command": "pytest backend/tests -q"
   },
   {
     "id": "fs-contract-update-role",
@@ -126,7 +138,10 @@
     ],
     "expected_test_files": [
       "frontend/src/components/Navbar.test.tsx"
-    ]
+    ],
+    "agent_prompt": "Change the `theme` prop of `ThemeIconButton` in `frontend/src/components/Navbar.tsx` from `\"light\" | \"dark\"` to a new `\"sepia\"` value, update the callers in `Navbar` and `page.tsx`, and keep tests passing.",
+    "kind": "jsx_prop",
+    "test_command": "npx tsc --noEmit -p frontend/tsconfig.json"
   },
   {
     "id": "fs-ts-fetch-admin-users",
