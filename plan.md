@@ -1,1032 +1,494 @@
-# BlastRadius: Project Plan (v2.2)
+# BlastRadius `v1.1.0` (Stage 4) Master Engineering Plan & Risk Guide
 
-BlastRadius is an installable agent skill backed by a local MCP server. Before a coding agent edits code, it asks BlastRadius what depends on that code, and gets back the files, call sites, and tests that must be checked. The agent then makes the change with that list in hand.
-
-Published as an open-source GitHub repository ([`amitkumar-ak-55/blast-radius`](https://github.com/amitkumar-ak-55/blast-radius), distribution name `blastradius-skill`) that developers install the way they install other agent skills and MCP servers.
-
----
-
-## Current Status Snapshot
-
-- **Current version:** `1.0.0` on `main` (PR #1 merged at `0ead1b5`; GitHub tags/releases `v0.1.0`, `v0.2.0`, and `v1.0.0` published)
-- **Completed:** `v0.1.0`–`v0.5.0` (Python/TS indexing, architecture views, hidden contracts, risk calibration, post-edit verifier), `v0.6.0` (Pareto reverse traversal, LKG cache, `_CACHE_VERSION = 6`, FastAPI/Pydantic), `v0.7.0` (consolidated 5-tool MCP surface: `get_blast_radius`, `get_symbol_context`, `verify_edit_impact`, `trace_error`, `get_architecture_view`; Next.js/React, blind spots, diff containment, optional CLI typecheck with `typecheck_status`), `v0.8.0` (Git co-change, passive `.coverage`/V8/Istanbul coverage, Claude `PreToolUse` hook, portable `blastradius init`/`doctor`/`serve`), and `v1.0.0` (`fullstack_rbac_repo` fixture, `--suite fullstack` & pinned 9-commit `--mode git-replay`)
-- **Verified locally (`win32`, Python `3.14.5`):** `pytest -q` (`99 passed, 3 skipped`), `mypy src/blastradius` (`30` source files), `ruff check src tests`, `evals/run_evals.py` (`6/6` task evals, `14+14` trigger cases), `blastradius doctor`, and `scripts/install_check.py --stdio`
-- **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on PR #1 and merged `main` (`0ead1b5`, `ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`)
-- **Next step:** run live `benchmarks/run.py --mode agent` A/B evaluations when CLI/API quota is available
+> **Verified Baseline (`main` @ `9ca3009`, tag `v1.0.1`):**
+> - **Package:** `blastradius-skill` `1.0.1` (`pyproject.toml`, `requires-python = ">=3.10"`, runtime deps `networkx>=3.0`, `mcp>=1.0`, `tree-sitter>=0.23`, `tree-sitter-typescript>=0.23`)
+> - **MCP Surface (5 consolidated tools):** `get_blast_radius`, `get_symbol_context`, `verify_edit_impact`, `trace_error`, `get_architecture_view` (`schema_overhead`: `5` tools, `964` est. tokens in `benchmarks/results/fullstack_eval.json`)
+> - **Quality & CI Gates:** `pytest -q` (`101 passed, 3 skipped` on Windows baseline), `mypy src/blastradius` (strict `disallow_untyped_defs = true`), `ruff check src tests`, `python scripts/install_check.py --stdio`
+> - **Benchmark Baselines:** `fullstack_eval.json` median `confirmed_f1 = 0.9667` (`v1_f1 = 0.9667`); `git_replay_eval.json` `9` commits (`42bf481693` on `@dataclass FileFacts`: `precision = 0.2632`, `recall = 0.7143`, `f1 = 0.3846`, `test_recall = 1.0`)
+> - **Cache Schema:** `_CACHE_VERSION = 6` in `src/blastradius/cache.py`
 
 ---
 
-## Goal
+## 1. Stage 4 Objective & Sequential Execution Strategy
 
-Give coding agents the habit that senior engineers already have: before changing code, find everything the change touches, and know which tests verify it.
+`v1.0.1` proved cross-stack precision on FastAPI routes, `Depends()` chains, Pydantic `BaseModel`, React JSX props, axios wrappers, Next.js App Router API routes, and client/server module boundaries (`0.9667` median F1). In production Python + TypeScript repositories, three high-frequency blind spots remain:
 
-Experienced engineers don't remember every dependency. They use "find usages" in their IDE, rely on type checkers and tests to catch what they miss, and get a second pair of eyes through code review. Agents don't have an IDE. They have grep and file reads, which is slow, expensive in tokens, and easy to get wrong. BlastRadius provides the equivalent of "find usages" plus "which tests to run" as a tool the agent can call before it edits.
+1. **Silent Database Schema Coupling (Sub-Plan 4A):** Changing a SQLAlchemy model column, Alembic migration, Prisma `schema.prisma` model, or Drizzle `pgTable`/`mysqlTable`/`sqliteTable` breaks ORM queries and raw SQL statements across the repo even though migrations, schemas, and query files rarely share Python/TS call edges.
+2. **Dataclass / TypedDict / NamedTuple Hub Over-Reporting (Sub-Plan 4B):** On `git_replay_eval.json`, commit `42bf481693` (`FileFacts` in `src/blastradius/indexer.py`) added three optional defaulted fields (`env_refs`, `state_accesses`, `contract_endpoints`) and scored `recall = 0.7143` vs `precision = 0.2632`. Because `v1.0.1` only models field-level schemas on Pydantic `BaseModel` (and `blast.py` only reduces traversal `max_depth` on `additive_compatible` rather than pruning passive imports/type annotations), hub dataclasses fan out to read-only type-annotated modules.
+3. **Invisible Next.js Server Action RPC Boundaries (Sub-Plan 4C):** Modern Next.js App Router applications invoke `"use server"` functions directly from `"use client"` components (`<form action={...}>`, `<button formAction={...}>`, `useActionState(...)`, `useFormState(...)`, `await action(...)`). Today `extract_nextjs_react` sets `is_server_module = True` for top-level `"use server"` modules (`src/blastradius/extractors/nextjs_react.py`), causing `resolve_nextjs_react` (`src/blastradius/extractors/nextjs_resolver.py`) to misreport legal Client Component -> Server Action imports as `BoundaryViolation`s while failing to model `"server_action"` edges cleanly.
 
-BlastRadius does not replace the IDE, the test suite, or code review. It makes the agent's first step as thorough as a careful senior engineer's.
+### Branch & PR Rollout Order
 
----
+Execute Stage 4 as **three strict sequential PRs** off `main` (or sequential commits merged into a Stage 4 integration branch `feat/v1.1-contracts` before merging to `main`). Never mix two sub-plans in a single PR, and keep every PR independently green across all existing tests, `mypy`, `ruff`, `install_check.py --stdio`, benchmarks, and the 6-job CI matrix (`ubuntu-latest`, `macos-latest`, `windows-latest` x Python `3.10`/`3.12`):
 
-## 1. Problem
-
-Coding agents edit a function or class without seeing what depends on it. Changing a signature in `auth.py` can break several API controllers, background workers, and frontend types. The agent finds the breakage only after running tests, one round trip at a time. Along the way it often reads large amounts of unrelated code through grep, which fills the context window and costs tokens.
-
-Two everyday cases show the same problem:
-
-- **Editing a shared piece of code.** A developer pastes a browser error and the whole component into the agent. The agent needs the stack frames and their callers, not the whole file.
-- **Exploring an unfamiliar repo.** Someone skimming a cloned repo finds an API they don't know. The question they care about is what else changes if this changes, and the answer should come without reading many files.
-
-BlastRadius is built to answer that question at edit time.
+1. **PR 1 (`feat/v1.1-db-contracts`):** Sub-Plan 4A — ORM & Database Table Contracts (`db_table`)
+2. **PR 2 (`feat/v1.1-dataclass-precision`):** Sub-Plan 4B — Dataclass, `TypedDict` & `NamedTuple` Precision Fix
+3. **PR 3 (`feat/v1.1-server-actions`):** Sub-Plan 4C — Next.js App Router Server Actions (`"use server"`)
 
 ---
 
-## 2. Principles
+## 2. Global Architecture Invariants & Guardrails
 
-- **One question, answered well.** BlastRadius answers "if this changes, what else must change?" It does not explain code to a reader. Explanation tools are out of scope for the whole project.
-- **Completeness over brevity.** For a given symbol, the tool returns every dependent it can statically find, including low-confidence matches. It never silently drops a result to shorten the list.
-- **Honest guarantees.** Static analysis cannot see dynamic dispatch, string-based lookups, or reflection. The guarantee is that nothing statically visible is missing, not that nothing can break. The skill and the README both say this in plain terms.
-- **The agent decides.** BlastRadius gives the agent a complete starting list with confidence labels. The agent applies its own judgment about what to change.
-- **Local by default.** Code never leaves the user's machine. No hosted service in the project's initial versions.
-- **Measure before claiming.** Every performance or effectiveness number published comes from a committed, reproducible benchmark in `benchmarks/results/`.
+Every change across 4A, 4B, and 4C must satisfy all rules below:
 
----
-
-## 3. Full scope (long-term)
-
-The full project has three pillars, plus supporting architecture views and language coverage.
-
-**Pillar 1: Know before you edit.** Given a symbol or a changed line, return every place it is used, with confidence labels. Covers Python (`v0.1`) and TypeScript/TSX (`v0.2`).
-
-**Pillar 2: Predict what will break.** Go beyond direct callers to hidden contracts, behavioral dependencies, and an explainable risk score (`v0.4`).
-
-**Pillar 3: Verify what actually broke.** After an edit, compare predicted impact against real test results and modified files to improve future predictions (`v0.5`).
-
-**Architecture views (`v0.3`)** derived from the same graph:
-- Entry points (nodes with no inbound calls, or route decorators)
-- Core modules (ranked by how many modules depend on them)
-- Shared utilities (high fan-in functions)
-- Critical paths (paths connecting public entry points to high fan-in data/auth layers)
-- Module boundaries (edges that cross package or directory lines)
-- Circular dependencies (strongly connected components in the import graph)
-- Architectural layers (inferred from import direction, with optional user configuration)
-
-**Frontend stack traces (`v0.2`)** via `trace_error`: maps a pasted stack trace to file and line, returns the enclosing function, and lists its direct callers and affected test files.
-
-**Languages:** Python (`v0.1`) and TypeScript / TSX (`v0.2`).
+1. **5-Tool MCP Surface Freeze:** Do **not** add new `@mcp.tool` entrypoints or new required tool parameters in `src/blastradius/server.py`. Keep `schema_overhead.est_tokens <= 964` (`5` tools). Surface all `v1.1.0` capabilities through existing `get_blast_radius`, `get_symbol_context`, `verify_edit_impact`, `trace_error`, and `get_architecture_view`. Update `references/output-schema.md` in the same PR as any response field or `contracts[].kind` change.
+2. **Zero New Runtime Dependencies:** Keep `[project.dependencies]` in `pyproject.toml` unchanged (`networkx`, `mcp`, `tree-sitter`, `tree-sitter-typescript`). Use Python stdlib only for `.prisma` parsing and SQL pattern matching.
+3. **Module Line Budget (`< 400` lines per new module):** Keep every new extractor/resolver module strictly under `400` lines, and avoid adding bulk logic inside existing large core files (`indexer.py`: 1295 lines, `ts_parser.py`: 1390 lines, `resolver.py`: 1166 lines, `graph.py`: 877 lines, `blast.py`: 828 lines, `server.py`: 913 lines, `nextjs_resolver.py`: 354 lines). Delegate from parse/resolve hooks into dedicated extractor modules.
+4. **Sequential Cache Version Bumps (`src/blastradius/cache.py`):**
+   - PR 4A bumps `_CACHE_VERSION` from `6` to `7` (adds `db_table_defs`, `db_table_refs` to `FileFacts`).
+   - PR 4B bumps `_CACHE_VERSION` from `7` to `8` (adds `structured_types`, `structured_usages` to `FileFacts`).
+   - PR 4C bumps `_CACHE_VERSION` from `8` to `9` (adds `has_use_server`, `server_action_defs`, `server_action_refs` to `FileFacts`).
+   - Every new `FileFacts` item must be a `@dataclass(frozen=True)` in `src/blastradius/extractors/models.py` with JSON-primitive fields (`str`, `int`, `bool`, `tuple[str, ...]`), `default_factory=list` on `FileFacts`, a paired `deserialize_*` helper in `models.py`, and full round-trip support in `cache.py:serialize_file_facts` and `cache.py:deserialize_file_facts`.
+5. **No Regression on Existing F1 or Tests:** Do not weaken `breaking_change` traversal, Pydantic `BaseModel` breaking checks, or HTTP `api_contract` resolution. After each PR, verify `fullstack_eval.json` median F1 stays `>= 0.9667`.
+6. **Workspace, Stdio & Determinism Hygiene:**
+   - Never call `print()` to `stdout` in `src/blastradius/` (warnings go to `sys.stderr`).
+   - All stored file paths must be relative POSIX paths validated via `resolve_contained_path` / `read_source_file`. No lowercase mangling of filesystem paths; respect `.gitignore`, `SKIP_DIRS`, symlink containment, `MAX_FILE_BYTES`, binary NUL checks, `utf-8-sig`, and CRLF->LF normalization.
+   - Sort every list, edge, contract, and dict key deterministically; keep outputs byte-identical across Windows, macOS, and Linux.
 
 ---
 
-## 4. Initial scope (v0.1)
+## 3. Sub-Plan 4A (PR 1): ORM & Database Table Contracts (`db_table`)
 
-v0.1 is deliberately narrow. It proves Pillar 1 on Python and ships as a usable skill + MCP bundle.
+**Goal:** Detect table definitions and column schemas across SQLAlchemy (`1.x`/`2.0`), Alembic, Prisma (`schema.prisma`), and Drizzle ORM, plus ORM queries and explicitly scoped raw SQL statements; wire directional `"db_contract"` dependencies into `BlastGraph` so edits to models, migrations, or schemas surface every affected query and migration, and surface shared DB tables in `contracts` (`kind="db_table"`).
 
-**In scope:**
-- [x] **Language:** Python only (`ast`-based static indexing).
-- [x] **Tools:**
-  - `get_symbol_callers(symbol_name, scope="repo", repo_path=None)`: call sites with file, line, enclosing function, and a 2-line snippet. Accepts `module.Class.method`, `Class.method`, or bare name. Ambiguous bare names return `ambiguous: true` and matches grouped under `grouped_callers`.
-  - `get_blast_radius(filepath, modified_lines, repo_path=None)`: maps planned or modified lines (`42`, `[42, 43]`, or `"42-50"`) to innermost enclosing definitions (including decorator lines), walks reverse call, import, inheritance, and type-reference edges transitively, and returns downstream functions, affected files, and test files.
-  - `get_type_definition(symbol, repo_path=None)`: signature, first docstring line, decorators, parameter/return annotations, and base classes without the body.
-- [x] **Confidence tags:** `direct`, `via-import`, `name-match-only`.
-- [x] **Output contract:** deterministic canonical JSON on every tool, `truncated: bool` (default cap `50`), sorted by confidence (`direct` -> `via-import` -> `name-match-only`), then file path, then line number *before* truncation, with relative POSIX paths only and structured `error` / `warnings` fields.
-- [x] **Graph & cache:** per-file AST facts cached atomically (`os.replace`) under `<repo_root>/.blastradius/cache.json` keyed by SHA-256 content hash (with `.blastradius/.gitignore` containing `*`), plus in-memory resolved `NetworkX` graphs keyed by `repo_root` and read-only fallback.
-- [x] **Server & distribution:** local FastMCP server over stdio (`blastradius-skill` / `blastradius` scripts in `pyproject.toml`), drop-in `.mcp.json`, and `scripts/install_check.py --stdio`.
-- [x] **Skill & references:** `SKILL.md`, `references/output-schema.md`, and `references/limitations.md`.
-- [x] **Evals:** `14` positive + `14` negative trigger evals (`evals/trigger-evals/cases.json`), `5` task evals on the fixture repo, and `evals/run_evals.py`.
-- [x] **Benchmark:** `18` edit tasks across `3` pinned Python repos (`pallets/itsdangerous`, `pytest-dev/pluggy`, `pallets/click`), `--mode static` (`n = 3` runs/task) committed to `benchmarks/results/static_eval.json`, plus `--mode agent` A/B harness in `benchmarks/run.py`.
-- [ ] **Publishing & verification:** confirm cross-platform GitHub Actions CI green, run `--mode agent` benchmark when quota permits, verify clean `uvx`/wheel install, tag `v0.1.0`, and publish GitHub release.
+### 3.1 File-by-File Plan (PR 1)
 
-**Out of scope for v0.1 (enforced by `AGENTS.md` until scheduled):**
-- TypeScript and TSX (scheduled for `v0.2`)
-- `trace_error` (scheduled for `v0.2`)
-- Architecture views (scheduled for `v0.3`)
-- Risk scoring and hidden-contract prediction (scheduled for `v0.4`)
-- Verification against actual breakage (scheduled for `v0.5`)
-- Explanation tools
-- IDE integration
-- Any hosted service
-- Speed or token claims not backed by `benchmarks/results/`
+| File | Action | Purpose & Size Budget |
+| :--- | :--- | :--- |
+| `src/blastradius/extractors/models.py` | Edit | Add `DbTableDef`, `DbTableRef`, `deserialize_db_table_def`, `deserialize_db_table_ref` (`< 350` lines total). |
+| `src/blastradius/extractors/db_sqlalchemy.py` | Create | Pure Python AST extractor for SQLAlchemy models/tables, Alembic `op.*` migrations, ORM queries, and scoped raw SQL (`< 400` lines). |
+| `src/blastradius/extractors/db_ts_orm.py` | Create | Deterministic `.prisma` schema parser (`parse_prisma_schema`) + Tree-sitter Drizzle ORM / Prisma Client / TS raw SQL extractor (`< 400` lines). |
+| `src/blastradius/extractors/db_resolver.py` | Create | Cross-file table/column contract linking, canonical `TABLE:<name>` normalization, and `"db_contract"` `ResolvedEdge` emission (`< 400` lines). |
+| `src/blastradius/indexer.py` | Edit | Add `.prisma` file discovery and parse dispatch, `db_table_defs`/`db_table_refs` fields on `FileFacts`, and call `extract_sqlalchemy_db` inside `parse_python_source`. |
+| `src/blastradius/ts_parser.py` | Edit | Call `extract_ts_db` inside `parse_ts_source` and append `db_table_defs` / `db_table_refs` (+ any `dynamic_sql` blind spots). |
+| `src/blastradius/cache.py` | Edit | Bump `_CACHE_VERSION = 7`; serialize/deserialize `db_table_defs` and `db_table_refs`. |
+| `src/blastradius/resolver.py` | Edit | Add `db_contracts: tuple[DbContractRecord, ...] = ()` (or normalized table records) on `ResolutionResult`; call `resolve_db_contracts(...)` inside `resolve_references`. |
+| `src/blastradius/graph.py` | Edit | Add `"db_contract"` to `_TRAVERSAL_EDGE_TYPES`; suppress virtual `"db_table_slot"` nodes alongside `"jsx_prop_slot"`/`"pydantic_field_slot"`; populate `db_table` `ContractMatch`es in `get_hidden_contracts`. |
+| `src/blastradius/risk.py` | Edit | Count `kind == "db_table"` inside `hidden_contracts` risk factor (`min(10, db_count * 5)` capped inside 20-pt budget) without changing output when `db_count == 0`. |
+| `src/blastradius/extractors/blind_spots_ts.py` | Edit | Emit `BlindSpot(kind="dynamic_sql", severity="high")` for unsafe interpolated SQL (`$queryRawUnsafe`, `$executeRawUnsafe`, non-tagged template/concat passed to `query`/`raw`). |
+| `references/output-schema.md` | Edit | Document `contracts[].kind = "db_table"` and `"db_contract"` traversal/confidence behavior. |
+| `tests/test_v11_db_contracts.py` | Create | Comprehensive unit + integration + containment/CRLF/cache tests for PR 1. |
 
-**Definition of done for v0.1:**
-- [x] Point BlastRadius at a Python repo and get a complete caller list and blast radius with honest confidence labels and deterministic schemas.
-- [x] Reproducible static benchmark committed under `benchmarks/results/static_eval.json` and documented in `README.md`.
-- [ ] A stranger can install the skill and MCP server in under five minutes on Linux, macOS, or Windows (verified by CI + clean-room install check) and run against `v0.1.0`.
+### 3.2 Exact Data Contracts (`src/blastradius/extractors/models.py`)
 
----
+```python
+@dataclass(frozen=True)
+class DbTableDef:
+    """A database table definition extracted from SQLAlchemy, Prisma, or Drizzle."""
 
-## 5. Roadmap
+    table_name: str
+    model_symbol: str
+    file: str
+    columns: tuple[str, ...]
+    line: int
+    orm: str  # "sqlalchemy" | "alembic" | "prisma" | "drizzle"
 
-- **v0.1 (Python — Core complete, release gate open):** the three tools, `SKILL.md` + FastMCP stdio server, fixture repo, `AGENTS.md` hardening, cross-platform CI matrix, static benchmark, and honest `README.md`.
-- **v0.2 (TypeScript / TSX and `trace_error`):** TypeScript, TSX, JS, JSX parsing via `tree-sitter`, ES/TS module + `tsconfig.json` path resolution, and `trace_error` mapping pasted browser/Node/Python stack frames to enclosing definitions, direct callers, and tests.
-- **v0.3 (Architecture views):** read-only structural query tool(s) for entry points, core modules, shared utilities, module boundaries, circular dependencies, and architectural layers derived from the existing graph.
-- **v0.4 (Prediction — Pillar 2):** hidden contracts, behavioral/config coupling signals, and explainable numeric/factor risk scoring.
-- **v0.5 (Verification — Pillar 3):** post-edit diff + pytest/vitest result comparison against predicted blast radius, logging precision/recall feedback to calibrate future predictions.
 
-Versions after v0.1 are sequenced by evidence: each version starts only after the previous version's release gate and user-feedback exit criteria are satisfied.
+@dataclass(frozen=True)
+class DbTableRef:
+    """An ORM query, migration step, or raw SQL reference touching a DB table."""
 
----
-
-## 6. Design
-
-### 6.1 Prior art
-
-Graphify builds a graph-based index of a whole codebase aimed at architecture navigation and explaining how a system fits together. BlastRadius answers a narrower, edit-time question: given planned lines or a symbol, what callers break and which tests must run, with explicit confidence labels and pre-truncation sorting. Other symbol-navigation and impact MCP servers (`blastradius-mcp` for cross-repo infra memory, `vk0dev/code-impact-mcp`) address different niches; the README states BlastRadius's distinction directly.
-
-### 6.2 Parsing and graph build
-
-For v0.1, Python's `ast` module is used. Each file produces nodes for modules, classes, functions, and methods, each with POSIX relative file path and line range (including decorator lines so edits on `@decorator` lines still map to the decorated definition). Edges cover:
-- definition containment
-- imports (including `__init__.py` and `import *` re-exports, plus `src/` layout detection)
-- calls (`self.method()` and `super().method()` resolved within the class/MRO hierarchy when statically visible; arbitrary `obj.method()` and dotted string refs such as `mock.patch("...")` emitted as `name-match-only` candidates grouped by candidate definition rather than dropped; `@overload` declarations deduplicated in favor of implementations)
-- inheritance, decorators, and type annotations
-
-Each edge carries a confidence label (`direct`, `via-import`, `name-match-only`). `tree-sitter` + `tree-sitter-typescript` are scheduled for `v0.2`.
-
-### 6.3 Storage, caching, and repository hygiene
-
-Parsed per-file AST facts (definitions, imports, raw call sites, type/decorator/string refs, line ranges, framework metadata) are cached under `<repo_root>/.blastradius/cache.json` (`_CACHE_VERSION = 6`) keyed by each file's SHA-256 content hash, with `<repo_root>/.blastradius/.gitignore` containing `*`.
-
-Cache and discovery invariants:
-1. Prefer `git ls-files --cached --others --exclude-standard` when in a git repo with `git` installed; otherwise walk without following directory symlinks and apply a documented subset of `.gitignore`.
-2. Always skip ignored directories (`.git`, `.hg`, `.svn`, `.venv`, `venv`, `env`, `node_modules`, `__pycache__`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.blastradius`, `dist`, `build`, `*.egg-info`), symlinks escaping `repo_root`, binary files (NUL bytes in first 8 KB), and Python files `> 1 MB` (recording warnings).
-3. Decode with `utf-8-sig` (preserving BOM compatibility without `errors="replace"`) and normalize CRLF/LF line endings consistently.
-4. On query, compare SHA-256 file hashes against `cache.json`, re-parse only modified files, drop deleted files, and re-resolve cross-file edges in memory.
-5. Write `cache.json` atomically via temp file in `.blastradius/` + `os.replace`; fall back to in-memory indexing with a warning if the repo is read-only.
-
-### 6.4 Query layer
-
-- Name-to-node lookup (`module.Class.method`, `Class.method`, bare name) and `NetworkX` directed graph + reverse adjacency lookup exposed through the consolidated 5-tool MCP surface (`get_blast_radius`, `get_symbol_context`, `verify_edit_impact`, `trace_error`, `get_architecture_view`).
-- `get_blast_radius` accepts `int`, `list[int]`, or `"start-end"` line ranges, maps lines to innermost enclosing definitions (including decorator ranges), runs Pareto reverse BFS over call, import, inheritance, DI, contract, and type-reference edges, collects affected test files, sorts deterministically (`direct` -> `via-import` -> `name-match-only`, then path and line), and caps at `50` items (`truncated: bool`).
-- `v0.2` adds `trace_error` stack-frame parsing + mapping onto the same query layer.
-
-### 6.5 Runtime: local MCP server
-
-BlastRadius runs as a local MCP server over stdio (`FastMCP`), logging only to `stderr` and never writing to `stdout`.
-
-`repo_root` resolution priority:
-1. Explicit `repo_path` argument on the tool call
-2. MCP client `roots` or `BLASTRADIUS_REPO_ROOT` environment variable
-3. Nearest parent containing `.git` or `pyproject.toml` walking upward from target `filepath` or `cwd`
-
-Every `repo_path`, `filepath`, and `scope` argument must resolve inside `repo_root` after symlink resolution; anything outside returns a structured error schema (`error: str`, `truncated: false`).
-
-### 6.6 Agent adoption and installation
-
-- **Zero-friction install:** `pyproject.toml` publishes `blastradius-skill` and `blastradius` console/uvx entry points, `.mcp.json` wires `uvx`, and `scripts/install_check.py --stdio` validates an end-to-end JSON-RPC handshake (`initialize`, `tools/list`, `tools/call`).
-- **Behavioral rules in `SKILL.md`:** instructs agents when to invoke BlastRadius (shared symbols, signature edits, multi-file refactors), when to skip it (trivial local variable renames), how to read `confidence` tags and `name-match-only`, and states the static completeness boundary.
-
-### 6.7 Repository layout (`v1.0.0`)
-
-```text
-blastradius/
-├── .github/workflows/ci.yml  # Linux/macOS/Windows × Python 3.10/3.13 CI
-├── .mcp.json                 # drop-in uvx MCP client configuration
-├── AGENTS.md                 # engineering, cross-platform, and verification rules
-├── LICENSE                   # MIT
-├── README.md                 # limitations, Graphify diff, quickstart, static benchmarks
-├── SKILL.md                  # agent trigger rules, confidence tags, completeness note
-├── plan.md                   # this project plan
-├── pyproject.toml            # blastradius-skill 1.0.0 package, ruff, mypy, pytest config
-├── src/blastradius/
-│   ├── __init__.py           # __version__ = "1.0.0"
-│   ├── server.py             # FastMCP stdio server (5 consolidated tools), repo_root resolution
-│   ├── cli.py                # CLI entry points: serve (default), init, doctor
-│   ├── indexer.py            # shared repo walk/git ls-files, Python ast facts, file guards
-│   ├── ts_parser.py          # tree-sitter TypeScript/TSX/JS/JSX parser
-│   ├── resolver.py           # Python + TS/JS imports, tsconfig paths, inheritance, MRO
-│   ├── graph.py              # NetworkX directed graph + Pareto reverse traversal
-│   ├── blast.py              # line-range mapping, 2-tier hub packing, deterministic sort & cap
-│   ├── trace_error.py        # browser/Node/Python stack frame parser & caller mapper
-│   ├── architecture.py       # graph-derived architecture & calibration views
-│   ├── risk.py               # hidden contracts & explainable risk scorer
-│   ├── verify.py             # post-edit diff/test verifier, typecheck status & risk calibrator
-│   ├── verify_checks.py      # diff containment & AST-diff change reconciliation
-│   ├── verify_typecheck.py   # optional local/PATH basedpyright/pyright/tsc runner
-│   ├── git_cochange.py       # time-decayed code-only Git co-change coupling
-│   ├── coverage_map.py       # symbol-keyed passive test coverage integration
-│   ├── coverage_parsers.py   # SQLite .coverage + V8/Istanbul coverage readers
-│   ├── cache.py              # atomic SHA-256 cache (_CACHE_VERSION = 6) & calibration store
-│   ├── extractors/           # FastAPI/Pydantic, Next.js/React, and Python/TS blind-spot extractors
-│   └── hooks/                # stdlib-only Claude PreToolUse guard (claude_pre_edit.py)
-├── references/
-│   ├── limitations.md        # static AST limitations & completeness guarantee
-│   └── output-schema.md      # deterministic JSON schema for every tool
-├── scripts/
-│   └── install_check.py      # install, stdout-silence, and --stdio MCP smoke verifier
-├── tests/
-│   ├── fixtures/
-│   │   ├── mini_repo/            # 12-file Python fixture repo
-│   │   ├── mini_ts_repo/         # TypeScript/TSX fixture repo
-│   │   ├── fullstack_rbac_repo/  # 26-file FastAPI + Next.js RBAC monorepo fixture
-│   │   ├── typecheck_samples/    # real captured basedpyright + tsc output samples
-│   │   ├── expected_outputs.json
-│   │   └── expected_outputs_ts.json
-│   └── test_*.py             # fixture exact-match, v0.6-v1.0 features, evals, benchmarks
-├── evals/
-│   ├── run_evals.py          # executes all task eval graders & validates trigger cases
-│   ├── trigger-evals/cases.json  # 14 positive + 14 negative near-miss prompts
-│   └── <case-name>/          # 6 task evals (prompt.md, case.yaml, graders/grade.py)
-└── benchmarks/
-    ├── repos.json            # 3 pinned Python repos (itsdangerous, pluggy, click)
-    ├── repos_ts.json         # 2 pinned TS repos (ky, immer)
-    ├── tasks/
-    │   ├── tasks.json              # 18 Python refactoring tasks with test commands
-    │   ├── tasks_ts.json           # 8 TypeScript refactoring tasks
-    │   ├── tasks_fullstack.json    # 8 full-stack RBAC tasks
-    │   └── git_replay_commits.json # 9 pinned pre-v1.0.0 commits
-    ├── eval_modes.py         # full-stack static & pinned git-replay evaluators
-    ├── run.py                # --mode static, git-replay, and agent A/B harness
-    └── results/              # committed static_eval, static_eval_ts, fullstack_eval, git_replay_eval JSONs
+    table_name: str
+    column_name: str | None
+    caller_symbol: str
+    file: str
+    line: int
+    access_kind: str  # "query" | "migration" | "raw_sql"
 ```
 
----
+Add `deserialize_db_table_def(data: dict[str, Any]) -> DbTableDef` and `deserialize_db_table_ref(data: dict[str, Any]) -> DbTableRef` right next to existing `deserialize_*` functions in `models.py`.
 
-## 7. Evaluation
+### 3.3 `.prisma` Discovery & Dispatch in `src/blastradius/indexer.py` (Trapdoor Guard!)
 
-- [x] **Trigger evals (`evals/trigger-evals/cases.json`):** `14` positive prompts and `14` negative near-misses validated by `evals/run_evals.py` and `tests/test_evals.py`.
-- [x] **Task evals (`evals/*/graders/grade.py`):** `6` automated task eval cases (`mini_repo` + `mini_ts_repo`) checking exact caller lists, confidence order before truncation, decorator edits, signature/contract queries, and `trace_error` (`6/6` passing).
-- [x] **Static benchmark (`benchmarks/results/static_eval.json`):** `18` edit tasks (`6` each across `itsdangerous`, `pluggy`, `click`, `n = 3` runs/task) — median caller-file recall `1.000`, median confirmed precision `1.000`, median test-file recall `1.000` (`17/18` at `1.000`), median cold query `454.3 ms`, median warm query `238.8 ms`.
-- [ ] **Live agent A/B benchmark (`benchmarks/run.py --mode agent`):** run all `18` tasks × `3` runs per condition (`without_tools` vs `with_tools`) once API/Codex quota is available, measuring turns, tokens, wall time, false-positive impact, and test pass rate.
+Because `iter_python_files` calls `iter_source_files(repo_root, extensions=PYTHON_EXTENSIONS)` (`indexer.py:456`), keep `PYTHON_EXTENSIONS = (".py",)` unchanged and handle `.prisma` cleanly in all four places inside `indexer.py`:
 
----
-
-## 8. Claims policy
-
-- Only publish numbers that come from committed files in `benchmarks/results/`.
-- Each published number states the repo, the task count, the run count, and the condition.
-- Never publish unmeasured turn, token, or speed claims; report live agent A/B deltas only after `--mode agent` results are committed.
-- Known limitations appear near the top of `README.md`, not at the bottom.
-- The completeness statement reads: *"BlastRadius lists everything statically visible in the repo. It cannot see dynamic calls, string-based lookups, or reflection."*
-
----
-
-## 9. Build phases
-
-### v0.1 Phases
-
-#### Phase 0: Setup and fixture — COMPLETED (`b087c48`)
-- [x] Choose distinct package name (`blastradius-skill`), initialize MIT repo (`amitkumar-ak-55/blast-radius`), `pyproject.toml`, `.mcp.json`, `.gitignore`, and `SKILL.md`.
-- [x] Build 12-file `tests/fixtures/mini_repo/` fixture (including `__init__.py` re-exports, class hierarchy, decorators, workers, routes, CLI, tests) and `tests/fixtures/expected_outputs.json`.
-- [x] Survey prior art (Graphify and symbol-impact MCP servers) and document the differentiation in `plan.md` and `README.md`.
-
-#### Phase 1: Indexer and graph — COMPLETED (`b087c48`, `0d38e16`, `ea49bf2`, `8146fc4`)
-- [x] Walk repo (`git ls-files` preferred + `.gitignore` fallback), parse with `ast`, record definitions with line ranges including decorator ranges.
-- [x] Resolve imports, `__init__.py` + `*` re-exports, `src/` layout, inheritance/`super()`, `@overload` dedup, builtins, decorators, and preserve unresolved attribute/string calls as `name-match-only`.
-- [x] Build `NetworkX` graph and verify exact matches against `expected_outputs.json`.
-- [x] Implement SHA-256 per-file AST fact cache (`.blastradius/cache.json`) with incremental re-parse, atomic `os.replace` writes, and read-only memory fallback.
-
-#### Phase 2: Tools — COMPLETED (`b087c48`, `8146fc4`)
-- [x] Implement `get_symbol_callers`, `get_blast_radius`, and `get_type_definition` with `repo_root` resolution chain and strict symlink/path containment.
-- [x] Implement confidence tags, deterministic confidence-first sorting before the 50-item truncation cap, canonical sorted JSON, and structured `error`/`warnings`.
-- [x] Cover truncation, line-range formats (`int`, `list[int]`, `"a-b"`), ambiguous bare names, BOM/CRLF/LF, >1 MB & binary guards, and containment edge cases in `tests/`.
-
-#### Phase 3: MCP server and skill — IN PROGRESS (verification remaining)
-- [x] Expose the three tools via `FastMCP` over stdio with `stderr`-only logging, `.mcp.json`, and `uvx`/console scripts.
-- [x] Write `SKILL.md`, `references/output-schema.md`, and `references/limitations.md`.
-- [x] Implement `scripts/install_check.py --stdio` and `evals/` (`10+10` trigger cases + `5` task eval graders).
-- [ ] Verify live MCP server registration and SKILL triggering interactively in Claude Code and Cursor.
-
-#### Phase 4: Benchmark — IN PROGRESS (live `--mode agent` run remaining)
-- [x] Pin `3` open-source Python repos (`pallets/itsdangerous`, `pytest-dev/pluggy`, `pallets/click`) in `benchmarks/repos.json`.
-- [x] Author `18` edit tasks (`6` per repo) with baseline test commands in `benchmarks/tasks/tasks.json`.
-- [x] Implement `--mode static` and `--mode agent` harness in `benchmarks/run.py` + `tests/test_benchmarks.py`.
-- [x] Run `--mode static --runs 3` (`18` tasks), commit `benchmarks/results/static_eval.json`, and publish static table in `README.md`.
-- [ ] Run `--mode agent --runs 3 --workers 3` once Codex/API quota is available and commit raw A/B results under `benchmarks/results/`.
-
-#### Phase 4.5: Hardening & CI (`AGENTS.md` compliance) — COMPLETED (`8146fc4`)
-- [x] Enforce atomic cache writes, `utf-8-sig` + CRLF/LF parity, `1 MB` / `8 KB` NUL guards, symlink escape rejection, `stderr`-only logging, canonical JSON sorting, and structured errors.
-- [x] Configure `ruff` + strict `mypy` in `pyproject.toml` and pass cleanly (`ruff check`, `mypy src`, `pytest` `42 passed, 3 skipped` on Windows).
-- [x] Add `.github/workflows/ci.yml` covering `ubuntu-latest`, `windows-latest`, `macos-latest` × Python `3.10`, `3.13`.
-
-#### Phase 5: Verification, Docs, and Release (`v0.1.0`) — IN PROGRESS
-- [x] Publish `README.md` with limitations near top, Graphify comparison, `<5 min` install, static benchmark table, and schema docs.
-- [x] **5.1 Remote CI verification:** GitHub Actions runs on `main` (`8146fc4`, `02ca6c4`, and `eb198af`) passed all 6 matrix jobs (`ubuntu-latest`, `windows-latest`, `macos-latest` × Python `3.10`, `3.13`).
-- [x] **5.2 Packaging & clean install check:** built `blastradius_skill-0.1.0-py3-none-any.whl`, installed into an isolated clean venv, verified `blastradius-skill` & `blastradius` console entry points, and passed end-to-end stdio JSON-RPC handshake (`tools/list` + `get_blast_radius`) using `BLASTRADIUS_REPO_ROOT` without `PYTHONPATH`. Fixed `_extract_mcp_roots` so servers do not emit `roots/list` to clients that omit `roots` capability.
-- [ ] **5.3 Client compatibility check:** verify `.mcp.json` / `claude mcp add` + `SKILL.md` in a real Claude Code and Cursor session against a sample repo (interactive client environment required; neither CLI is present on this host).
-- [x] **5.4 Agent A/B decision gate:** probed `benchmarks/run.py --mode agent --runs 1 --task-ids itsdangerous-01-want-bytes`; local `codex` CLI reports usage cap exhausted until Dec 29, 2026. Per policy, ship `v0.1.0` scoped honestly to the verified 18-task static evaluation in `benchmarks/results/static_eval.json` and schedule live agent A/B runs for `v0.1.1`.
-- [ ] **5.5 Tag & release `v0.1.0`:** annotated tag `v0.1.0` created on `eb198af` and pushed to `origin`; publish GitHub Release linking to `benchmarks/results/static_eval.json` and known limitations (plus optional PyPI release of `blastradius-skill`).
-
-#### Phase 6: Early Adoption & Feedback Loop (Post-v0.1.0)
-- [ ] Share `v0.1.0` with benchmark numbers and honest limitations in Claude Code and Cursor developer communities.
-- [ ] Collect feedback from ~10 real users across diverse Python project layouts (Django, FastAPI, monorepos, namespace packages, heavy async).
-- [ ] Log every bug/edge case and fix the top 3 accuracy or UX issues in `v0.1.x` patch releases before adding new capabilities.
-- [ ] **Exit criteria to start v0.2:** cross-platform CI verified green, `v0.1.0` released, top 3 user issues resolved, and user demand confirmed for TypeScript/frontend impact analysis.
-
----
-
-### v0.2 Plan: TypeScript / TSX Support & `trace_error` — CORE IMPLEMENTED
-
-#### Architecture Preparation (Minimal Refactor, Preserving v0.1 Contracts)
-- [x] **Shared discovery & fact schema:** generalized `indexer.py` (`iter_source_files`, `read_source_file`, `FileFacts` with `language` and `reexports`) dispatching `.py` to Python `ast` and `.ts`/`.tsx`/`.js`/`.jsx` to `ts_parser.py` (`tree-sitter`).
-- [x] **Dependencies (`pyproject.toml`):** added `tree-sitter>=0.23` and `tree-sitter-typescript>=0.23` (TypeScript + TSX grammars with cross-platform wheels; version bumped to `0.2.0`).
-- [x] **Cache compatibility:** bumped `_CACHE_VERSION = 3` in `.blastradius/cache.json` (`cache.py`) so older v0.1 caches rebuild cleanly.
-
-#### v0.2 Phase A: TypeScript / TSX Indexing & Module Resolution
-- [x] **Syntax extraction (`ts_parser.py`):**
-  - Definitions: functions, arrow/function-expression bindings (`const foo = (...) => ...`), classes, methods, interfaces, type aliases, and React components.
-  - Line ranges: includes decorators (`@Injectable()`) and `export`/`export default` wrappers.
-  - References: call expressions (`foo()`, `this.bar()`, `super.baz()`, `obj.qux()`), `new ClassName()`, JSX component usages (`<Component />`), type annotations, `extends`/`implements`, and CommonJS `require(...)`.
-- [x] **TS/JS module & path resolution (`resolver.py`):**
-  - Relative ES imports, extension omission (`.ts`, `.tsx`, `.js`, `.jsx`, `.d.ts`), NodeNext `.js`->`.ts` aliasing, and directory barrel `index.ts` / `index.tsx` re-exports (`export { x } from "./y"`, `export * from "./z"`).
-  - Reads repo `tsconfig.json` / `jsconfig.json` (JSONC-safe, contained inside `repo_root`) for `compilerOptions.baseUrl` and `compilerOptions.paths` (`@/* -> src/*`).
-  - Skips `node_modules` and external JS/TS builtins cleanly while keeping unresolved repo-name candidates as `name-match-only`.
-- [x] **Invariants:** preserves `utf-8-sig` + CRLF/LF parity, `1 MB` size cap, `8 KB` NUL check, symlink containment, deterministic sorting, `50`-item truncation cap, and all v0.1 Python tests passing.
-
-#### v0.2 Phase B: `trace_error` MCP Tool
-- [x] **New tool signature:** `trace_error(traceback_text: str, repo_path: str | None = None)` registered in `server.py` alongside the existing three tools.
-- [x] **Stack frame parser (`trace_error.py`):**
-  - Parses V8/Chrome/React browser stacks (including `http(s)://`, `webpack://`, `webpack-internal://`, Vite `/@fs/` + `?t=` cache-busters), Firefox `fn@path:line:col`, Node.js, and Python tracebacks.
-- [x] **Safe path mapping & blast integration:**
-  - Normalizes extracted paths strictly inside `repo_root` via symlink containment (skips `node_modules`, stdlib, `<anonymous>`, and out-of-repo paths cleanly in `external_frames`, emitting zero host paths).
-  - Resolves each in-repo frame `(file, line)` to its innermost enclosing definition, attaches direct callers, and aggregates affected `test_files` sorted deterministically before the `50`-item cap (`truncated: bool`).
-- [x] **Schema & docs update (atomic with implementation):** documented `trace_error` payload in `references/output-schema.md`, updated `SKILL.md`, `README.md`, `references/limitations.md`, and `scripts/install_check.py`.
-
-#### v0.2 Phase C: Verification & Benchmarks
-- [x] Added `tests/fixtures/mini_ts_repo/` (React/TS components, barrel `index.ts`, `tsconfig.json` `@/` paths, `.test.ts`/`.test.tsx`) + `expected_outputs_ts.json` and `tests/test_ts_and_trace_error.py`.
-- [x] Added mixed Python+TS monorepo tests, error-trace containment tests, CRLF/BOM TS tests, `14+14` trigger eval cases in `evals/trigger-evals/cases.json`, and `evals/trace-error-user-card/` (`6/6` task evals passing).
-- [x] Verified green GitHub Actions CI across Linux/macOS/Windows (`6/6` jobs on `f9ae19f`) and added pinned TypeScript OSS repo benchmark suite (`benchmarks/repos_ts.json`, `benchmarks/tasks/tasks_ts.json`, `benchmarks/results/static_eval_ts.json` across `sindresorhus/ky` and `immerjs/immer`, `8` tasks × `3` runs).
-- [x] Verified green CI on the benchmark + `.js` TSX-grammar update commit (`6669298`, run `46518403168`).
-- [x] Push annotated tag `v0.2.0` and publish GitHub Release.
-
----
-
-### v0.3 Plan: Architecture Views (`get_architecture_view`) — CORE IMPLEMENTED
-
-- [x] **Graph-derived views (`architecture.py`):** implemented `get_architecture_view_result` with `"summary"`, `"entry_points"`, `"core_modules"`, `"shared_utilities"`, `"critical_paths"`, `"module_boundaries"`, `"circular_dependencies"`, and `"layers"` (condensation DAG depth + optional `layer_rules`).
-- [x] **MCP tool & schema (`server.py`, `references/output-schema.md`, `SKILL.md`, `README.md`, `scripts/install_check.py`):** registered read-only `get_architecture_view` over stdio with `repo_root` / `scope` containment, deterministic sorting, and `50`-item truncation cap.
-- [x] **Tests (`tests/test_architecture.py`):** verified Python & TypeScript summary views, decorator precision, self-recursion guards, circular dependencies, boundary aggregation, configured layer violations, error/cap handling, zero stdout, and MCP registration.
-- [ ] **v0.3.0 Release Gate:** confirm 6/6 GitHub Actions CI matrix jobs pass on `66c7580`, create and push annotated tag `v0.3.0`, and publish the `v0.3.0` GitHub Release.
-
----
-
-### v0.4 Detailed Implementation Blueprint: Pillar 2 — Hidden Contracts & Explainable Risk Scoring — CORE IMPLEMENTED (`0.4.0`)
-
-**Goal:** Answer *"What non-obvious contracts couple this code, and how risky is changing these lines?"* without adding external runtime dependencies, without mutating user repos, and without ever dropping or down-ranking `name-match-only` matches from `get_blast_radius` / `get_symbol_callers`.
-
-**Hard Constraints (must hold across every file below):**
-1. **Zero new dependencies:** use only Python stdlib + `networkx` + `mcp` + `tree-sitter` + `tree-sitter-typescript` already in `pyproject.toml`.
-2. **Zero regression to v0.1–v0.3:** do NOT add virtual contract nodes into `BlastGraph.get_callers()` or `BlastGraph.get_reverse_dependencies()` edge traversal; keep contract indexes in dedicated lookup structures so existing `expected_outputs.json`, `expected_outputs_ts.json`, and `evals/` pass identically.
-3. **100% deterministic output:** every list sorted before applying `DEFAULT_CAP = 50`, every dict wrapped in `canonicalize_dict`, `truncated: bool` always present, POSIX relative paths only, zero timestamps or absolute paths, zero writes to `stdout` (`stderr` logging only).
-4. **Python 3.10+ & strict mypy/ruff:** annotate every function/method parameter and return type (`disallow_untyped_defs = true`), keep lines `<= 99` chars (`ruff`).
-
----
-
-#### Step 1: Bump Version & Cache Schema (`pyproject.toml`, `__init__.py`, `cache.py`)
-
-1. **`pyproject.toml` (line 7):** change `version = "0.3.0"` -> `version = "0.4.0"`.
-2. **`src/blastradius/__init__.py` (line 3):** change `__version__ = "0.3.0"` -> `__version__ = "0.4.0"`.
-3. **`src/blastradius/cache.py`:**
-   - Bump `_CACHE_VERSION = 4` (line 25) so existing v3 `.blastradius/cache.json` files rebuild cleanly with the new contract facts.
-   - Import `ContractEndpoint`, `EnvKeyRef`, `StateAccess` from `blastradius.indexer`.
-   - In `deserialize_file_facts(data: dict[str, Any]) -> FileFacts` (lines 131–174), deserialize:
-     ```python
-     env_refs=[EnvKeyRef(**e) for e in data.get("env_refs", [])],
-     state_accesses=[StateAccess(**s) for s in data.get("state_accesses", [])],
-     contract_endpoints=[ContractEndpoint(**c) for c in data.get("contract_endpoints", [])],
-     ```
-   - `serialize_file_facts` uses `dataclasses.asdict(facts)`, so adding dataclass fields to `FileFacts` serializes automatically.
-
----
-
-#### Step 2: Add Hidden-Contract Dataclasses & Python Extraction (`src/blastradius/indexer.py`)
-
-1. **Add 3 dataclasses in `src/blastradius/indexer.py` (right after `Assignment` around line 90):**
+1. Add `PRISMA_EXTENSIONS: tuple[str, ...] = (".prisma",)` next to `PYTHON_EXTENSIONS` and `TS_EXTENSIONS`. Either set `SUPPORTED_EXTENSIONS = PYTHON_EXTENSIONS + TS_EXTENSIONS + PRISMA_EXTENSIONS` OR match `.prisma` inside `_matches_extensions` when `extensions == SUPPORTED_EXTENSIONS` (preferred if any external caller treats `SUPPORTED_EXTENSIONS` as Python+TS, though checking `tests/test_indexer_and_resolver.py` confirms `.prisma` works cleanly via `_matches_extensions` in both `_iter_files_git` and `_iter_files_walk`). Wait: including `".prisma"` in `SUPPORTED_EXTENSIONS` guarantees `_iter_files_git` (`git ls-files`) AND `_iter_files_walk` (`os.walk`) both discover `.prisma` under arbitrary monorepo directories while still respecting `SKIP_DIRS`, `.gitignore`, and symlink containment.
+2. Update `language_for_file(posix_file: str) -> str`: return `"prisma"` if `posix_file.endswith(PRISMA_EXTENSIONS)`.
+3. Update `module_path_for_file(posix_file: str) -> str`: strip `.prisma` BEFORE `replace("/", ".")` so `prisma/schema.prisma` becomes `"prisma.schema"` instead of `"prisma.schema.prisma"`.
+4. **CRITICAL:** Update `parse_file(filepath: Path, repo_root: Path) -> FileFacts` **before** calling `parse_ts_source` or `parse_python_source`:
    ```python
-   @dataclass
-   class EnvKeyRef:
-       """An environment or config key read/write extracted from AST."""
+   if lang == "prisma":
+       from blastradius.extractors.db_ts_orm import parse_prisma_schema
 
-       key: str
-       file: str
-       line: int
-       enclosing_function: str
-       access_kind: str  # "read" | "write"
-       snippet: str = ""
-
-
-   @dataclass
-   class StateAccess:
-       """An in-function read/mutation of module-level state."""
-
-       symbol_name: str
-       file: str
-       line: int
-       enclosing_function: str
-       access_kind: str  # "global_stmt" | "mutated_global"
-       snippet: str = ""
-
-
-   @dataclass
-   class ContractEndpoint:
-       """An HTTP/RPC route handler or outbound client endpoint reference."""
-
-       protocol: str  # "http" | "rpc"
-       role: str  # "server" | "client"
-       method: str  # "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "ANY" | "RPC"
-       path: str  # normalized path e.g. "/api/users" or tool name
-       symbol: str  # enclosing qualified or local function name
-       file: str
-       line: int
+       return parse_prisma_schema(posix, source, lines)
    ```
-2. **Extend `FileFacts` (lines 93–109) with:**
-   ```python
-   env_refs: list[EnvKeyRef] = field(default_factory=list)
-   state_accesses: list[StateAccess] = field(default_factory=list)
-   contract_endpoints: list[ContractEndpoint] = field(default_factory=list)
-   ```
-3. **Add Python AST extraction in `_PythonFactVisitor` (`src/blastradius/indexer.py`):**
-   - **Track module-level names:** in `_PythonFactVisitor.__init__`, add `self._module_globals: set[str] = set()` populated before visiting function bodies (or record `target.id` in `visit_Assign` / `visit_AnnAssign` whenever `not self._scope_stack`). Note: doing a quick pre-pass over top-level `tree.body` (`ast.Assign`, `ast.AnnAssign`) inside `parse_python_source` ensures forward-referenced module globals defined below a function are still recognized!
-   - **Global statements (`visit_Global`):**
-     ```python
-     def visit_Global(self, node: ast.Global) -> None:
-         if self._scope_stack:
-             for name in node.names:
-                 self.facts.state_accesses.append(
-                     StateAccess(
-                         symbol_name=name,
-                         file=self.file,
-                         line=node.lineno,
-                         enclosing_function=self._current_scope,
-                         access_kind="global_stmt",
-                         snippet=_snippet_at(self._lines, node.lineno),
-                     )
-                 )
-         self.generic_visit(node)
-     ```
-   - **Module-global mutations inside functions (`visit_Subscript` in `ast.Store`/`ast.Del`, `visit_AugAssign`, and mutating method calls):**
-     - In `visit_Assign` (when `self._scope_stack` is non-empty): if target is `ast.Subscript(value=ast.Name(id=var))` and `var in self._module_globals`, emit `StateAccess(..., access_kind="mutated_global")`.
-     - In `visit_AugAssign`: if target is `ast.Name(id=var)` or `ast.Subscript(value=ast.Name(id=var))` and `var in self._module_globals` and `self._scope_stack`, emit `StateAccess(..., access_kind="mutated_global")`.
-     - In `visit_Call`: if `node.func` is `ast.Attribute(value=ast.Name(id=var), attr=method)` where `var in self._module_globals` and `method in {"append", "extend", "insert", "pop", "remove", "clear", "update", "setdefault", "add", "discard"}` and `self._scope_stack`, emit `StateAccess(..., access_kind="mutated_global")`.
-   - **Environment key reads & writes:**
-     - Helper `_extract_env_key_from_call(node: ast.Call) -> tuple[str, str] | None`:
-       - Match `os.getenv("KEY", ...)` or `os.environ.get("KEY", ...)` -> `(key, "read")`
-       - Match `os.environ.setdefault("KEY", ...)` / `os.environ.pop("KEY", ...)` -> `(key, "write")`
-       - Only when first argument (`node.args[0]`, or `key=` keyword) is an `ast.Constant` with `isinstance(val, str)` and `val.strip()`.
-     - Helper `_extract_env_key_from_subscript(node: ast.Subscript) -> tuple[str, str] | None`:
-       - Match `os.environ["KEY"]` (`_expr_name(node.value) == "os.environ"` and `isinstance(node.slice, ast.Constant)` with `str` value). Access kind is `"write"` if `isinstance(node.ctx, (ast.Store, ast.Del))` else `"read"`.
-     - Record matching `EnvKeyRef` in `visit_Call` and `visit_Subscript`.
-     - **Important `ast.NodeVisitor` invariant:** end `visit_Global`, `visit_Subscript`, and `visit_AugAssign` with `self.generic_visit(node)` so nested calls/subscripts inside RHS expressions are never skipped.
-   - **HTTP/RPC route endpoints (`ContractEndpoint`):**
-     - In `visit_FunctionDef` / `visit_AsyncFunctionDef`: inspect each decorator AST node in `node.decorator_list`.
-       - If decorator is `ast.Call` with `_expr_name(dec.func)` ending in `.get`, `.post`, `.put`, `.patch`, `.delete`, `.route`, or `.tool` (case-insensitive):
-         - Extract first positional string literal `path` (or `path=` keyword). If method is `route`, inspect `methods=[...]` keyword list (default `"ANY"`); for `.tool`, emit `protocol="rpc", role="server", method="RPC", path=node.name`.
-         - Emit `ContractEndpoint(protocol="http", role="server", method=..., path=..., symbol=..., file=self.file, line=node.lineno)`.
-     - In `visit_Call`: detect outbound client calls `requests.get("/...")`, `httpx.post("/...")`, `client.get("/...")` when `_expr_name(node.func)` ends in `.get`, `.post`, `.put`, `.patch`, `.delete` AND first string arg starts with `"/"` or `"/api"` (or `"http"` where path can be parsed via `urllib.parse.urlparse(arg).path`). Emit `ContractEndpoint(protocol="http", role="client", ...)`.
+   Never send `.prisma` text to `ast.parse()` or Tree-sitter TSX/TS! Routing `.prisma` after `read_source_file(...)` guarantees `.prisma` files inherit symlink containment, 1 MB cap, binary NUL checks, `utf-8-sig` decoding, and CRLF->LF normalization automatically.
+
+### 3.4 Python Extractor Spec (`src/blastradius/extractors/db_sqlalchemy.py`)
+
+Expose `extract_sqlalchemy_db(tree: ast.Module, file_posix: str, mod_prefix: str, lines: list[str]) -> SqlAlchemyDbExtraction` (returns `db_table_defs`, `db_table_refs`). Hook into `parse_python_source` (`indexer.py:1255`) alongside `extract_fastapi_pydantic`.
+
+- **SQLAlchemy Model & Table Definitions (`orm="sqlalchemy"`):**
+  - Identify declarative classes: base matches `Base`, `DeclarativeBase`, `DeclarativeMeta`, `SQLModel`, `db.Model`, `Model`, OR class body defines `__tablename__` / `Mapped[...]` / `mapped_column(...)` / `Column(...)`.
+  - Resolve `table_name`:
+    - If `__tablename__ = "users"` (`ast.Constant(str)`), normalize to `"users"`.
+    - Else if `SQLModel` with `table=True` class keyword, use `node.name.lower()`.
+    - Else if `__tablename__` is dynamic (`@declared_attr` / call / f-string): do **not** guess; emit `BlindSpot(kind="dynamic_db_table", severity="medium")` in `blind_spots.py` or `SqlAlchemyDbExtraction`.
+  - Also detect standalone `users = Table("users", metadata, Column("id", ...), Column("email", ...))` assignments -> `DbTableDef(table_name="users", model_symbol=f"{mod_prefix}.users", ...)`.
+  - Extract `columns: tuple[str, ...]`:
+    - Annotated fields `email: Mapped[str] = mapped_column("email_addr", ...)` or `mapped_column(...)`: prefer explicit string literal positional/keyword `name="..."` if given, else target attribute name.
+    - Classic `email = Column(...)` / `Column("email_addr", ...)`: prefer explicit first constant `str` arg (note in SQLAlchemy `Column("col_name", String)` the type can also follow, whereas `Column(String)` has a `Name`/`Call` arg0, not `Constant(str)`!).
+    - Skip `_`-prefixed attributes and `relationship(...)` attributes.
+- **Alembic Migrations (`access_kind="migration"`):**
+  - Inspect calls to `op.<method>` (and `alembic.op.<method>`):
+    - `create_table(tbl, Column("id", ...), ...)` / `drop_table(tbl)`: emit `DbTableRef(table_name=tbl, column_name=None, ..., access_kind="migration")` (and optionally emit column migration refs for `create_table` `Column(...)` args).
+    - `add_column(tbl, Column(col, ...))` / `drop_column(tbl, col)` / `alter_column(tbl, col, ...)`: emit `DbTableRef(table_name=tbl, column_name=col, ..., access_kind="migration")` (also handle `new_column_name="..."` keyword on `alter_column`, and `table_name=` / `column_name=` keyword forms).
+    - `rename_table(old_tbl, new_tbl)`: emit migration refs for both `old_tbl` and `new_tbl`.
+    - `create_index(idx, tbl, [col1, ...])` / `drop_index(idx, table_name=tbl)`: emit refs for `tbl` and constant string columns.
+- **ORM Queries (`access_kind="query"`):**
+  - Remember queries live in files that *import* SQLAlchemy models (`from app.models import User`). Since `db_sqlalchemy.py` only inspects one file's AST at a time, store a resolvable symbolic prefix when table name is not locally literal: e.g. `table_name=f"sym:{model_expr}"`!
+  - Patterns to extract in function scope (fallback module scope):
+    - `select(Model, ...)`, `update(Model)`, `delete(Model)`, `insert(Model)` (both bare and `sa.select(...)` / `sqlalchemy.select(...)`).
+    - `session.query(Model)` / `db.query(Model)` / `session.get(Model, pk)` / `db.get(Model, pk)` where `Model` starts uppercase (or resolves via `table_name=f"sym:{model_expr}"`, which `db_resolver.py` verifies strictly against known `DbTableDef` symbols — eliminating false positives on non-DB `.get()` / `.query()` calls!).
+    - Class attribute accesses in query context or typed variable access: e.g. `User.email` -> `DbTableRef(table_name=f"sym:User", column_name="email", ...)` and local annotated/instantiated vars `u: User` / `u = User(...)` -> `u.email` (`sym:User`, `column_name="email"`). Filter out non-column class calls (`.metadata`, `Model(...)` class instantiation when resolving only in `db_resolver` against `DbTableDef.columns`!).
+- **Scoped Raw SQL (`access_kind="raw_sql"`):**
+  - **Strict Sink Requirement:** NEVER match SQL keywords in arbitrary strings (docstrings, logs, comments, error messages). Only inspect string literal arguments inside SQL execution sinks: `text`, `sa.text`, `sqlalchemy.text`, `exec_driver_sql`, `execute`, `executemany`, `executescript`, `fetch`, `fetchrow`, `fetchval`, `fetchall`, `fetchone`, `raw`.
+  - When arg0 (or `statement=` kwarg) is a constant string containing DML/DDL keywords (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `ALTER TABLE`), extract referenced table identifier(s) via regex after `FROM`, `JOIN`, `INTO`, `UPDATE`, `ALTER TABLE`, `TRUNCATE TABLE`, stripping schema qualifiers (`public.users` -> `users`) and quotes (`"`, `` ` ``, `'`).
+  - Dynamic f-string / `.format()` / `%` / `+` SQL in these sinks already triggers `BlindSpot(kind="dynamic_sql", severity="high")` via `extractors/blind_spots.py`; verify dynamic SQL inside `exec_driver_sql` / `text` is covered too.
+
+### 3.5 TypeScript & Prisma Extractor Spec (`src/blastradius/extractors/db_ts_orm.py`)
+
+1. **`parse_prisma_schema(file_posix: str, source: str, lines: list[str]) -> FileFacts`:**
+   - Parse `model <ModelName> { ... }` blocks line-by-line cleanly (brace depth tracking; ignore `//` comments and `///` doc comments; ignore `enum`, `datasource`, `generator`, `type` blocks for table extraction).
+   - Inside each `model <ModelName>` block:
+     - Default Prisma client delegate name is `ModelName[0].lower() + ModelName[1:]` (e.g. `User` -> `user`, `OrderItem` -> `orderItem`).
+     - Look for `@@map("sql_table_name")`. Set `table_name = mapped_name` if present, else `ModelName.lower()` (note: store canonical `table_name` cleanly AND emit a `Definition` node in `FileFacts`: `Definition(name=ModelName, qualified_name=f"{mod_prefix}.{ModelName}", file=file_posix, line_start=start_ln, line_end=end_ln, kind="db_model", signature=f"model {ModelName}", docstring=f"@@map({mapped_name})" if mapped_name else "")`!).
+     - **Why emitting `Definition(kind="db_model")` matters:** `find_definitions_at_lines("prisma/schema.prisma", line, graph)` inside `src/blastradius/blast.py` relies on `Definition` spans `[line_start, line_end]`! Without `Definition` records in `prisma/schema.prisma`, calling `get_blast_radius("prisma/schema.prisma", 14)` falls back to the module node instead of isolating only the modified `model User` block!
+     - Extract scalar column names: for each field line `colName FieldType ...` (skipping lines starting with `@` / `@@` and relation arrays `Post[]`), record `colName` (or `@map("db_col")` if mapped, or both — wait: store DB column name `"db_col"` when `@map("db_col")` is specified or include Prisma field name in resolver alias map so both TS `prisma.user.findMany({ where: { userId } })` and SQL `user_id` match cleanly!).
+2. **`extract_ts_db(root, file_posix, mod_prefix, src_bytes, lines) -> TsDbExtraction`:**
+   - **Drizzle (`orm="drizzle"`):**
+     - Detect top-level or exported `const users = pgTable("users", { id: serial("id"), email: text("email") })` (also `mysqlTable`, `sqliteTable`, plus schema-scoped `pgSchema("auth").table("users", ...)`).
+     - Extract table string arg `"users"`, `model_symbol = f"{mod_prefix}.{var_name}"`, and columns from the column object literal keys (plus explicit SQL name string arg if given).
+     - Detect Drizzle queries: `db.select(...).from(users)`, `db.insert(users)`, `db.update(users)`, `db.delete(users)` -> emit `DbTableRef(table_name=f"sym:{tbl_expr}", column_name=None, ..., access_kind="query")`.
+     - Detect column accesses like `eq(users.email, ...)` inside `.where(...)` / `.set({ email: ... })` -> `DbTableRef(table_name=f"sym:{tbl_expr}", column_name=col, ...)`.
+   - **Prisma Client (`prisma.<delegate>.<op>(...)`):**
+     - Match member calls `recv.<delegate>.<op>(args)` where `<op>` is in Prisma's model query set (`findUnique`, `findUniqueOrThrow`, `findFirst`, `findFirstOrThrow`, `findMany`, `create`, `createMany`, `createManyAndReturn`, `update`, `updateMany`, `upsert`, `delete`, `deleteMany`, `count`, `aggregate`, `groupBy`) and `<delegate>` starts lowercase.
+     - Emit `DbTableRef(table_name=f"prisma:{delegate}", column_name=None, ..., access_kind="query")`. Note: `db_resolver.py` resolves `prisma:{delegate}` ONLY when a matching Prisma `DbTableDef` exists in the repo (avoiding false positives on arbitrary `foo.bar.update()` methods in repos without Prisma!).
+     - Bonus static column extraction: when `args` has `{ where: { email: ... } }`, `{ select: { id: true, email: true } }`, `{ data: { email: ... } }`, or `{ orderBy: { createdAt: ... } }` with static keys, emit `column_name` refs too (`table_name=f"prisma:{delegate}"`, `column_name=key`).
+   - **TS Raw SQL (`access_kind="raw_sql"`):**
+     - Inspect static template strings (or string literals) inside `sql\`...\``, `*.$queryRaw\`...\``, `*.$executeRaw\`...\``, `*.query("...")`, `*.raw("...")`. Extract table names via shared SQL table extractor.
+     - Keep Prisma tagged templates `prisma.$queryRaw\`SELECT * FROM users WHERE id = ${id}\`` safe from `dynamic_sql` warnings (tagged templates in Prisma/Postgres are parameterized!), while extracting `"users"` from static text fragments. Emit `BlindSpot(kind="dynamic_sql", severity="high")` in `blind_spots_ts.py` ONLY for `$queryRawUnsafe`, `$executeRawUnsafe`, or non-tagged template/string-concat SQL inside `query`/`execute`/`raw`.
+
+### 3.6 Cross-File Resolution & Graph Topology (`db_resolver.py`, `graph.py`, `risk.py`)
+
+**Crucial Precision Rule — Directional Producer/Consumer Topology:**
+Never emit symmetric `query_A <-> query_B` edges! Editing a handler that runs `SELECT * FROM users` must **not** flag unrelated handlers running `SELECT * FROM users`. Instead, separate:
+
+- **Schema Producers:** `DbTableDef` (`sqlalchemy`, `prisma`, `drizzle`) **and** `DbTableRef(access_kind="migration")` (`alembic` migrations).
+- **Schema Consumers:** `DbTableRef(access_kind in ("query", "raw_sql", "migration"))`.
+
+In `src/blastradius/extractors/db_resolver.py`:
+1. Build a unified table registry from all `DbTableDef`s across Python + TypeScript + `.prisma`:
+   - Normalize SQL table names canonically: `norm = raw.strip().strip('"\'`').lower()`.
+   - Map `model_symbol -> norm_table`, `(file, bare_var_or_class) -> model_symbol -> norm_table` (via `import_map`), and Prisma delegates `delegate -> (prisma_def, norm_table)` (handling `@@map` so Prisma `prisma.user.findMany` links to `model User` **and** to SQL table `"users"`!).
+2. Resolve every `DbTableRef`:
+   - `sym:<expr>`: resolve `<expr>` using `resolve_symbol(expr, file)` (plus same-file `model_symbol`). Skip if it does not resolve to any registered `DbTableDef`! Set `confidence = "direct"` when resolved statically (`via-import` if re-exported).
+   - `prisma:<delegate>`: resolve strictly against Prisma `DbTableDef` delegates. Confidence = `"direct"`.
+   - Literal table string (`raw_sql`, `migration`): normalize `norm = normalize_table_name(ref.table_name)`. Confidence = `"direct"` when matching an explicit `DbTableDef` or exact SQL table name, or `"name-match-only"` when linked solely across raw SQL statements with no ORM/schema definition.
+   - If `ref.column_name` is set and the matched `DbTableDef` has `columns`: verify/match column (or still link at table level when schema lacks column metadata).
+3. **Graph Edges (`edge_type="db_contract"`):**
+   - Look at `BlastGraph.get_reverse_dependencies`: BFS traverses **incoming edges (`pred -> target`)**.
+   - Emit virtual table hub node IDs `table_node = f"TABLE:{norm_table}"` (and mark `kind="db_table_slot"` in `graph.py:_populate_nodes` so virtual table nodes are skipped in user-visible `AffectedInfo` output, mirroring `jsx_prop_slot` and `pydantic_field_slot`!).
+   - Wire:
+     - For each resolved consumer `ref` (`caller_qn`): `caller_qn --db_contract (conf)--> TABLE:{norm_table}`.
+     - For each producer (`DbTableDef.model_symbol`, plus Alembic migration function symbols with `access_kind=="migration"`):
+       - `TABLE:{norm_table} --db_contract_slot (transparent, "direct")--> producer_qn`.
+     - Wait: add `"db_contract"` to `_TRAVERSAL_EDGE_TYPES` (`graph.py:25`) and `"db_contract_slot"` to `_TRANSPARENT_EDGE_TYPES` (`graph.py:35`)!
+     - Trace both edit cases with this exact topology:
+       - Edit `User` model (`models.py`), `model User` (`schema.prisma`), Drizzle `users` (`db/schema.ts`), or `alembic upgrade()` -> reverse BFS from `producer_qn` hops 0 depth across transparent `db_contract_slot` to `TABLE:{norm_table}`, then 1 depth across `db_contract` to every `query`, `raw_sql`, and `migration` site! Notice migrations also link to ORM models (`model_symbol` and queries are notified when a migration edits `users`, and editing `models.py` notifies migrations touching `users`!). Wait: to make editing an Alembic migration (`upgrade`) reach `User` model (`models.py`) too (since `models.py` isn't a consumer ref), also emit `model_symbol --db_contract ("direct")--> mig_caller_qn` when `DbTableDef` exists! Check: does `mig_caller_qn --db_contract--> TABLE:users --db_contract_slot--> model_symbol` create an unwanted query->query path? **No**, because queries only point *into* `TABLE:users`, never out of `TABLE:users`! Only producers (`DbTableDef` and migrations) have outgoing `TABLE:users --db_contract_slot--> producer` edges.
+4. **Contracts Surface (`graph.py:get_hidden_contracts` & `risk.py`):**
+   - Populate `self._db_tables_by_name` in `BlastGraph._populate_contracts`.
+   - In `get_hidden_contracts`, emit `ContractMatch(kind="db_table", name=norm_table, confidence=conf, sites=sorted_sites)` whenever a table has `>= 2` distinct non-test files (e.g., `schema.prisma` + `actions.ts`, or `models.py` + `alembic/001.py`, or two raw SQL files).
+   - Site dicts follow the existing contract shape: `{"file": ..., "line": ..., "role": ..., "symbol": ...}` with roles `"def:sqlalchemy"`, `"def:prisma"`, `"def:drizzle"`, `"ref:query"`, `"ref:migration"`, `"ref:raw_sql"`.
+   - In `risk.py:assess_change_risk_result`, factor `"hidden_contracts"` adds `db_count = sum(1 for c in contracts if c.kind == "db_table")` (`min(10, db_count * 5)` capped at total `20`). Keep `contract_reason` identical to `v1.0.1` when `db_count == 0` so no existing risk string assertions change; append `", {db_count} DB table(s)"` when `db_count > 0`.
+
+### 3.7 PR 1 Tests (`tests/test_v11_db_contracts.py`) & Exit Gate
+
+Write `tests/test_v11_db_contracts.py` covering at minimum:
+1. SQLAlchemy 2.0 `Mapped`/`mapped_column` + classic `Column` model edit -> `get_blast_radius` finds cross-file `select(User)` / `session.query(User)` / `update(User)` callers via `db_contract`.
+2. Alembic `op.add_column` / `op.drop_column` / `op.alter_column` migration edit -> finds SQLAlchemy model and downstream queries (`db_contract`).
+3. Prisma `schema.prisma` with `@@map("users")` -> `find_definitions_at_lines` maps line inside `model User` to `prisma.schema.User`, connects `prisma.user.findMany(...)` in TS **and** Python SQLAlchemy/raw SQL targeting `"users"` -> both `affected` (`db_contract`) and `contracts` (`kind="db_table"`).
+4. `.prisma` discovery respects `SKIP_DIRS` / `.gitignore`, rejects symlink escape, normalizes CRLF + UTF-8 BOM, never emits fake Python/TS `parse_error_stale`.
+5. Drizzle `pgTable("orders", ...)` -> `db.select().from(orders)` / `eq(orders.total, ...)` linked across files.
+6. Precision negative tests: editing one `select(User)` query handler does **not** report unrelated `select(User)` handlers; docstrings/comments containing `"select item from list"` do **not** create `DbTableRef`; `$queryRawUnsafe(\`SELECT * FROM ${t}\`)` emits `BlindSpot(kind="dynamic_sql")` while safe parameterized `$queryRaw\`SELECT * FROM users WHERE id = ${id}\`` links `"users"` cleanly.
+7. Cache round-trip test verifying `_CACHE_VERSION = 7`, `serialize_file_facts` / `deserialize_file_facts` symmetry, and deterministic Windows/POSIX output parity.
+
+**PR 1 Exit Gate:** `pytest -q`, `mypy src/blastradius`, `ruff check src tests`, `python scripts/install_check.py --stdio`, `fullstack_eval.json` median `confirmed_f1 >= 0.9667`, `schema_overhead.est_tokens <= 964`, and 6/6 CI matrix green.
 
 ---
 
-#### Step 3: Add Mirror TypeScript / JS Extraction (`src/blastradius/ts_parser.py`)
+## 4. Sub-Plan 4B (PR 2): Dataclass, `TypedDict` & `NamedTuple` Precision Fix
 
-1. Import `ContractEndpoint`, `EnvKeyRef`, `StateAccess` from `blastradius.indexer`.
-2. **Pre-collect module-level globals (`_collect_ts_module_globals(root)`):**
-   - Scan direct children of `program` (`lexical_declaration`, `variable_declaration`) for top-level variable names (excluding function/arrow bindings already recorded as functions).
-3. **In `_TsFactExtractor._visit_node`:**
-   - **Env keys:**
-     - `member_expression` matching `process.env.KEY` or `import.meta.env.KEY` -> `EnvKeyRef(..., access_kind="read")` (or `"write"` if parent is `assignment_expression` left side).
-     - `subscript_expression` matching `process.env["KEY"]` or `import.meta.env["KEY"]` with string literal -> `EnvKeyRef`.
-   - **Mutated module state inside functions:**
-     - Inside `self._scope_stack`: `call_expression` `<var>.(set|delete|clear|push|pop|splice|unshift|add)(...)` where `<var>` is in `self._module_globals`, OR `assignment_expression` whose left side is `<var>[...]` or `<var>.<prop>` -> `StateAccess(..., access_kind="mutated_global")`.
-   - **HTTP client/server endpoints:**
-     - `call_expression` where `raw` is `fetch`: extract first string arg starting with `"/"` -> `ContractEndpoint(protocol="http", role="client", method="ANY", path=clean_path, ...)`. (Strip query string via `arg.split("?", 1)[0]`).
-     - `call_expression` where `raw` ends in `.(get|post|put|patch|delete)` and first arg is a string starting with `"/"`:
-       - If receiver is `axios` or `api` or `http` or `client`, emit `role="client"`; if receiver is `app` or `router` or `fastify`, emit `role="server"` (normalize Express params like `:id` -> `{param}` during matching, keeping raw `path` in `ContractEndpoint.path`).
+**Goal:** Give `@dataclass` (and `@attrs`), `TypedDict`, and `NamedTuple` first-class schema modeling, AST diff reconciliation, and `additive_compatible` consumer filtering—eliminating passive `import` / read-only `type_ref` noise on hub data structures (like `FileFacts` in commit `42bf481693`) while keeping `breaking_change` 100% lossless.
 
----
+### 4.1 Verified Root Cause on Commit `42bf481693` (`FileFacts`)
 
-#### Step 4: Index Contracts in `BlastGraph` (`src/blastradius/graph.py`)
+1. Commit `42bf481693` modified `@dataclass class FileFacts` in `src/blastradius/indexer.py` by adding three optional defaulted fields (`env_refs`, `state_accesses`, `contract_endpoints` via `field(default_factory=list)`).
+2. In `v1.0.1`:
+   - `fastapi_pydantic.py` skips `@dataclass FileFacts` (because `bases` is empty and it is not a `BaseModel`).
+   - `_classify_ast_diff` in `verify_checks.py` returns `"body_only"` (if class signature line is unchanged) or `"signature_changed"`—it never emits additive dataclass classification.
+   - `blast.py:_compute_blast_radius_full` only switches `max_depth` from `6` to `2` on `mutation_kind == "additive_compatible"` (`_max_depth_for_change`), then still runs `BlastGraph.get_reverse_dependencies`, which follows every `edge_type="import"` (`from blastradius.indexer import FileFacts`) and `edge_type="type_ref"` (`def build_graph(..., file_facts: dict[str, FileFacts])`), polluting predictions with read-only consumers like `architecture.py`, `graph.py`, `resolver.py`, `verify_checks.py`, and transitive depth-2 callers.
 
-Add a clean, read-only contract lookup section to `BlastGraph` (no changes to `_graph` call/import edges so all v0.1–v0.3 behavior is preserved):
+### 4.2 File-by-File Plan (PR 2)
 
-1. Define dataclasses in `src/blastradius/graph.py`:
-   ```python
-   @dataclass
-   class ContractMatch:
-       """A hidden coupling contract linking two or more repository sites."""
+| File | Action | Purpose & Size Budget |
+| :--- | :--- | :--- |
+| `src/blastradius/extractors/models.py` | Edit | Add `StructuredFieldInfo`, `StructuredTypeInfo`, `StructuredTypeUsage`, and `deserialize_structured_type` / `deserialize_structured_usage` (`< 400` lines). |
+| `src/blastradius/extractors/structured_types.py` | Create | Pure Python AST extractor for `@dataclass`/`attrs`, `TypedDict`, `NamedTuple`, and usage classifications (`instantiate`, `unpack_or_serialize`, `subclass`, `annotation_only`, `attr_access`) (`< 400` lines). |
+| `src/blastradius/indexer.py` | Edit | Add `structured_types` and `structured_usages` on `FileFacts`; call `extract_structured_types` inside `parse_python_source`. |
+| `src/blastradius/cache.py` | Edit | Bump `_CACHE_VERSION = 8`; serialize/deserialize `structured_types` and `structured_usages`. |
+| `src/blastradius/resolver.py` | Edit | Store `structured_types: dict[str, StructuredTypeInfo]` on `ResolutionResult`; emit `edge_type="structured_use"` (or `call`/`unpack` edge tags) when `StructuredTypeUsage` shows `unpack_or_serialize` (`asdict`, `fields`, `astuple`, `replace`, `**unpack`) across files. |
+| `src/blastradius/graph.py` | Edit | Store `self._structured_types`; add additive-schema reverse dependency helper (or `edge_type` filter parameter on `get_reverse_dependencies` defaulting to full `_TRAVERSAL_EDGE_TYPES`!). |
+| `src/blastradius/blast.py` | Edit | When `change_type == "schema_or_dto"` and `mutation_kind == "additive_compatible"` targeting a `StructuredTypeInfo`/`PydanticModelInfo`, prune passive `import`, read-only `type_ref`, and unchanged `pydantic_field` edges and cap depth at `1`; also enrich `get_symbol_context_result` with `structured_fields`. |
+| `src/blastradius/verify_checks.py` | Edit | Extend `_classify_ast_diff` and `reconcile_change_types` for `"dataclass_schema_additive"` and `"dataclass_schema_breaking"`. |
+| `benchmarks/eval_modes.py` | Edit | Keep baseline `v1_graph` (`change_type="signature"`) intact and add optional target-file AST routing (`--ast-route` or secondary `ast_routed` summary) that uses `_classify_ast_diff` solely on `target_file` `(parent_sha -> sha)` to supply realistic `change_type` + `mutation_kind`. |
+| `references/output-schema.md` | Edit | Document optional `structured_fields` / `structured_kind` in `get_symbol_context` definitions. |
+| `tests/test_v11_dataclass_precision.py` | Create | Comprehensive unit, fixture (`FileFacts`-style hub), `verify_edit_impact`, and `git-replay` `42bf481693` precision tests. |
 
-       kind: str  # "shared_env" | "shared_state" | "api_contract"
-       name: str  # env key, state symbol, or "METHOD /path"
-       confidence: str  # "direct" | "name-match-only"
-       sites: list[dict[str, Any]]  # sorted [{"file", "line", "role", "symbol"}]
-   ```
-2. In `BlastGraph.__init__`:
-   - Build `_env_by_key: dict[str, list[EnvKeyRef]]` across all `file_facts`.
-   - Build `_state_by_key: dict[tuple[str, str], list[StateAccess]]` keyed by `(declaring_file, symbol_name)` (resolve imported module-level variables when `import` maps `var` back to `declaring_file`; fallback to bare `( "", symbol_name )` as `"name-match-only"`).
-   - Build `_endpoints_by_norm_path: dict[str, list[ContractEndpoint]]` normalizing `/api/users/{id}` and `/api/users/:id` and `/api/users/${...}` -> `/api/users/{}` for matching.
-3. Add helper `BlastGraph.get_hidden_contracts(self, scope: str = "repo", filepath: str | None = None) -> list[ContractMatch]`:
-   - Include `shared_env` whenever an env key appears in `>= 2` distinct non-test files (or read + write across distinct functions). Confidence: `"direct"`.
-   - Include `shared_state` whenever module state has `>= 2` `StateAccess` sites across distinct functions (or `>= 1` mutation inside a function). Confidence: `"direct"` when `(declaring_file, symbol_name)` resolved, `"name-match-only"` if unmatched across files.
-   - Include `api_contract` whenever a normalized endpoint path matches both `"server"` and `"client"` endpoints (or `>= 2` server handlers on the same normalized path). Confidence: `"direct"` if exact path + method match (or `"ANY"`), `"name-match-only"` if parameterized/template path fallback.
-   - Filter by `filepath` (if provided, keep contracts where at least one site has `site["file"] == filepath`) and `scope` (keep contracts where at least one site matches `scope`).
-   - Sort deterministically: `(CONFIDENCE_ORDER[c.confidence], c.kind, c.name)`.
+### 4.3 Exact Data Contracts (`src/blastradius/extractors/models.py`)
 
----
+```python
+@dataclass(frozen=True)
+class StructuredFieldInfo:
+    """A typed field declared on a @dataclass, TypedDict, or NamedTuple."""
 
-#### Step 5: Implement `src/blastradius/risk.py`
+    name: str
+    annotation: str
+    has_default: bool
+    kw_only: bool
+    required: bool
+    line: int
 
-Create `src/blastradius/risk.py` with two clean entry-point functions:
 
-1. **`get_hidden_contracts_result(graph: BlastGraph, filepath: str | None = None, scope: str = "repo", repo_root: Path | None = None, cap: int = DEFAULT_CAP) -> dict[str, Any]`**
-   - Validate `cap >= 1`.
-   - Normalize `filepath` via `normalize_rel_filepath(filepath, repo_root)` if provided; normalize `scope` via `normalize_scope(scope, repo_root)`.
-   - Call `graph.get_hidden_contracts(scope=norm_scope, filepath=norm_file)`.
-   - Split/format contracts deterministically, apply `cap` (`truncated: bool = len(contracts) > cap`), return:
-     ```json
-     {
-       "contracts": [
-         {
-           "confidence": "direct",
-           "kind": "shared_env",
-           "name": "JWT_SECRET",
-           "sites": [
-             {"file": "auth.py", "line": 12, "role": "read", "symbol": "auth.create_token"}
-           ]
-         }
-       ],
-       "scope": "repo",
-       "total_contracts": 1,
-       "truncated": false
-     }
-     ```
-2. **`assess_change_risk_result(filepath: str, modified_lines: int | list[int] | str, graph: BlastGraph, cap: int = DEFAULT_CAP, repo_root: Path | None = None) -> dict[str, Any]`**
-   - Validate `cap >= 1`.
-   - **Reuse `blast.py` (no duplicate BFS logic):** factor `compute_blast_radius` in `src/blastradius/blast.py` over a helper `_compute_blast_radius_full(rel_filepath, parsed_lines, graph)` returning `(source_definitions, affected_objs, test_files)` uncapped; have both `compute_blast_radius` and `assess_change_risk_result` call it. That preserves `affected`, `source_definitions`, `test_files`, `total_affected`, `truncated` verbatim while keeping `risk_score` independent of `cap`! *(Invariant: risk score depends on the full static graph, never on pagination/truncation cap.)*
-   - Compute the **5 deterministic risk factors** (integer points, sum capped at `100`):
-     - `blast_radius` (max `35`): `min(20, direct_callers * 4) + min(15, round(total_affected * 1.5))` where `direct_callers` counts uncapped `a.confidence == "direct"` items in `affected_objs`.
-     - `test_coverage` (max `20`): `0` if `len(test_files) >= 2` else (`10` if `len(test_files) == 1` else `20`)
-     - `entry_exposure` (max `15`): `15` if any source definition has an entry decorator (`_has_entry_decorator` from `architecture.py`) or is referenced by an `api_contract` server endpoint; else `5` if affected files cross package boundaries (`_boundary_for_file`); else `0`.
-     - `hidden_contracts` (max `20`): `min(10, state_contracts * 5) + min(5, env_contracts * 2) + min(5, api_contracts * 5)` (matching contracts touching `filepath` / `source_definitions`).
-     - `static_uncertainty` (max `10`): `min(10, name_match_only_count * 2)` across `affected_objs` + matching `contracts`.
-   - Map `risk_score = min(100, sum(f["points"] for f in factors))` to `risk_level`:
-     - `>= 75` -> `"critical"`
-     - `>= 50` -> `"high"`
-     - `>= 25` -> `"medium"`
-     - `< 25` -> `"low"`
-   - Return canonicalized dict:
-     ```json
-     {
-       "affected": [...],
-       "factors": [
-         {"max_points": 35, "name": "blast_radius", "points": 16, "reason": "2 direct callers, 5 total affected symbols"},
-         {"max_points": 15, "name": "entry_exposure", "points": 5, "reason": "crosses package boundary"},
-         {"max_points": 20, "name": "hidden_contracts", "points": 5, "reason": "1 shared state contract"},
-         {"max_points": 10, "name": "static_uncertainty", "points": 0, "reason": "0 name-match-only candidates"},
-         {"max_points": 20, "name": "test_coverage", "points": 10, "reason": "1 affected test file found"}
-       ],
-       "hidden_contracts": [...],
-       "risk_level": "medium",
-       "risk_score": 36,
-       "source_definitions": [...],
-       "test_files": [...],
-       "total_affected": 5,
-       "total_contracts": 1,
-       "truncated": false
-     }
-     ```
+@dataclass(frozen=True)
+class StructuredTypeInfo:
+    """Metadata for a Python dataclass, TypedDict, or NamedTuple schema."""
 
----
+    type_symbol: str
+    kind: str  # "dataclass" | "typed_dict" | "named_tuple"
+    bases: tuple[str, ...]
+    fields: tuple[StructuredFieldInfo, ...]
+    frozen: bool
+    kw_only: bool
+    total: bool
 
-#### Step 6: Wire MCP Tools & Update Docs (`server.py`, `output-schema.md`, `limitations.md`, `SKILL.md`, `README.md`, `install_check.py`)
 
-1. **`src/blastradius/server.py`:**
-   - Add synchronous helpers `run_assess_change_risk(...)` and `run_get_hidden_contracts(...)` with `try ... except (ValueError, OSError)` structured error fallbacks:
-     - `run_assess_change_risk` error payload: `{"affected": [], "error": str(exc), "factors": [], "hidden_contracts": [], "risk_level": "low", "risk_score": 0, "source_definitions": [], "test_files": [], "total_affected": 0, "total_contracts": 0, "truncated": False}`.
-     - `run_get_hidden_contracts` error payload: `{"contracts": [], "error": str(exc), "scope": scope or "repo", "total_contracts": 0, "truncated": False}`.
-   - Merge `warnings` identically to `run_get_blast_radius`.
-   - Register `@mcp.tool(annotations=_READ_ONLY_TOOL)` async wrappers:
-     - `assess_change_risk(filepath: str, modified_lines: int | list[int] | str, repo_path: str | None = None, ctx: Context | None = None) -> dict[str, Any]`
-     - `get_hidden_contracts(filepath: str | None = None, scope: str = "repo", repo_path: str | None = None, ctx: Context | None = None) -> dict[str, Any]`
-2. **`references/output-schema.md`:** Document full JSON payload schemas for `assess_change_risk` and `get_hidden_contracts`.
-3. **`references/limitations.md` & `SKILL.md` & `README.md`:**
-   - State clearly that `assess_change_risk` and `get_hidden_contracts` use static AST/tree-sitter rules (constant env key strings, static module globals, literal route/fetch paths) — dynamic config loading (`os.environ[var]`, `ConfigParser`, runtime `fetch(baseUrl + path)`) is outside static visibility.
-   - Add tool entries under `## When to Use These Tools` in `SKILL.md` and `## MCP Tools` in `README.md`.
-4. **`scripts/install_check.py`:** Add `"assess_change_risk"` and `"get_hidden_contracts"` to `expected_tools` (line 94).
+@dataclass(frozen=True)
+class StructuredTypeUsage:
+    """Consumer usage classification for a structured data type."""
 
----
+    target_expr: str
+    usage_kind: str  # "instantiate" | "unpack_or_serialize" | "subclass" | "annotation_only"
+    enclosing_function: str
+    file: str
+    line: int
+    positional_arg_count: int = 0
+```
 
-#### Step 7: Tests & Verification (`tests/test_risk_and_contracts.py`)
+### 4.4 Extraction & AST Diff Rules (`structured_types.py` & `verify_checks.py`)
 
-Create `tests/test_risk_and_contracts.py` covering every edge case required by `AGENTS.md`:
-1. **Python hidden contracts:** `os.environ["SECRET"]` + `os.getenv("SECRET")` across two files -> `shared_env`; `global CACHE` / `CACHE[k] = v` inside function -> `shared_state`; `@app.get("/api/items")` + `requests.get("/api/items")` -> `api_contract`.
-2. **TypeScript/JS hidden contracts:** `process.env.API_KEY` + `import.meta.env.API_KEY`, top-level `const cache = new Map()` mutated via `cache.set(...)`, Express `router.post("/api/orders")` + `fetch("/api/orders")` -> `api_contract`.
-3. **Cache round-trip (`_CACHE_VERSION = 4`):** index twice in `tmp_path` (`_graph_cache.clear()` between calls), verify second run loads `env_refs`, `state_accesses`, `contract_endpoints` from `.blastradius/cache.json` identically.
-4. **Risk scoring invariants:**
-   - Untested high-fan-in endpoint scores `"high"` / `"critical"` (`risk_score >= 50`) while tested leaf helper scores `"low"` (`risk_score < 25`).
-   - `risk_score` and `factors` stay **identical** when `cap=1` (`truncated: True`) vs `cap=50`.
-   - `factors` sum equals `risk_score` (capped at `100`), every factor has `0 <= points <= max_points`.
-   - `name-match-only` matches remain in `affected` and add to `static_uncertainty` without being dropped.
-5. **Security & cross-platform parity:**
-   - Path containment (`filepath="../outside"`, `scope="../outside"`, symlink escape) returns structured `error` with `truncated: False`.
-   - CRLF vs LF and UTF-8 BOM files produce byte-identical JSON.
-   - MCP registration (`assess_change_risk`, `get_hidden_contracts` in `mcp._tool_manager.list_tools()`) and `_run_coro_sync` (no `asyncio.run` on Windows sandbox) emit zero `stdout`.
-6. **Final verification command sequence:**
-   - `pytest -q` (full suite passes with 0 failures)
-   - `ruff check --no-cache .` (`All checks passed!`)
-   - `mypy --cache-dir=$env:TEMP\mypy_cache src` (`0 issues`)
-   - `python evals/run_evals.py` (`>= 6/6` task evals, `14+14` trigger cases)
-   - `python scripts/install_check.py --stdio` (`Install check passed.`)
+1. **Dataclass / Attrs (`kind="dataclass"`):**
+   - Match decorators ending with `dataclass`, `attr.s`, `attrs.define`, `attrs.frozen`, `attrs.mutable`. Read class-level `frozen=` and `kw_only=` boolean keyword constants (or `frozen=True` for `attrs.frozen`).
+   - Also recognize inheritance from an in-repo dataclass class resolved later (keep `bases` tuple on `StructuredTypeInfo`).
+   - Inside class body: skip `ClassVar[...]` fields (`_expr_name` / subscript outer == `ClassVar` or `typing.ClassVar`); handle `_: KW_ONLY` sentinel (marks subsequent fields `kw_only=True`). For `field(...)` calls, `has_default` is `True` only when `default` or `default_factory` keyword is supplied; read `kw_only=True/False` keyword on `field(...)`. Note: plain `x: int = 5` has `has_default=True`, while bare `x: int` has `has_default=False`. `required = not has_default`.
+2. **`TypedDict` (`kind="typed_dict"`):**
+   - Match `ClassDef` with base `TypedDict` / `typing.TypedDict` / `typing_extensions.TypedDict`, reading class keyword `total=False` (default `total=True`), **plus** functional assignment form `UserDict = TypedDict("UserDict", {"id": int, ...}, total=...)`.
+   - Handle `NotRequired[T]` and `Required[T]` annotation wrappers:
+     - When `total=True`: `required = not is_not_required`
+     - When `total=False`: `required = is_required`
+     - Set `has_default = not required`.
+3. **`NamedTuple` (`kind="named_tuple"`):**
+   - Match `ClassDef` inheriting `NamedTuple` / `typing.NamedTuple`, plus `collections.namedtuple("Point", ["x", "y"])` / `typing.NamedTuple("Point", [...])`.
+   - `has_default = stmt.value is not None`, `required = not has_default`.
+4. **Consumer Usage Extraction (`StructuredTypeUsage`):**
+   - `instantiate`: `ClassName(...)` calls (count positional `len(call.args)`). Also typed `TypedDict` dict literals (`cfg: MyTypedDict = {...}`).
+   - `unpack_or_serialize`:
+     - Calls to `dataclasses.asdict`, `dataclasses.astuple`, `dataclasses.fields`, `dataclasses.replace`, `dataclasses.is_dataclass`, `asdict`, `astuple`, `fields`, `replace` whose argument identifier has inferred type `Cls` or references `Cls` directly -> link target `Cls`!
+     - `**` keyword unpacking into `Cls(**kwargs)` (`ast.keyword(arg=None, ...)`), or `TypedDict` dict spreading `{**typed_obj}` where variable annotation maps to `Cls`.
+     - Tuple unpacking `a, b = pt` where `pt` has type `NamedTuple` (`Cls`).
+     - Functions with an explicit `deserialize_*` / `serialize_*` pattern OR annotated return/arg using `**data` with `Cls(**...)` are already caught by `Call(Cls)`.
+   - `annotation_only`: recorded passively via existing `ImportInfo` and `TypeRef` (explicit tracking lets resolver emit `"structured_use"` ONLY for `"unpack_or_serialize"` / constructor / subclass sites!).
+5. **`verify_checks.py:_classify_ast_diff` & `reconcile_change_types`:**
+   - Extend `_BREAKING_AST_CHANGES` with `"dataclass_schema_breaking"`.
+   - Compare `pre.structured_types` vs `post.structured_types` (mirroring Pydantic checks right above line 215):
+     - Removed type -> `"symbol_deleted"`.
+     - Kind changed, `frozen` changed (`False <-> True`), `kw_only` changed at class level, or `total` changed -> `"dataclass_schema_breaking"`.
+     - Existing field removed, annotation changed, `kw_only` flipped `False -> True`, `required` flipped `False -> True` -> `"dataclass_schema_breaking"`.
+     - Required positional field order changed (`[f.name for f in m.fields if f.required and not f.kw_only]` mismatch) -> `"dataclass_schema_breaking"`.
+     - New field added:
+       - For `dataclass` / `typed_dict`: if `f_post.has_default` (or `not f_post.required`) -> additive candidate (`"dataclass_schema_additive"`), PROVIDED no earlier required positional field order shifted (`if positional non-defaulted fields changed` -> breaking; **note**: adding a new defaulted field *after* required fields or with `kw_only=True` keeps positional args valid!). If non-defaulted `required=True` field added -> `"dataclass_schema_breaking"`.
+       - For `named_tuple`: adding **any** field changes tuple arity and breaks `a, b = nt` unpacking -> `"dataclass_schema_breaking"`!
+   - In `reconcile_change_types` (`verify_checks.py:239`), align `"dataclass_schema_additive"` with `"pydantic_schema_additive"` (`change_type="schema_or_dto"` with `mutation_kind="additive_compatible"` matches cleanly with `mismatch = False`), and `"dataclass_schema_breaking"` triggers `needs_full_escalation = True` whenever queried narrowly (`additive_compatible` or `internal_body`).
+
+### 4.5 Exact Additive Filtering Protocol (`graph.py` & `blast.py`) — Zero Breaking Regression Guard
+
+**Non-negotiable invariant:** When `mutation_kind == "breaking_change"` or `change_type != "schema_or_dto"` (or when target symbol is **not** a `StructuredTypeInfo` or `PydanticModelInfo`), run the exact unchanged `v1.0.1` full `_TRAVERSAL_EDGE_TYPES` traversal up to `max_depth` (`6`, or `2` for `internal_body`).
+
+When **and only when** ALL three conditions hold:
+1. `change_type == "schema_or_dto"`
+2. `mutation_kind == "additive_compatible"`
+3. Every non-module target symbol in `source_defs` is a `StructuredTypeInfo(kind in ("dataclass", "typed_dict"))` or `PydanticModelInfo`:
+
+Apply **Additive Schema Pruning**:
+- Traverse reverse dependencies with `max_depth = 1` (direct affected consumers only—an additive optional defaulted field with unchanged types/attributes does not cascade to indirect callers of callers) and restrict traversed incoming edges to `{"call", "inheritance", "depends_inject", "api_contract", "structured_use"}` — **excluding** passive `"import"`, read-only `"type_ref"`, and unchanged-attribute `"pydantic_field"` edges!
+  - What stays **in** `affected`:
+    - Direct constructors (`FileFacts(...)` in `cache.py`, `indexer.py`, `ts_parser.py`, tests)
+    - Explicit serialization / `asdict` / `fields` / `replace` / `**` unpackers (`structured_use` edges)
+    - Subclasses (`inheritance` edges)
+    - Any fastAPI DI / API contract referencing the schema (`depends_inject`, `api_contract`)
+  - What is **pruned** from `affected`:
+    - Pure `from blastradius.indexer import FileFacts` / `if TYPE_CHECKING:` modules with zero instantiation/serialization (`edge_type == "import"` only)
+    - Read-only type annotations like `def build_graph(..., file_facts: dict[str, FileFacts])` (`edge_type == "type_ref"` only)
+    - Unchanged attribute readers on existing fields (`edge_type == "pydantic_field"` only, on `additive_compatible`)
+    - Indirect depth `>= 2` callers of consumers (e.g. callers of `deserialize_file_facts`)!
+- Also refine `test_files` discovery (`BlastGraph.find_test_files`): continue linking tests that import, instantiate, or patch `FileFacts` directly (`source_defs` references), rather than pulling unrelated transitive tests.
+
+### 4.6 PR 2 Tests & Commit `42bf481693` Benchmark Verification
+
+Write `tests/test_v11_dataclass_precision.py` covering at minimum:
+1. Mini hub-dataclass fixture modeled on `FileFacts`: `schema.py` defines `@dataclass class FileFacts` with required + defaulted fields; `serializer.py` calls `FileFacts(...)` and `asdict(...)`; `subclass.py` subclasses it; `viewer_a.py`, `viewer_b.py`, `viewer_c.py` only import `FileFacts` for `def render(f: FileFacts): return f.file` type annotations; `indirect_caller.py` calls `serializer.load()`.
+   - Assert `change_type="schema_or_dto", mutation_kind="additive_compatible"` returns `serializer.py` and `subclass.py` in `affected` (`<= 1` depth) and **excludes** `viewer_a/b/c.py` and `indirect_caller.py`!
+   - Assert `change_type="schema_or_dto", mutation_kind="breaking_change"` still returns `viewer_a/b/c.py` and `indirect_caller.py` (`100%` recall preservation).
+2. `TypedDict` (`total=True` + `NotRequired[str]` vs `total=False` + `Required[str]`) extraction, AST diff classification, and additive vs breaking reconciliation.
+3. `NamedTuple` extraction + verify adding any field classifies as `"dataclass_schema_breaking"`.
+4. `@dataclass(kw_only=True)`, `_: KW_ONLY` sentinel, `field(default_factory=list)`, and `frozen=False -> True` flip detection in `verify_edit_impact`.
+5. Replay check against commit `42bf481693`: verify AST diff on `42bf481693` classifies `FileFacts` as `"dataclass_schema_additive"` (or `ast_routed` `git_replay` run shows precision improvement from `0.2632` baseline on `42bf481693` without altering `fullstack_eval.json`).
+
+**PR 2 Exit Gate:** `pytest -q`, `mypy src/blastradius`, `ruff check src tests`, `python scripts/install_check.py --stdio`, `fullstack_eval.json` median `confirmed_f1 >= 0.9667`, `42bf481693` precision substantially higher than `0.2632` under AST routing / additive query, 6/6 CI matrix green.
 
 ---
 
-### v0.5 Detailed Implementation Blueprint: Pillar 3 — Post-Edit Verification & Calibration — CORE IMPLEMENTED (`0.5.0`)
+## 5. Sub-Plan 4C (PR 3): Next.js App Router Server Actions (`"use server"`)
 
-**Goal:** Close the edit feedback loop by comparing pre-edit BlastRadius predictions (`get_blast_radius` / `assess_change_risk`) against actual changed files/lines (`diff_text` or read-only `git diff`) and actual test outcomes (`pytest` / `vitest` / `jest` output), reporting precision/recall/missed-breakage diagnostics and calibrating future risk-factor weights from observed project history.
+**Goal:** Treat Next.js Server Actions as first-class RPC boundaries: extract module-level and inline `"use server"` actions plus UI/form/hook invocation sites, link them cleanly with `"server_action"` edges and `"rpc"` contracts, stop misreporting valid Client Component -> Server Action imports as `BoundaryViolation`s, and flag illegal mixes (`"use client"` + `"use server"`).
 
-**Hard Constraints (must hold across every file below):**
-1. **Zero new runtime dependencies:** Python stdlib (`re`, `json`, `shutil`, `subprocess`, `dataclasses`, `pathlib`) + existing dependencies only.
-2. **Never execute arbitrary test runners or `git` write commands:** `verify_edit_impact` NEVER runs `pytest`, `vitest`, `npm`, or any mutating `git` subcommand (`AGENTS.md` §3). It only parses caller-supplied `test_output` / `failed_tests` / `passed_tests` and either parses `diff_text` or runs read-only `git diff --unified=0 HEAD`.
-3. **Write only inside `<repo_root>/.blastradius/`:** persist calibration aggregates exclusively in `<repo_root>/.blastradius/calibration.json` via atomic temp-file + `os.replace` (`cache._atomic_write_text`), preserving `.blastradius/.gitignore` (`*`). On `OSError` / read-only filesystem, continue in memory and return a `warnings` entry without crashing.
-4. **Zero timestamps, host paths, or non-determinism:** `calibration.json` and every JSON response must omit timestamps, absolute paths, and OS-specific values; sort all lists and dict keys via `canonicalize_dict`, apply `DEFAULT_CAP = 50` after sorting, and always include `truncated: bool`.
-5. **Backward compatibility with `v0.1`–`v0.4`:** default `assess_change_risk(..., calibrated=False)` preserves exact `v0.4.0` weights (`[35, 20, 15, 20, 10]`); `v0.5` calibration activates only when `calibrated=True` AND `runs_count >= 5`.
-6. **Strict typing & lint:** `mypy` (`disallow_untyped_defs = true`), `ruff` (`line-length <= 99`), `stderr`-only logging (`stdout` untouched).
+### 5.1 Verified Root Cause in `v1.0.1`
 
----
+- In `src/blastradius/extractors/nextjs_react.py` (lines 78–102): top-level `"use server"` directive prologues set `is_server = True` identically to importing `_SERVER_ONLY_IMPORTS` (`"server-only"`, `"next/headers"`, `"fs"`, `"prisma"`, `"drizzle-orm"`, etc.).
+- In `src/blastradius/extractors/nextjs_resolver.py` (lines 200–224): `resolve_nextjs_react` runs BFS from every `is_client_component` file and flags **any** reachable file with `is_server_module == True` as a `BoundaryViolation`, falsely condemning `"use client"` -> `"use server"` action imports while missing `<form action={...}>` / `useActionState(...)` connections.
 
-#### Step 1: Bump Version & Add Calibration Store (`pyproject.toml`, `__init__.py`, `cache.py`)
+### 5.2 File-by-File Plan (PR 3)
 
-1. **`pyproject.toml` (line 7):** change `version = "0.4.0"` -> `version = "0.5.0"`.
-2. **`src/blastradius/__init__.py` (line 3):** change `__version__ = "0.4.0"` -> `__version__ = "0.5.0"`.
-3. **`src/blastradius/cache.py`:**
-   - Keep `_CACHE_VERSION = 4` for `cache.json` (`FileFacts` does not change in `v0.5.0`).
-   - Add calibration constants and deterministic default factory:
-     ```python
-     _CALIBRATION_FILE_NAME = "calibration.json"
-     _CALIBRATION_VERSION = 1
+| File | Action | Purpose & Size Budget |
+| :--- | :--- | :--- |
+| `src/blastradius/extractors/models.py` | Edit | Add `ServerActionDef`, `ServerActionRef`, `deserialize_server_action_def`, `deserialize_server_action_ref` (`< 450` lines total). |
+| `src/blastradius/extractors/nextjs_server_actions.py` | Create | Pure Tree-sitter extractor for `"use server"` directives, exported/inline action definitions, form/hook/call invocation sites, + `resolve_server_actions(...)` helper (`< 400` lines). |
+| `src/blastradius/extractors/nextjs_react.py` | Edit | Separate `has_use_server` from `is_server_module`; delegate Server Action def/ref extraction to `nextjs_server_actions.py` (`< 350` lines). |
+| `src/blastradius/extractors/nextjs_resolver.py` | Edit | Call `resolve_server_actions(...)` to emit `"server_action"` edges & RPC `ContractEndpoint`s; fix boundary BFS to stop cleanly at legal `has_use_server` modules while flagging illegal `"use client"` + `"use server"` mixes (`< 400` lines). |
+| `src/blastradius/indexer.py` | Edit | Add `has_use_server: bool = False`, `server_action_defs: list[ServerActionDef]`, `server_action_refs: list[ServerActionRef]` to `FileFacts`. |
+| `src/blastradius/ts_parser.py` | Edit | Populate `has_use_server`, `server_action_defs`, `server_action_refs` from `NextJsExtraction`. |
+| `src/blastradius/cache.py` | Edit | Bump `_CACHE_VERSION = 9`; serialize/deserialize new Server Action fields cleanly. |
+| `src/blastradius/graph.py` | Edit | Add `"server_action"` to `_TRAVERSAL_EDGE_TYPES` and to function `allowed_types` inside `BlastGraph.get_callers`. |
+| `references/output-schema.md` | Edit | Document `"server_action"` RPC edge/contract support and refined `boundary_violations` semantics. |
+| `tests/test_v11_server_actions.py` | Create | Comprehensive unit + App Router fixture tests for module actions, inline actions, form/hook bindings, boundary accuracy, and cache parity. |
 
-     FACTOR_NAMES: tuple[str, ...] = (
-         "blast_radius",
-         "entry_exposure",
-         "hidden_contracts",
-         "static_uncertainty",
-         "test_coverage",
-     )
+### 5.3 Exact Data Contracts (`src/blastradius/extractors/models.py`)
 
+```python
+@dataclass(frozen=True)
+class ServerActionDef:
+    """A Next.js 'use server' module export or inline Server Action definition."""
 
-     def default_calibration_data() -> dict[str, Any]:
-         """Return empty timestamp-free calibration store."""
-         return {
-             "_version": _CALIBRATION_VERSION,
-             "confidence_stats": {
-                 "direct": {"confirmed_hits": 0, "predicted_count": 0},
-                 "name-match-only": {"confirmed_hits": 0, "predicted_count": 0},
-                 "via-import": {"confirmed_hits": 0, "predicted_count": 0},
-             },
-             "factor_stats": {
-                 name: {"runs_with_breakage": 0, "triggered_runs": 0}
-                 for name in FACTOR_NAMES
-             },
-             "runs_count": 0,
-         }
-     ```
-   - Add `load_calibration(repo_root: Path) -> tuple[dict[str, Any], list[str]]`:
-     - Reads `<repo_root>/.blastradius/calibration.json` with `utf-8`.
-     - If missing: returns `(default_calibration_data(), [])`.
-     - If JSON is malformed, non-dict, or `_version != _CALIBRATION_VERSION`, logs to `sys.stderr`, returns `(default_calibration_data(), [warning_msg])`.
-     - Validates/normalizes missing keys in `factor_stats` / `confidence_stats` using `default_calibration_data()`.
-   - Add `save_calibration(repo_root: Path, data: dict[str, Any]) -> bool`:
-     - Reuses the exact `.blastradius/` directory + `.gitignore` (`*`) creation pattern and `_atomic_write_text(cal_path, json.dumps(data, indent=2, sort_keys=True) + "\n")` from `save_cache`.
-     - Returns `True` on success, `False` (printing a warning to `sys.stderr`) on `OSError`.
-     - Factor the shared directory + `.gitignore` preparation into a small helper `_ensure_cache_dir(repo_root: Path) -> Path` so `save_cache` and `save_calibration` do not duplicate logic (`AGENTS.md` §1).
-
----
-
-#### Step 2: Implement `src/blastradius/verify.py`
-
-Create `src/blastradius/verify.py` with clean single-purpose helpers and dataclasses:
-
-1. **Dataclasses:**
-   ```python
-   @dataclass(frozen=True)
-   class DiffHunk:
-       """Parsed modified/added line locations for a single repository file."""
-
-       file: str
-       lines: list[int]
-       is_deleted: bool = False
+    action_name: str
+    symbol: str
+    kind: str  # "module_action" | "inline_action"
+    is_exported: bool
+    is_default: bool
+    is_async: bool
+    file: str
+    line: int
 
 
-   @dataclass(frozen=True)
-   class TestOutcomeSummary:
-       """Parsed test pass/fail results grouped by file and full test ID."""
+@dataclass(frozen=True)
+class ServerActionRef:
+    """A call, form action, button formAction, or React hook binding to a Server Action."""
 
-       runner: str  # "pytest" | "vitest_or_jest" | "mixed" | "explicit" | "unknown"
-       passed_files: list[str]
-       failed_files: list[str]
-       passed_tests: list[str]
-       failed_tests: list[str]
-       warnings: list[str]
-   ```
+    action_expr: str
+    trigger_kind: str  # "direct_call" | "form_action" | "button_form_action" | "use_action_state" | "use_form_state"
+    enclosing_function: str
+    file: str
+    line: int
+    snippet: str = ""
+```
 
-2. **Unified Diff Parsing & Read-Only Git Diff (`parse_unified_diff`, `collect_git_diff`):**
-   - Regexes:
-     - `_DIFF_PLUS_RE = re.compile(r"^\+\+\+\s+(?:b/)?(?P<path>.+)$")`
-     - `_DIFF_HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(?P<start>\d+)(?:,(?P<count>\d+))?\s+@@")`
-   - `parse_unified_diff(diff_text: str, repo_root: Path) -> tuple[list[DiffHunk], list[str]]`:
-     - Normalize `\r\n` / `\r` -> `\n`.
-     - Track `current_file: str | None = None`; skip `/dev/null` (mark deleted if `--- a/...` preceded `+++ /dev/null`—actually record deletion on `--- a/...` when `+++ /dev/null` appears so deleted files are not silently lost, or validate containment!).
-     - When `+++ b/<raw>` appears: validate path via `resolve_contained_path(raw.strip(), repo_root)` (from `blastradius.blast`) and store POSIX relative path `resolved.relative_to(repo_root.resolve()).as_posix()`. On `ValueError`/`OSError`, set `current_file = None` and append `"skipping diff path outside repo_root: ..."` warning (no host path).
-     - On `@@ ... +start[,count] @@` while `current_file` is active:
-       - If `count == 0` (pure deletion): append `max(1, start)` so `find_definitions_at_lines` maps the enclosing function around that line.
-       - Else (`count >= 1`): append `list(range(start, start + count))` (capped per hunk only if absurdly huge? No, keep exact lines; sorting/deduping per file).
-     - Aggregate lines per file into sorted `list[DiffHunk]`.
-   - `collect_git_diff(repo_root: Path) -> tuple[str, list[str]]`:
-     - Find `git_bin = shutil.which("git")`; if `None`, return `("", ["git executable not found; provide diff_text explicitly"])`.
-     - Run `subprocess.run([git_bin, "-C", str(repo_root), "diff", "--unified=0", "HEAD"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False)`.
-     - If `returncode != 0` (e.g., unborn `HEAD` or not a git repository), fall back once to `git diff --unified=0` (`--cached` + working tree); if still non-zero, return `("", [f"git diff unavailable (exit {proc.returncode}); provide diff_text explicitly"])`.
+Add `deserialize_server_action_def` and `deserialize_server_action_ref` to `models.py`. On `FileFacts` (and `NextJsExtraction`), add `has_use_server: bool = False` distinctly from `is_server_module: bool = False`.
 
-3. **Test Output Parser (`parse_test_output`):**
-   - Regexes for **pytest**:
-     - `_PYTEST_STATUS_RE = re.compile(r"^(?P<status>PASSED|FAILED|ERROR)\s+(?P<nodeid>[^\s:]+\.py(?:::[^\s]+)*)")`
-     - `_PYTEST_FAIL_SHORT_RE = re.compile(r"^FAILED\s+(?P<nodeid>[^\s:]+\.py(?:::[^\s]+)*)")`
-     - `_PYTEST_COLLECT_ERR_RE = re.compile(r"^ERROR\s+(?:collecting\s+)?(?P<path>[^\s:]+\.py)")`
-   - Regexes for **vitest / jest**:
-     - `_JS_TEST_STATUS_RE = re.compile(r"^\s*(?P<status>PASS|FAIL|✓|×)\s+(?P<path>[^\s]+\.(?:[cm]?[jt]sx?))(?:\s|$)")`
-   - Normalize any matched raw file path through `resolve_contained_path(raw_path, repo_root)` -> POSIX relative path; ignore uncontained paths with warning.
-   - Also merge optional explicit `failed_tests: list[str] | None` and `passed_tests: list[str] | None` inputs (accepting either `"tests/test_a.py"` or `"tests/test_a.py::test_fn"` — extracting file prefix before `::` and normalizing through `resolve_contained_path`).
-   - Return sorted, deduplicated `TestOutcomeSummary`.
+### 5.4 Server Action Extraction & Resolution Rules (`nextjs_server_actions.py`)
 
-4. **Calibration Math (`compute_calibration_weights`, `update_calibration_store`):**
-   - Constants:
-     ```python
-     DEFAULT_FACTOR_MAX_POINTS: dict[str, int] = {
-         "blast_radius": 35,
-         "entry_exposure": 15,
-         "hidden_contracts": 20,
-         "static_uncertainty": 10,
-         "test_coverage": 20,
-     }
-     MIN_CALIBRATION_RUNS = 5
-     ```
-   - `compute_calibration_weights(cal_data: dict[str, Any]) -> tuple[dict[str, int], bool]`:
-     - Reads `runs_count = int(cal_data.get("runs_count", 0))`.
-     - If `runs_count < MIN_CALIBRATION_RUNS`: returns `(dict(DEFAULT_FACTOR_MAX_POINTS), False)`.
-     - Otherwise, for each factor in `FACTOR_NAMES`:
-       - `trig = int(factor_stats[name]["triggered_runs"])`
-       - `brk = int(factor_stats[name]["runs_with_breakage"])`
-       - If `trig == 0`: `multiplier = 1.0`; else `rate = brk / trig`, `multiplier = min(1.5, max(0.5, 0.75 + 0.75 * rate))`.
-       - `raw_weight = DEFAULT_FACTOR_MAX_POINTS[name] * multiplier`.
-     - Normalize `raw_weight` entries to integer weights summing to **exact `100`** using largest-remainder apportionment (`floor(raw * 100 / total)` then distribute `100 - sum` one point at a time sorted by `(-remainder, factor_name)` for 100% deterministic tie-breaking). Clamp each factor minimum to `1`.
-     - Return `(normalized_weights, True)`.
-   - `update_calibration_store(cal_data: dict[str, Any], risk_result: dict[str, Any], hit_files: set[str], failed_test_files: set[str], all_affected: list[AffectedInfo]) -> dict[str, Any]`:
-     - Increments `runs_count += 1`.
-     - `had_breakage = len(failed_test_files) > 0`
-     - For each factor dict in `risk_result["factors"]`:
-       - If `int(factor["points"]) > 0`: increment `triggered_runs += 1`, and if `had_breakage` increment `runs_with_breakage += 1`.
-     - For each `AffectedInfo` in `all_affected`:
-       - Increment `confidence_stats[conf]["predicted_count"] += 1`.
-       - If `a.file in hit_files` or `a.file in failed_test_files`: increment `confidence_stats[conf]["confirmed_hits"] += 1`.
-     - Return updated `cal_data`.
+1. **Module-Level `"use server"` Actions (`kind="module_action"`):**
+   - Scan leading top-level statements (`expression_statement > string`) skipping comments until the first non-directive statement. Set `has_use_server = True` when `"use server"` (or `'use server'`) is present; do **not** fold that directive into `is_server_module` (keep `is_server_module = True` for modules importing `_SERVER_ONLY_IMPORTS`).
+   - Inside a `has_use_server` file, record all top-level exported functions (`export async function createOrder(...)`, `export default async function ...`, `export const createOrder = async (...) => { ... }`, `export { createOrderImpl as createOrder }`) as `ServerActionDef` with exact `symbol = f"{mod_prefix}.{export_name}"` (matching the `Definition.qualified_name` produced by `ts_parser.py` so reverse BFS hits the real node!). Track `is_default=True` for `export default`.
+2. **Inline `"use server"` Actions (`kind="inline_action"`):**
+   - Walk every `function_declaration`, `arrow_function`, and `function_expression` body. Check if the first non-comment child statement inside its `statement_block` is `expression_statement > string == "use server"`.
+   - Record `ServerActionDef(action_name=name, symbol=qname, kind="inline_action", ...)`.
+3. **Action Consumer Sites (`ServerActionRef`):**
+   - `<form action={fn}>`: `jsx_opening_element` / `jsx_self_closing_element` with lowercase tag name `"form"` and `jsx_attribute` `"action"` whose `jsx_expression` evaluates to identifier/member `fn` (`_callee`). Record `trigger_kind="form_action"`.
+   - `<button formAction={fn}>` / `<input formAction={fn}>`: `jsx_attribute` `"formAction"` with identifier/member expression `fn`. Record `trigger_kind="button_form_action"`.
+   - React hook bindings (`useActionState(fn, init)` / `useFormState(fn, init)`): record arg0 as `trigger_kind="use_action_state"` or `"use_form_state"`. **Crucial Alias Rule:** if bound via `const [state, formAction, isPending] = useActionState(createOrder, initialState)`, record `formAction -> createOrder` in the function scope's local alias map so `<form action={formAction}>` also resolves directly to `createOrder`!
+   - Direct call & transition invocation: if `await createOrder(...)` or `startTransition(() => createOrder(...))` invokes an expression referencing a known Server Action (or candidate imported symbol resolved in `resolve_server_actions`!), emit/resolve `ServerActionRef(..., trigger_kind="direct_call")`. (Resolve candidate `facts.calls` + explicit `ServerActionRef`s in `resolve_server_actions` so `await createOrder(data)` gets upgraded cleanly to `"server_action"` alongside `<form action={createOrder}>`!).
+4. **Cross-File Resolution & RPC Contracts (`resolve_server_actions`):**
+   - Resolve `ref.action_expr` in order:
+     1. Same-file inline/module `ServerActionDef` by `action_name` (supports inline Server Actions inside Server Components).
+     2. Cross-file via `resolve_symbol(ref.action_expr, posix_file)` + fallback `import_map` check for `default` imports (`import submitOrder from "./actions"` -> matches `ServerActionDef(file=tgt_file, is_default=True)`).
+     3. Strictly verify the target `(tgt_qn, tgt_file)` belongs to the `ServerActionDef` registry before emitting `"server_action"` (never emit `"server_action"` for normal helper functions or ordinary React components).
+   - For each verified consumer `ref` -> `action_def`:
+     - Emit `ResolvedEdge(source_file=posix_file, source_name=caller_qn, source_line=ref.line, target_file=action_def.file, target_name=action_def.symbol, edge_type="server_action", confidence=conf, snippet=ref.snippet)`.
+     - When `posix_file != action_def.file`, also emit paired `"rpc"` `ContractEndpoint`s (`path=f"server_action://{action_def.file}#{action_def.action_name}"`, `method="RPC"`) in `extra_client_endpoints` / `resolved_routes` so cross-boundary Server Actions appear in `get_blast_radius(...).contracts` and `risk.py` (`api_contract` RPC endpoint exposure)!
+5. **Refined Boundary Violation Semantics (`nextjs_resolver.py:200-224`):**
+   - Check every `ts_import_graph` traversal from `facts.is_client_component`:
+     - If `nxt_facts.has_use_server` and not `nxt_facts.is_client_component`: **valid Server Action import!** Do **not** append `BoundaryViolation` and do **not** traverse further into `nxt`'s server-only imports (`prisma`, `next/headers`, `fs`, etc.).
+     - If `nxt_facts.is_server_module` and not `nxt_facts.has_use_server`: **illegal client->server import!** Emit `BoundaryViolation(client_file=posix_file, server_file=nxt, import_chain=nxt_chain, severity="high", reason="Client component imports server-only module")`.
+   - Also check single-file directive conflicts:
+     - If `facts.is_client_component` AND (`facts.has_use_server` OR `any(d.kind == "inline_action" for d in facts.server_action_defs)`): emit `BoundaryViolation(client_file=posix_file, server_file=posix_file, import_chain=(posix_file,), severity="high", reason="Client component cannot contain top-level or inline 'use server' directives")`.
 
-5. **Main Verifier & Status Functions (`verify_edit_impact_result`, `get_calibration_status_result`):**
-   - `verify_edit_impact_result(graph: BlastGraph, repo_root: Path, filepath: str | None = None, modified_lines: int | list[int] | str | None = None, diff_text: str | None = None, test_output: str = "", failed_tests: list[str] | None = None, passed_tests: list[str] | None = None, record_calibration: bool = False, cap: int = DEFAULT_CAP) -> dict[str, Any]`:
-     - Validate `cap >= 1`.
-     - Parse `diff_text` if provided (else `collect_git_diff(repo_root)` -> `parse_unified_diff`).
-     - Determine target `(target_file, target_lines)`:
-       - If `filepath` is given: normalize via `normalize_rel_filepath(filepath, repo_root)`; use `parse_modified_lines(modified_lines)` if given, else look up `diff_hunks` for `target_file` (or fall back to `1` with a warning if neither `modified_lines` nor diff hunk exists for `target_file`).
-       - If `filepath` is `None`: require at least one non-test hunk in `diff_hunks` (or first hunk if only tests changed); use the first target file + its modified lines, and treat other changed files as actual downstream edits! (Better yet: if multiple non-test files changed in the diff and `filepath` is `None`, evaluate the primary/first edited file in `diff_hunks` OR union predictions across all edited source files? **Clear, simple rule:** iterate each `(h.file, h.lines)` for all non-test hunks in `diff_hunks` if `filepath is None` and merge predicted `affected_objs`, `test_files`, and `factors`, OR pick each hunk file in sorted order. Merging `affected_objs` and `test_files` across all source hunks when `filepath is None` makes zero arbitrary guesses and directly compares "everything changed in this diff" against "everything predicted downstream"!)
-     - Compute predicted `affected_objs` and `test_files` using `_compute_blast_radius_full(...)` from `blastradius.blast` (and `assess_change_risk_result` when a single `(target_file, target_lines)` is targeted, or on the primary target).
-     - Compare predictions against `actual_changed_files` (`{h.file for h in diff_hunks} - target_files`) and `actual_failed_files` (`set(test_summary.failed_files)`):
-       - `predicted_affected_files = {a.file for a in affected_objs if not is_test_file(a.file)} - target_files`
-       - `hit_files = sorted(predicted_affected_files & actual_changed_files)`
-       - `missed_files = sorted(actual_changed_files - predicted_affected_files)`
-       - `unmodified_predicted_files = sorted(predicted_affected_files - actual_changed_files)`
-       - `predicted_test_file_set = {tf.file for tf in test_files}`
-       - `predicted_test_hits = sorted(predicted_test_file_set & actual_failed_files)`
-       - `missed_test_files = sorted(actual_failed_files - predicted_test_file_set)`
-       - `passed_predicted_tests = sorted(predicted_test_file_set & set(test_summary.passed_files))`
-     - Compute ratios cleanly (handling zero denominators -> `1.0` when both actual and predicted are empty? No: `None` or `0.0`—use `round(..., 4)` or `None` when denominator is `0` so metrics are never misleading! Specifically: `file_recall = round(len(hit_files) / len(actual_changed_files), 4) if actual_changed_files else None`, `file_precision = round(len(hit_files) / len(predicted_affected_files), 4) if predicted_affected_files else None`, `test_recall = round(len(predicted_test_hits) / len(actual_failed_files), 4) if actual_failed_files else None`).
-     - Annotate missed items (`missed_diagnostics`):
-       - For each file in `missed_files` or `missed_test_files`, classify `"reason": "not_statically_visible"` (if absent from uncapped static prediction) and include `"file"` and `"kind"` (`"source_file"` or `"test_file"`).
-     - If `record_calibration=True`: load `calibration.json`, update via `update_calibration_store(...)`, save atomically via `save_calibration(repo_root, cal_data)` (appending warning on write failure).
-     - Return deterministic dict capped at `cap` with `truncated: bool` and any merged `warnings`.
-   - `get_calibration_status_result(repo_root: Path) -> dict[str, Any]`:
-     - Calls `load_calibration(repo_root)` and `compute_calibration_weights(cal_data)`.
-     - Computes `observed_breakage_rate` per factor and `hit_rate` per confidence tier.
-     - Returns `{"active": active, "calibrated_weights": ..., "confidence_stats": ..., "default_weights": ..., "factor_stats": ..., "min_runs_required": MIN_CALIBRATION_RUNS, "runs_count": ..., "truncated": False}` (+ `warnings` if any).
+### 5.5 PR 3 Tests (`tests/test_v11_server_actions.py`) & Exit Gate
+
+Write `tests/test_v11_server_actions.py` covering at minimum:
+1. Top-level `"use server"` file (`actions.ts`) exporting async `createOrder`, default action, and arrow const action + internally importing `@prisma/client` / `next/headers`: imported by `"use client"` form component using `<form action={createOrder}>`, `<button formAction={...}>`, `useActionState(createOrder, ...)`, alias `<form action={formAction}>`, and `await createOrder(...)`.
+   - Assert **zero** false `BoundaryViolation`s.
+   - Assert `get_blast_radius("app/actions.ts", ...)` returns the Client Component with `confidence="direct"`, `edge_type="server_action"`, and `contracts` surfaces the RPC contract.
+   - Assert `get_symbol_context("createOrder")` lists the UI form and hook callers.
+2. Inline `"use server"` inside Server Component `page.tsx` with `<form action={submitInline}>`: resolves within file (`edge_type="server_action"`), **not** flagged as boundary violation.
+3. Regression negative boundary tests:
+   - `"use client"` importing `lib/db.ts` (imports `server-only` or `@prisma/client` without `"use server"`) **still** emits high-severity `BoundaryViolation`.
+   - `"use client"` file containing inline `"use server"` (or both directives) emits `BoundaryViolation`.
+4. Combined 4A + 4C integration test: editing `schema.prisma` (`model Order`) traverses `"db_contract"` -> `"use server"` action `createOrder` -> `"server_action"` -> Client Component form cleanly across 2 hops!
+5. Cache round-trip test verifying `_CACHE_VERSION = 9` and cross-platform CRLF/BOM parity.
+
+**PR 3 Exit Gate:** `pytest -q`, `mypy src/blastradius`, `ruff check src tests`, `python scripts/install_check.py --stdio`, `evals`, `fullstack_eval.json` median `confirmed_f1 >= 0.9667`, 6/6 CI matrix green.
 
 ---
 
-#### Step 3: Wire Optional Calibrated Weights into `src/blastradius/risk.py`
+## 6. Critical Trapdoors & Verification Checklist
 
-1. Update `assess_change_risk_result` signature:
-   ```python
-   def assess_change_risk_result(
-       file_path: str,
-       modified_lines: int | list[int] | str,
-       graph: BlastGraph,
-       cap: int = DEFAULT_CAP,
-       repo_root: Path | None = None,
-       calibrated: bool = False,
-   ) -> dict[str, Any]:
-   ```
-2. Default behavior (`calibrated=False`): **unchanged** from `v0.4.0` (exact same scores, factors, and schema; also set `"calibrated": False`).
-3. When `calibrated=True`:
-   - If `repo_root is None`: emit warning `"cannot load calibration without repo_root; using default weights"` and keep defaults.
-   - Else load `(cal_data, cal_warnings) = load_calibration(repo_root)` and `(weights, active) = compute_calibration_weights(cal_data)`.
-   - If `not active`: keep defaults, set `"calibrated": False`, append warning `f"calibration inactive: need at least {MIN_CALIBRATION_RUNS} verified runs (found {cal_data['runs_count']})"`.
-   - If `active`: scale each factor's `points` proportionally to `weights[name]` (`min(weights[name], round(default_pts * weights[name] / DEFAULT_FACTOR_MAX_POINTS[name]))`), set `max_points = weights[name]`, recompute `risk_score = min(100, sum(...))` and `risk_level`, and set `"calibrated": True`.
-4. Ensure `warnings` (if non-empty) are included cleanly in the returned dict and merged in `server.py`.
+| Trapdoor | Concrete Failure Mode | Built-In Safeguard in This Plan |
+| :--- | :--- | :--- |
+| `.prisma` routed into Python AST | `parse_file` falls through `language != "typescript"` to `parse_python_source`, failing with `parse_error_stale`. | Route `"prisma"` explicitly in `language_for_file`, `module_path_for_file`, and `parse_file` (`indexer.py`) to `parse_prisma_schema`. |
+| Unindexed `model User` spans | `find_definitions_at_lines("prisma/schema.prisma", line)` returns only module node instead of `model User`. | `parse_prisma_schema` emits `Definition(kind="db_model", line_start, line_end)` for every `model` block. |
+| Prisma `@@map` vs delegate mismatch | TS runs `prisma.user.findMany`, SQL/Python queries table `"users"`. | Link both Prisma delegate (`user`) and SQL table (`@@map("users")`) to one canonical `TABLE:users` contract hub in `db_resolver.py`. |
+| Symmetric `query <-> query` DB fan-out | Editing one `SELECT * FROM users` endpoint flags every other unrelated `SELECT` endpoint. | Consumers point *into* `TABLE:<name>`; only schema defs and migrations have transparent `db_contract_slot` outgoing links to `BlastGraph` targets. |
+| Raw SQL string false positives | Docstrings or log text `"select item from list"` parsed as SQL query. | Only inspect arguments to explicit SQL execution sinks (`text`, `execute`, `fetch*`, `sql\`...\``, `$queryRaw*`, `query`, `raw`). |
+| Destructuring `NamedTuple` | Treating field addition on `NamedTuple` as `additive_compatible` breaks tuple unpacking `a, b = nt`. | Classify any `NamedTuple` field addition/change as `"dataclass_schema_breaking"` in `_classify_ast_diff`. |
+| Breaking schema regression | Filtering `import`/`type_ref` unconditionally hurts Pydantic/dataclass `breaking_change` recall. | Only filter passive `import`/`type_ref` + cap depth `<= 1` when `change_type == "schema_or_dto"` AND `mutation_kind == "additive_compatible"` on `StructuredTypeInfo`/`PydanticModelInfo`. |
+| Virtual hub / slot leak | Returning `"TABLE:users"` or `"dataclass#..."` inside `affected` list. | Exclude `"db_table_slot"` nodes alongside `"module"`, `"jsx_prop_slot"`, `"pydantic_field_slot"` inside `BlastGraph.get_reverse_dependencies`. |
+| `"use server"` mixed with `server-only` | `is_server_module = True` on `"use server"` causes false `BoundaryViolation`s in `nextjs_resolver.py`. | Separate `has_use_server` from `is_server_module`; stop client BFS cleanly at valid `has_use_server` modules while preserving `server-only` / `prisma` violation checks. |
+| Stale cache across PRs | Old `cache.json` missing new `FileFacts` fields causes `KeyError` / missed edges. | Monotonic `_CACHE_VERSION` bump in every PR (`6 -> 7 -> 8 -> 9`) plus matching `models.py` deserializers. |
 
 ---
 
-#### Step 4: Register MCP Tools in `src/blastradius/server.py`
+## 7. Stage 4 Definition of Done & `v1.1.0` Release Checklist
 
-1. Define `_CALIBRATION_WRITE_TOOL` alongside `_READ_ONLY_TOOL` (lines 51–62):
-   - Same `ToolAnnotations.model_validate` pattern with `"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False` (used only when `verify_edit_impact` can persist `.blastradius/calibration.json`).
-2. Add synchronous helpers `run_verify_edit_impact(...)` and `run_get_calibration_status(...)` with `try ... except (ValueError, OSError)` structured error fallbacks:
-   - `run_verify_edit_impact` error payload:
-     ```python
-     {
-         "actual_changed_files": [],
-         "actual_failed_files": [],
-         "calibration_recorded": False,
-         "error": str(exc),
-         "file_precision": None,
-         "file_recall": None,
-         "hit_files": [],
-         "missed_diagnostics": [],
-         "missed_files": [],
-         "missed_test_files": [],
-         "passed_predicted_tests": [],
-         "predicted_test_hits": [],
-         "target_files": [],
-         "test_recall": None,
-         "truncated": False,
-         "unmodified_predicted_files": [],
-     }
-     ```
-   - `run_get_calibration_status` error payload:
-     ```python
-     {
-         "active": False,
-         "calibrated_weights": {},
-         "confidence_stats": {},
-         "default_weights": {},
-         "error": str(exc),
-         "factor_stats": {},
-         "min_runs_required": 5,
-         "runs_count": 0,
-         "truncated": False,
-     }
-     ```
-3. Register `@mcp.tool`:
-   - `@mcp.tool(annotations=_CALIBRATION_WRITE_TOOL)` `async def verify_edit_impact(...)`
-   - `@mcp.tool(annotations=_READ_ONLY_TOOL)` `async def get_calibration_status(repo_path: str | None = None, ctx: Context | None = None)`
-   - Update `assess_change_risk` wrapper to accept optional `calibrated: bool = False` (default `False`).
+Stage 4 is complete and ready to release as `v1.1.0` only when **every** gate below passes on `main`:
 
----
-
-#### Step 5: Update Docs & Install Check (`output-schema.md`, `limitations.md`, `SKILL.md`, `README.md`, `install_check.py`)
-
-1. **`references/output-schema.md`:** Document full JSON schemas for `verify_edit_impact`, `get_calibration_status`, and the `"calibrated": bool` field on `assess_change_risk`.
-2. **`references/limitations.md`:** Note that `verify_edit_impact` parses unified diffs and `pytest`/`vitest`/`jest` text outputs statically without executing arbitrary tests, and that missed breakages caused by runtime dispatch or external state are flagged as `not_statically_visible` rather than inferred dynamically.
-3. **`SKILL.md`:** Add item 7 under `## When to Use These Tools` for post-edit verification (`verify_edit_impact`) and calibration inspection (`get_calibration_status`), keeping the YAML frontmatter `description` concise.
-4. **`README.md`:** Document `verify_edit_impact` and `get_calibration_status` under `## MCP Tools`.
-5. **`scripts/install_check.py`:** Add `"verify_edit_impact"` and `"get_calibration_status"` to `expected_tools` (line 94).
-
----
-
-#### Step 6: Tests & Verification (`tests/test_verify_and_calibration.py`)
-
-Create `tests/test_verify_and_calibration.py` covering every requirement and edge case:
-1. **Unified diff parser & security containment:**
-   - Parses added, modified, and deletion-only (`+start,0`) hunks across CRLF and LF diffs.
-   - Rejects diff paths escaping `repo_root` (`+++ b/../../outside.py`) with a warning and zero host path leakage.
-2. **Read-only `git diff` integration:**
-   - Initialize a temporary git repo in `tmp_path`, commit baseline, edit two files, verify `verify_edit_impact` picks up the working-tree `git diff` cleanly without running any `git` write commands; also verify graceful warning on a non-git folder without `diff_text`.
-3. **Test output parsing (`pytest` & `vitest`/`jest`):**
-   - `FAILED tests/test_auth.py::test_login`, `PASSED ...`, and `FAIL src/App.test.tsx` / `PASS src/Util.test.ts` resolve cleanly and detect both predicted hits and missed dynamic failures (`missed_test_files`, `test_recall`).
-4. **Precision / recall & missed-breakage diagnostics:**
-   - Verify exact `hit_files`, `missed_files`, `unmodified_predicted_files`, `file_recall`, `file_precision`, `test_recall`, and `"not_statically_visible"` reasons in `missed_diagnostics`.
-5. **Calibration storage & weight normalization:**
-   - Verify `<repo_root>/.blastradius/calibration.json` contains `_version == 1`, zero timestamps, and `.blastradius/.gitignore` (`*`).
-   - Verify `runs_count < 5` keeps default weights (`active: False`) and `assess_change_risk(..., calibrated=True)` emits the inactive warning while preserving default scores.
-   - Record 5+ verifications with breakage signals -> verify `active: True`, `sum(calibrated_weights.values()) == 100`, every weight stays inside `[0.5x, 1.5x]` of default, `assess_change_risk(..., calibrated=True)` reflects adjusted weights while `calibrated=False` preserves `v0.4.0` scores.
-   - Verify atomic write failure / read-only mock falls back cleanly with a warning.
-6. **Determinism, truncation (`cap`), zero `stdout`, & MCP wiring:**
-   - Byte-identical JSON on repeated calls, `truncated: True` when `cap=1` on multiple hit/missed items, structured error on invalid `filepath`/`cap=0`, zero `stdout` via `_run_coro_sync` (`no asyncio.run`), and tool registration check.
-7. **Final verification command sequence:**
-   - `pytest -q`
-   - `ruff check --no-cache .`
-   - `mypy --cache-dir=$env:TEMP\mypy_cache src`
-   - `python evals/run_evals.py`
-   - `python scripts/install_check.py --stdio`
-
----
-
-### Post-v0.5 Milestone (High-Level Gate)
-
-- **v0.5+ Evaluation & Benchmarks:** extend `benchmarks/run.py` to log real precision/recall across multi-file edit sessions on pinned repos and publish observed calibration deltas in `benchmarks/results/` before making any accuracy claims in `README.md`.
-
----
-
-## 10. Risks
-
-- **Precision problems inflate results.** Too many false callers can make agents do more work. *Mitigation:* confidence tags, confidence-first sorting before truncation, and benchmarks tracking false positives.
-- **Overclaiming.** Users will hit dynamic dispatch, pytest fixtures, or source-mapped frontend code static analysis cannot see. *Mitigation:* prominent completeness statement in `SKILL.md` and top of `README.md`.
-- **Scope creep.** Architecture views, risk scoring, and TS work before releasing and testing `v0.1.0` delay real feedback. *Mitigation:* `AGENTS.md` forbids unscheduled feature code; `v0.2` remains gated on Phase 5–6 completion.
-- **Platform/filesystem divergence.** Symlinks, `git` availability, CRLF endings, and path separators vary across Windows/macOS/Linux. *Mitigation:* POSIX normalization, `os.replace` cache writes, non-privileged containment guards, and 6-job CI matrix across all three OSes.
-- **Cross-language graph bloat in v0.2.** Frontend repos have large `node_modules` and generated bundles. *Mitigation:* strict ignored directories, `.gitignore` precedence, `1 MB` size limit, and isolated parser adapters.
-- **Adoption.** An unused or hard-to-wire MCP server does nothing. *Mitigation:* concise `SKILL.md` triggers, `uvx` + `.mcp.json` quickstart, and `install_check.py --stdio`.
-
----
-
-## 11. Decisions & open questions
-
-1. **PyPI / distribution name — RESOLVED:** `blastradius-skill` (`blastradius` and `blastradius-skill` console/uvx entry points in `pyproject.toml`), avoiding conflict with existing `BlastRadius` and `blastradius-mcp` PyPI packages.
-2. **License — RESOLVED:** MIT (`LICENSE`).
-3. **v0.1 Benchmark repos — RESOLVED:** `pallets/itsdangerous` (`672971d`), `pytest-dev/pluggy` (`baa68a2`), and `pallets/click` (`08b803c`), configured in `benchmarks/repos.json`.
-4. **Graphify compatibility — DEFERRED:** Keep BlastRadius's own `.blastradius/cache.json` format for v0.1–v0.2; revisit Graphify export/import only if user feedback asks for it.
-5. **PyPI upload vs GitHub `uvx` for `v0.1.0` — OPEN (Phase 5):** Decide whether to publish `blastradius-skill` directly to PyPI (shortening install to `uvx blastradius-skill`) alongside the GitHub Release, or launch GitHub-first (`uvx --from git+...`).
-6. **Live `--mode agent` runner & quota — OPEN (Phase 5):** Re-run `benchmarks/run.py --mode agent --runs 3` once Codex/API quota resets (or verify an alternative supported CLI flag) before publishing any live token/turn comparison.
-7. **v0.2 `tsconfig.json` & source-map scope — OPEN (v0.2 start):** Confirm whether `v0.2.0` uses pure `tsconfig.json` `paths` + `baseUrl` or also parses Vite/Next alias files, and whether `trace_error` supports inline `.map` lookup as `v0.2.1`.
-
----
-
-## 12. Publishing & Release Checklist (`v0.1.0`)
-
-Repository [`amitkumar-ak-55/blast-radius`](https://github.com/amitkumar-ak-55/blast-radius) has 6/6 green GitHub Actions CI matrix jobs, clean-venv wheel verification complete, and annotated tag `v0.1.0` pushed on `eb198af`. Remaining release steps:
-
-1. **Interactive client check (owner environment):** verify `.mcp.json` / `claude mcp add` and `SKILL.md` in Claude Code and Cursor on a real Python repo.
-2. **Create GitHub Release (`v0.1.0`):** link `benchmarks/results/static_eval.json`, summarize observed static metrics honestly (repo, task count, run count), and link `references/limitations.md`.
-3. *(Optional)* Publish `blastradius-skill` to PyPI and update `.mcp.json` / `README.md` quickstart if publishing to PyPI for `v0.1.0`.
-4. *(Deferred to `v0.1.1` once Codex quota resets)* Run `python benchmarks/run.py --mode agent --runs 3 --workers 3`, commit raw `agent_eval.json`, and update `README.md`.
-
----
-
-## 13. Immediate next steps (historical `v0.5.0` gate)
-
-1. **Verify `v0.5.0` CI & release tags:** confirm 6/6 GitHub Actions CI jobs pass on the `v0.5.0` push, tag `v0.5.0` (and `v0.3.0`/`v0.4.0` if desired), and publish GitHub Releases.
-2. **Run post-edit benchmark calibration (`v0.5+`):** extend `benchmarks/run.py` to record real precision/recall across multi-file edit sessions on pinned repos and publish results under `benchmarks/results/`.
-3. *(Optional, once Codex/API quota is available)* Run `benchmarks/run.py --mode agent --runs 3 --workers 3`, commit raw `agent_eval.json`, and update `README.md`.
-
----
-
-## 14. Completed `v0.6.0 -> v1.0.0` Milestones
-
-### `v0.6.0` — Core Graph Correctness & FastAPI / Pydantic Extraction
-- Replaced naive state-merging reverse BFS in `src/blastradius/graph.py` with Pareto-optimal `(depth, confidence)` traversal tracking exact winning `TraversalRecord` paths, `min_depth`, `best_confidence`, bounded transparent hops (`max_transparent_hops = 6` for `re_export`/`depends_factory`), and cross-stack `api_contract` edges.
-- Added Last-Known-Good (`LKG`) cache preservation in `src/blastradius/cache.py`, `src/blastradius/indexer.py`, `src/blastradius/ts_parser.py`, and `src/blastradius/server.py` (`parse_status="parse_error_stale"` without overwriting valid hashes on syntax errors; surfaced via `stale_files`).
-- Implemented collision-free lexical `<locals>` scope IDs in Python and TS/TSX (`React.memo`/`forwardRef` unwrapping, `<module>.default`, TS overload merging) plus modular `src/blastradius/extractors/fastapi_pydantic.py`, `fastapi_helpers.py`, and `fastapi_resolver.py`. Multi-level nested router chains (`app -> /api -> /b -> /c`), inherited router-level `dependencies=[Depends(...)]`, cross-module factory closures (`deps.require_role.<locals>.checker`), and dynamic unresolvable factory warnings (`unresolved_depends_factory` blind spot + `name-match-only` fallback) are **completed in v1.0.0** and covered in `tests/test_v06_graph_and_fastapi.py`.
-
-### `v0.7.0` — Next.js / React, Blind Spots, Diff Containment & 5-Tool Consolidation
-- Consolidated 9 MCP tools into 5 (`get_blast_radius`, `get_symbol_context`, `verify_edit_impact`, `trace_error`, `get_architecture_view`), reducing schema overhead by `-27.35%` (`3,663 chars` / `964` est. tokens vs. `5,040 chars` / `1,327` est. tokens).
-- Added `src/blastradius/extractors/nextjs_react.py`, `nextjs_helpers.py`, `nextjs_resolver.py`, and `blind_spots.py` (App Router layouts/middleware/routes, `"use client"` -> server-only boundary violations, `Component#prop` JSX edges, `axios.create` baseURL + monorepo `tsconfig.json` resolution, `next.config.*` rewrites, `jest.mock`/`vi.mock`, dynamic `getattr`/`import()`/`any`/spread/unresolved-`Depends` blind spots).
-- Added change-type depth routing, AST `edit_scope`, 2-tier token-packed hubs (`max_tokens=3500`), per-PID pre-edit session snapshots, `verify_checks.py` + `verify_typecheck.py` diff containment + AST-diff change reconciliation + optional `basedpyright`/`pyright`/`tsc` runner, and `view="calibration"`.
-
-### `v0.8.0` — Git Co-Change, Passive Coverage, Hook Guard & Zero-Friction CLI
-- Added time-decayed code-only Git co-change mining (`src/blastradius/git_cochange.py`) with bulk commit (`>25` files) and decay thresholds (`co_occurrences >= 3`, `P(B|A) >= 0.55`).
-- Added symbol-keyed passive coverage readers (`src/blastradius/coverage_map.py`, `src/blastradius/coverage_parsers.py`) for `.coverage` SQLite bitsets and JS V8/Istanbul JSON with stale `mtime`/`sha256` eviction and symbol deletion pruning.
-- Added stdlib-only Claude `PreToolUse` guard (`src/blastradius/hooks/claude_pre_edit.py`) and onboarding CLI (`src/blastradius/cli.py`: `serve`, `init`, `doctor`).
-
-### `v1.0.0` — Full-Stack RBAC Proof & Reproducible Benchmarks
-- Added the 26-file full-stack FastAPI + Pydantic + Next.js RBAC monorepo fixture (`tests/fixtures/fullstack_rbac_repo/`) and upgraded `benchmarks/run.py` / `benchmarks/eval_modes.py` with `--suite fullstack` and pinned 9-commit read-only `--mode git-replay` (`benchmarks/results/fullstack_eval.json`, `benchmarks/results/git_replay_eval.json`).
-
----
-
-## 15. Post-v1.0.0 Execution Roadmap (`v1.0.1` -> `v1.1.0`)
-
-Every step separates **proving the system** from **shipping it** and isolates work on a dedicated branch so `main` (`v1.0.0`) remains green.
-
-### Stage 1 — Clean Git Isolation & Hardening (`release/v1.0.1`)
-**Goal:** Lock down all uncommitted hardening and full-stack agent harness changes cleanly on a release branch before running live benchmarks.
-
-- **Sub-plan 1A: Branch & Core Hardening Commit**
-  - **Deliverables:** Create `release/v1.0.1` off `main`; commit `src/blastradius/verify_typecheck.py`, `plan.md`, `tests/test_v06_graph_and_fastapi.py`, and `tests/test_v07_nextjs_and_verifier.py` (sole author, zero stray files).
-  - **Exit Criteria:** Clean partial commit; no code outside scope.
-- **Sub-plan 1B: Benchmark Harness Commit & Full Gate**
-  - **Deliverables:** Fix two pre-smoke harness issues in `benchmarks/run.py` & `benchmarks/fullstack_agent.py` if approved (use `sys.executable` + `startup_timeout_sec=30` + `required=true` in `_build_codex_cmd`, and update `_TOOL_REMINDER` to reference `get_symbol_context` instead of removed `get_symbol_callers`); commit `benchmarks/fullstack_agent.py`, `benchmarks/run.py`, `benchmarks/tasks/tasks_fullstack.json`, and `tests/test_v10_fullstack_benchmark.py`.
-  - **Exit Criteria:** `git status` clean; `pytest -q` (`100 passed, 3 skipped`), `mypy src/blastradius`, `ruff check src tests benchmarks scripts evals`, and 6/6 CI matrix green on PR.
-
-### Stage 2 — Live Full-Stack Agent A/B Proof (`benchmarks/results/agent_ab_eval.json`)
-**Goal:** Measure real Codex CLI (`without_tools` vs. `with_tools`) net tokens, turns, pass rate, wrong-file edits, and line-level `out_of_scope_lines` on `fullstack_rbac_repo`.
-
-- **Sub-plan 2A: 1-Task Smoke Verification (`fs-ts-theme-icon-btn`)**
-  - **Deliverables:** Run 1 task (`--suite fullstack --mode agent --task-ids fs-ts-theme-icon-btn --runs 1 --out ...agent_ab_smoke.json`) in an isolated temp copy.
-  - **Exit Criteria:** `with_tools` trial connects to BlastRadius MCP (`mcp_tool_calls >= 1`, no silent MCP startup fallback); JSON schema validates cleanly.
-- **Sub-plan 2B: Full 5-Task Live A/B Suite**
-  - **Deliverables:** Run all 5 tasks in `benchmarks/tasks/tasks_fullstack.json` that define `agent_prompt` (`fs-py-get-current-user`, `fs-py-require-role`, `fs-py-token-payload`, `fs-contract-read-me`, `fs-ts-theme-icon-btn`); commit exact unedited raw output to `benchmarks/results/agent_ab_eval.json` (plus any harness notes, reporting honest trade-offs per task).
-  - **Exit Criteria:** `benchmarks/results/agent_ab_eval.json` committed with per-task & summary turns, net tokens, pass rate, `wrong_edit_count`, and `median_out_of_scope_lines`.
-
-### Stage 3 — `v1.0.1` Package Polish & Trusted PyPI Release
-**Goal:** Publish `blastradius-skill==1.0.1` via GitHub Actions OIDC Trusted Publishing and verify zero-friction `uvx` install.
-
-- **Sub-plan 3A: Docs, Version Bump & Wheel Verification**
-  - **Deliverables:** Document observed 5-task A/B metrics honestly in `README.md` (strictly citing `benchmarks/results/agent_ab_eval.json`, repo, task count, run count); bump `version = "1.0.1"` in `pyproject.toml` and `__version__ = "1.0.1"` in `src/blastradius/__init__.py` (keep `blastradius` & `blastradius-skill` entry points unchanged); verify wheel & sdist install in a fresh isolated venv (`install_check.py --stdio`).
-  - **Exit Criteria:** Clean local build + clean-venv smoke pass + `ruff` / `mypy` / `pytest` green.
-- **Sub-plan 3B: Trusted Publishing Workflow (`.github/workflows/publish.yml`)**
-  - **Deliverables:** Two-job release workflow on `v*` tags: `build` (`uv build` -> upload `dist/` artifact with zero publish permissions) and `publish` (`permissions: id-token: write`, `environment: pypi`, `uv publish --trusted-publishing always`). Rehearse against TestPyPI / clean wheel install first.
-  - **Exit Criteria:** Dry-run/TestPyPI rehearsal passes cleanly before tagging `v1.0.1`.
-- **Sub-plan 3C: Merge, Tag `v1.0.1` & Live `uvx` / IDE Smoke**
-  - **Deliverables:** Merge `release/v1.0.1` -> `main`, watch all 6 CI jobs pass, push tag `v1.0.1`, confirm `publish.yml` uploads to PyPI, then verify `uvx blastradius-skill doctor` in a fresh temp directory and test `blastradius init` in a live IDE session.
-  - **Exit Criteria:** `uvx blastradius-skill doctor` returns `[OK]` on clean PATH and GitHub Release `v1.0.1` is published.
-
-### Stage 4 — `v1.1.0` High-Leverage Accuracy Upgrades (`feat/v1.1-contracts`)
-**Goal:** Close real recall/precision gaps shown in benchmarks while preserving 5-tool schema backwards compatibility (`_CACHE_VERSION` bumped on any `FileFacts` schema change; <400 lines per new extractor module).
-
-- **Sub-plan 4A: SQLAlchemy / Alembic + Prisma / Drizzle `db_table` Contracts**
-  - **Deliverables:** New extractor `src/blastradius/extractors/sqlalchemy_prisma.py` (+ resolver wiring) emitting `db_table` hidden contracts in `BlastGraph.get_hidden_contracts`; bump `_CACHE_VERSION` in `cache.py`; unit & fixture tests.
-  - **Exit Criteria:** All existing tests pass + new `db_table` coupling tests pass with deterministic sorting.
-- **Sub-plan 4B: Dataclass / TypedDict Additive vs. Breaking Precision Fix**
-  - **Deliverables:** Refine field/attribute access vs. constructor call matching and additive-default classification (`risk.py`, `resolver.py`, `verify_checks.py`) to improve hub-commit precision (such as `FileFacts`) without dropping true callers.
-  - **Exit Criteria:** Improved F1 on `benchmarks/results/git_replay_eval.json` and zero regression on `benchmarks/results/fullstack_eval.json`.
-- **Sub-plan 4C: Next.js Server Actions (`"use server"`) Extractor**
-  - **Deliverables:** New extractor module `src/blastradius/extractors/nextjs_server_actions.py` linking `"use server"` functions and form/client invocations across App Router files + unit tests.
-  - **Exit Criteria:** Clean `pytest`, `mypy src/blastradius`, `ruff check`, and 6/6 CI matrix pass before merging `v1.1.0`.
+1. **Test, Type, Lint & Install Verification (Local + 6/6 GitHub Actions CI Matrix):**
+   - `.venv\Scripts\python.exe -m pytest -q` (all existing `101+` tests + `test_v11_db_contracts.py` + `test_v11_dataclass_precision.py` + `test_v11_server_actions.py` pass; zero failures)
+   - `.venv\Scripts\python.exe -m mypy src/blastradius` (0 errors under strict Python 3.10 settings)
+   - `.venv\Scripts\python.exe -m ruff check src tests` (0 errors)
+   - `.venv\Scripts\python.exe scripts/install_check.py --stdio` (0 errors; verifies 5 consolidated MCP tools + live stdio round-trip)
+   - All new modules `< 400` lines; `git status` clean with zero scratch/cache artifacts.
+2. **Quantitative Non-Regression & Precision Gates (`benchmarks/run.py`):**
+   - `fullstack_eval.json`: `schema_overhead.tool_count == 5`, `schema_overhead.est_tokens <= 964`, median `confirmed_f1 >= 0.9667`.
+   - `git_replay_eval.json`: AST-routed mode demonstrates clear precision + F1 lift on commit `42bf481693` (`FileFacts`, baseline precision `0.2632` / F1 `0.3846`) with zero recall regression on breaking commits.
+3. **Documentation & Release (`v1.1.0`):**
+   - Sync `references/output-schema.md`, `SKILL.md` (if needed, re-run trigger evals `14 + 14`), `README.md`, and `plan.md` with observed post-PR benchmark/test counts and platform annotations.
+   - Bump `version = "1.1.0"` in `pyproject.toml` (and `__version__` if present), open release PR to `main`, wait for all 6 CI matrix jobs green, merge, publish GitHub Release tagged `v1.1.0` (triggers `.github/workflows/publish.yml` OIDC publish to PyPI), and run post-publish `uvx blastradius-skill doctor` smoke test from an empty temp directory.

@@ -142,7 +142,7 @@ Replaces `get_symbol_callers` and `get_type_definition`. Accepts `symbol`, `scop
 }
 ```
 
-Definitions include `pydantic_fields` / `from_attributes` for Pydantic `BaseModel` subclasses, `jsx_props` / `jsx_props_type` for typed React components, and `body` when `include_body=true`.
+Definitions include `pydantic_fields` / `from_attributes` for Pydantic `BaseModel` subclasses, `structured_fields` / `structured_kind` for `@dataclass` / `TypedDict` / `NamedTuple` types, `jsx_props` / `jsx_props_type` for typed React components, and `body` when `include_body=true`.
 
 ## `verify_edit_impact`
 

@@ -30,6 +30,8 @@ from blastradius.extractors.models import (
     RouteDeclaration,
     RouterInit,
     RouterMount,
+    StructuredTypeInfo,
+    StructuredTypeUsage,
 )
 
 PYTHON_EXTENSIONS: tuple[str, ...] = (".py",)
@@ -179,6 +181,8 @@ class FileFacts:
     attr_accesses: list[AttrAccessRef] = field(default_factory=list)
     db_table_defs: list[DbTableDef] = field(default_factory=list)
     db_table_refs: list[DbTableRef] = field(default_factory=list)
+    structured_types: list[StructuredTypeInfo] = field(default_factory=list)
+    structured_usages: list[StructuredTypeUsage] = field(default_factory=list)
     is_client_component: bool = False
     is_server_module: bool = False
     app_router_role: str = ""
@@ -1266,6 +1270,7 @@ def parse_python_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     from blastradius.extractors.db_sqlalchemy import extract_sqlalchemy_db
     from blastradius.extractors.fastapi_pydantic import extract_fastapi_pydantic
     from blastradius.extractors.models import finalize_blind_spots
+    from blastradius.extractors.structured_types import extract_structured_types
 
     mod_prefix = module_path_for_file(posix)
     fp = extract_fastapi_pydantic(tree, posix, mod_prefix, lines)
@@ -1280,6 +1285,9 @@ def parse_python_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     extractor.facts.db_table_defs.extend(sa.db_table_defs)
     extractor.facts.db_table_refs.extend(sa.db_table_refs)
     extractor.facts.definitions.extend(sa.definitions)
+    st = extract_structured_types(tree, posix, mod_prefix)
+    extractor.facts.structured_types.extend(st.structured_types)
+    extractor.facts.structured_usages.extend(st.structured_usages)
     extractor.facts.blind_spots = list(
         finalize_blind_spots([
             *extractor.facts.blind_spots,

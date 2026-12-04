@@ -13,7 +13,11 @@ from blastradius.indexer import module_path_for_file
 
 if TYPE_CHECKING:
     from blastradius.extractors.db_resolver import DbContractRecord
-    from blastradius.extractors.models import ComponentPropSpec, PydanticModelInfo
+    from blastradius.extractors.models import (
+        ComponentPropSpec,
+        PydanticModelInfo,
+        StructuredTypeInfo,
+    )
     from blastradius.extractors.nextjs_resolver import BoundaryViolation
     from blastradius.indexer import ContractEndpoint, EnvKeyRef, FileFacts, StateAccess
     from blastradius.resolver import ResolutionResult, ResolvedEdge
@@ -33,6 +37,7 @@ _TRAVERSAL_EDGE_TYPES: frozenset[str] = frozenset({
     "pydantic_field",
     "jsx_prop",
     "db_contract",
+    "structured_use",
 })
 _TRANSPARENT_EDGE_TYPES: frozenset[str] = frozenset({
     "re_export",
@@ -177,6 +182,7 @@ class BlastGraph:
         self._file_facts = file_facts
         self._reexport_aliases = resolution.reexport_aliases
         self._pydantic_models: dict[str, PydanticModelInfo] = dict(resolution.pydantic_models)
+        self._structured_types: dict[str, StructuredTypeInfo] = dict(resolution.structured_types)
         self._component_props: dict[str, ComponentPropSpec] = dict(resolution.component_props)
         self._boundary_violations: tuple[BoundaryViolation, ...] = resolution.boundary_violations
         self._db_contracts: tuple[DbContractRecord, ...] = tuple(resolution.db_contracts)
@@ -357,11 +363,18 @@ class BlastGraph:
         return deduped
 
     def get_reverse_dependencies(
-        self, symbol: str, max_depth: int = 10
+        self,
+        symbol: str,
+        max_depth: int = 10,
+        allowed_edge_types: frozenset[str] | None = None,
     ) -> list[AffectedInfo]:
         """Run Pareto-label reverse traversal over call/import/DI/contract edges."""
         if symbol not in self._graph:
             return []
+
+        active_edge_types = (
+            allowed_edge_types if allowed_edge_types is not None else _TRAVERSAL_EDGE_TYPES
+        )
 
         labels: dict[str, list[tuple[int, int, int]]] = {symbol: [(0, 0, 0)]}
         min_depth: dict[str, int] = {}
@@ -377,7 +390,7 @@ class BlastGraph:
                     etype == "depends_inject" and ".<locals>." in current
                 )
                 is_transparent = etype in _TRANSPARENT_EDGE_TYPES or is_closure_inject
-                if not is_transparent and etype not in _TRAVERSAL_EDGE_TYPES:
+                if not is_transparent and etype not in active_edge_types:
                     continue
                 if pred == symbol:
                     continue
