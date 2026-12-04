@@ -38,6 +38,7 @@ _TRAVERSAL_EDGE_TYPES: frozenset[str] = frozenset({
     "jsx_prop",
     "db_contract",
     "structured_use",
+    "server_action",
 })
 _TRANSPARENT_EDGE_TYPES: frozenset[str] = frozenset({
     "re_export",
@@ -305,7 +306,7 @@ class BlastGraph:
         allowed_types = (
             {"call", "type_ref", "inheritance", "pydantic_field", "jsx_prop"}
             if node_kind in ("class", "interface", "type")
-            else {"call", "depends_inject", "jsx_prop"}
+            else {"call", "depends_inject", "jsx_prop", "server_action"}
         )
 
         raw_callers: list[tuple[str, CallerInfo]] = []

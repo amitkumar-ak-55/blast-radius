@@ -12,6 +12,8 @@ from blastradius.extractors.models import (
     JsxPropRef,
     MockRef,
     NextRewrite,
+    ServerActionDef,
+    ServerActionRef,
 )
 from blastradius.extractors.nextjs_helpers import (
     _callee,
@@ -26,6 +28,7 @@ from blastradius.extractors.nextjs_helpers import (
     _text,
     _unwrap_hoc,
 )
+from blastradius.extractors.nextjs_server_actions import extract_server_actions
 from blastradius.indexer import ContractEndpoint
 
 if TYPE_CHECKING:
@@ -54,7 +57,10 @@ class NextJsExtraction:
 
     is_client_component: bool
     is_server_module: bool
+    has_use_server: bool
     app_router_role: str
+    server_action_defs: tuple[ServerActionDef, ...]
+    server_action_refs: tuple[ServerActionRef, ...]
     jsx_props: tuple[JsxPropRef, ...]
     component_props: tuple[ComponentPropSpec, ...]
     http_client_defs: tuple[HttpClientDef, ...]
@@ -75,7 +81,9 @@ def extract_nextjs_react(
     is_client = False
     is_server = False
 
-    # Inspect leading directive prologues ('use client' / 'use server')
+    # Inspect leading directive prologues ('use client' / 'use server').
+    # 'use server' only records the module directive; is_server_module stays
+    # reserved for _SERVER_ONLY_IMPORTS so boundaries distinguish actions.
     for stmt in root.named_children:
         if stmt.type == "comment":
             continue
@@ -87,7 +95,6 @@ def extract_nextjs_react(
                     is_client = True
                     continue
                 if directive == "use server":
-                    is_server = True
                     continue
         break
 
@@ -294,11 +301,15 @@ def extract_nextjs_react(
 
     _walk(root, [], [])
     rewrites = _extract_next_rewrites(root, file_posix, src_bytes)
+    server_actions = extract_server_actions(root, file_posix, mod_prefix, src_bytes, lines)
 
     return NextJsExtraction(
         is_client_component=is_client,
         is_server_module=is_server,
+        has_use_server=server_actions.has_use_server,
         app_router_role=app_role,
+        server_action_defs=server_actions.defs,
+        server_action_refs=server_actions.refs,
         jsx_props=tuple(jsx_props),
         component_props=tuple(component_props),
         http_client_defs=tuple(http_client_defs),

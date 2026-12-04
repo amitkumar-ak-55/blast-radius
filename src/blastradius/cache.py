@@ -30,6 +30,8 @@ from blastradius.extractors.models import (
     deserialize_route_declaration,
     deserialize_router_init,
     deserialize_router_mount,
+    deserialize_server_action_def,
+    deserialize_server_action_ref,
     deserialize_structured_type,
     deserialize_structured_usage,
 )
@@ -47,7 +49,7 @@ from blastradius.indexer import (
 
 _CACHE_DIR_NAME = ".blastradius"
 _CACHE_FILE_NAME = "cache.json"
-_CACHE_VERSION = 8
+_CACHE_VERSION = 9
 _CALIBRATION_FILE_NAME = "calibration.json"
 _CALIBRATION_VERSION = 1
 _ACTIVE_SESSION_FILE_NAME = "active_session.json"
@@ -392,7 +394,14 @@ def deserialize_file_facts(data: dict[str, Any]) -> FileFacts:
         ],
         is_client_component=bool(data.get("is_client_component", False)),
         is_server_module=bool(data.get("is_server_module", False)),
+        has_use_server=bool(data.get("has_use_server", False)),
         app_router_role=str(data.get("app_router_role", "")),
+        server_action_defs=[
+            deserialize_server_action_def(sd) for sd in data.get("server_action_defs", [])
+        ],
+        server_action_refs=[
+            deserialize_server_action_ref(sr) for sr in data.get("server_action_refs", [])
+        ],
         jsx_props=[JsxPropRef(**j) for j in data.get("jsx_props", [])],
         component_props=[
             deserialize_component_prop_spec(cp) for cp in data.get("component_props", [])

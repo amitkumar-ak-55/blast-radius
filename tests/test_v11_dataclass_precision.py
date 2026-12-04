@@ -174,7 +174,7 @@ def test_cache_roundtrip_v8_structured_types(tmp_path: Path) -> None:
     _fresh(repo)
     graph, _, _ = ensure_graph_state(repo)
     raw = json.loads((repo / ".blastradius" / "cache.json").read_text(encoding="utf-8"))
-    assert raw["_version"] == _CACHE_VERSION == 8
+    assert raw["_version"] == _CACHE_VERSION == 9
     facts = graph._file_facts["types_mod.py"]
     roundtrip = deserialize_file_facts(serialize_file_facts(facts))
     assert roundtrip.structured_types == facts.structured_types

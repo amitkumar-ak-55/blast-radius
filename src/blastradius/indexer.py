@@ -30,6 +30,8 @@ from blastradius.extractors.models import (
     RouteDeclaration,
     RouterInit,
     RouterMount,
+    ServerActionDef,
+    ServerActionRef,
     StructuredTypeInfo,
     StructuredTypeUsage,
 )
@@ -185,7 +187,10 @@ class FileFacts:
     structured_usages: list[StructuredTypeUsage] = field(default_factory=list)
     is_client_component: bool = False
     is_server_module: bool = False
+    has_use_server: bool = False
     app_router_role: str = ""
+    server_action_defs: list[ServerActionDef] = field(default_factory=list)
+    server_action_refs: list[ServerActionRef] = field(default_factory=list)
     jsx_props: list[JsxPropRef] = field(default_factory=list)
     component_props: list[ComponentPropSpec] = field(default_factory=list)
     http_client_defs: list[HttpClientDef] = field(default_factory=list)

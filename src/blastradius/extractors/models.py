@@ -189,6 +189,33 @@ class DbTableRef:
 
 
 @dataclass(frozen=True)
+class ServerActionDef:
+    """A Next.js 'use server' module export or inline Server Action definition."""
+
+    action_name: str
+    symbol: str
+    kind: str  # "module_action" | "inline_action"
+    is_exported: bool
+    is_default: bool
+    is_async: bool
+    file: str
+    line: int
+
+
+@dataclass(frozen=True)
+class ServerActionRef:
+    """A call, form action, button formAction, or React hook binding to a Server Action."""
+
+    action_expr: str
+    # "direct_call" | "form_action" | "button_form_action" | "use_action_state" | "use_form_state"
+    trigger_kind: str
+    enclosing_function: str
+    file: str
+    line: int
+    snippet: str = ""
+
+
+@dataclass(frozen=True)
 class ComponentPropSpec:
     """Known prop names accepted by a typed TS/TSX React component."""
 
@@ -292,6 +319,32 @@ def deserialize_db_table_ref(data: dict[str, Any]) -> DbTableRef:
         file=str(data["file"]),
         line=int(data["line"]),
         access_kind=str(data["access_kind"]),
+    )
+
+
+def deserialize_server_action_def(data: dict[str, Any]) -> ServerActionDef:
+    """Reconstruct a frozen ServerActionDef from cached JSON data."""
+    return ServerActionDef(
+        action_name=str(data["action_name"]),
+        symbol=str(data["symbol"]),
+        kind=str(data["kind"]),
+        is_exported=bool(data.get("is_exported", False)),
+        is_default=bool(data.get("is_default", False)),
+        is_async=bool(data.get("is_async", False)),
+        file=str(data["file"]),
+        line=int(data["line"]),
+    )
+
+
+def deserialize_server_action_ref(data: dict[str, Any]) -> ServerActionRef:
+    """Reconstruct a frozen ServerActionRef from cached JSON data."""
+    return ServerActionRef(
+        action_expr=str(data["action_expr"]),
+        trigger_kind=str(data["trigger_kind"]),
+        enclosing_function=str(data.get("enclosing_function", "")),
+        file=str(data["file"]),
+        line=int(data["line"]),
+        snippet=str(data.get("snippet", "")),
     )
 
 

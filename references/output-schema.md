@@ -94,10 +94,14 @@ Note: `edit_scope` and `migration_advisory` are included only when applicable (s
 
 - `shared_env` — two or more non-test files read/write the same environment key.
 - `shared_state` — two or more functions read/mutate the same module global.
-- `api_contract` — an HTTP client endpoint matches a backend server route (same path/method).
+- `api_contract` — an HTTP client endpoint matches a backend server route (same path/method), or a Client Component invokes a `"use server"` Server Action. Server Action contracts use `method="RPC"` and `path="server_action://<action_file>#<action_name>"`; they surface only when the caller and action live in different files.
 - `db_table` — two or more distinct non-test files touch the same canonical database table. Roles: `def:sqlalchemy`, `def:prisma`, `def:drizzle` (schema producers) and `ref:query`, `ref:migration`, `ref:raw_sql` (schema consumers). Table names are normalized (case-insensitive, schema qualifiers and quotes stripped) so SQLAlchemy models, Prisma `@@map` names, Drizzle `pgTable` names, Alembic migrations, and raw SQL statements all share one `TABLE:<name>` hub. Confidence is `direct` when a reference resolves to a registered table definition, otherwise `name-match-only`.
 
 `db_contract` is a directional traversal edge (consumer -> table hub -> producer) and never produces symmetric query <-> query fan-out; virtual `TABLE:*` hub nodes are excluded from user-visible `affected` output.
+
+`server_action` is a directional traversal edge from a form `action`, `formAction`, `useActionState` / `useFormState` binding, direct `await action(...)`, or `startTransition` call to a registered `"use server"` action. It is emitted only when the target is a module-level or inline Server Action definition; ordinary functions and components never receive this edge.
+
+`boundary_violations` flags illegal Client Component imports of server-only modules (`server-only`, `next/headers`, `fs`, `prisma`, `drizzle-orm`, etc.) and files that mix `"use client"` with top-level or inline `"use server"`. Importing a legal `"use server"` action module from a Client Component is not a violation, and traversal stops at that action boundary.
 
 ## `get_symbol_context`
 
@@ -215,6 +219,6 @@ Returns observed breakage calibration statistics and adjusted factor weights fro
 
 Results are sorted by confidence (`direct` -> `via-import` -> `name-match-only`), then file path, then line number, **before** truncation:
 
-1. `direct` — confirmed through static import, local type binding, FastAPI DI, JSX prop, or HTTP contract
+1. `direct` — confirmed through static import, local type binding, FastAPI DI, JSX prop, Server Action binding, or HTTP/RPC contract
 2. `via-import` — reachable transitively through downstream calls, inheritance, barrel re-exports, or test mocks
 3. `name-match-only` — shares the symbol name or dotted string path without static confirmation
