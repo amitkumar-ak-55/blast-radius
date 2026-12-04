@@ -3,7 +3,7 @@
 Covers SQLAlchemy/Alembic extraction, Prisma ``schema.prisma`` discovery and
 dispatch, Drizzle extraction, cross-file ``db_contract`` resolution, graph
 topology, hidden contracts, risk scoring, blind spots, containment, CRLF/BOM,
-and cache round-trip at ``_CACHE_VERSION == 7``.
+and cache round-trip at ``_CACHE_VERSION == 9``.
 """
 
 from __future__ import annotations
@@ -480,7 +480,7 @@ def test_prisma_raw_sql_blind_spots_and_safe_link(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Cache round-trip at _CACHE_VERSION == 7
+# Cache round-trip at _CACHE_VERSION == 9
 # ---------------------------------------------------------------------------
 
 
@@ -512,7 +512,7 @@ def test_cache_round_trip_and_version(tmp_path: Path) -> None:
     graph, _, _ = ensure_graph_state(repo)
 
     cache_raw = json.loads((repo / ".blastradius" / "cache.json").read_text(encoding="utf-8"))
-    assert cache_raw["_version"] == _CACHE_VERSION == 8
+    assert cache_raw["_version"] == _CACHE_VERSION == 9
     assert len(cache_raw["files"]) >= 2
 
     # serialize_file_facts / deserialize_file_facts symmetry on a DB-carrying file.

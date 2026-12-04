@@ -1372,7 +1372,10 @@ def parse_ts_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     nj = extract_nextjs_react(tree.root_node, posix, mod_prefix, src_bytes, lines)
     extractor.facts.is_client_component = nj.is_client_component
     extractor.facts.is_server_module = nj.is_server_module
+    extractor.facts.has_use_server = nj.has_use_server
     extractor.facts.app_router_role = nj.app_router_role
+    extractor.facts.server_action_defs.extend(nj.server_action_defs)
+    extractor.facts.server_action_refs.extend(nj.server_action_refs)
     extractor.facts.jsx_props.extend(nj.jsx_props)
     extractor.facts.component_props.extend(nj.component_props)
     extractor.facts.http_client_defs.extend(nj.http_client_defs)

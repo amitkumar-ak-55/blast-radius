@@ -14,6 +14,7 @@ from blastradius.extractors.nextjs_helpers import (
     _join_http_url,
     _resolve_const_value,
 )
+from blastradius.extractors.nextjs_server_actions import resolve_server_actions
 from blastradius.indexer import ContractEndpoint, FileFacts, module_path_for_file
 
 if TYPE_CHECKING:
@@ -199,6 +200,22 @@ def resolve_nextjs_react(
 
     violations: list[BoundaryViolation] = []
     for posix_file, facts in sorted(file_facts.items()):
+        has_inline_action = any(
+            d.kind == "inline_action" for d in facts.server_action_defs
+        )
+        if facts.is_client_component and (facts.has_use_server or has_inline_action):
+            violations.append(
+                BoundaryViolation(
+                    client_file=posix_file,
+                    server_file=posix_file,
+                    import_chain=(posix_file,),
+                    reason=(
+                        "Client component cannot contain top-level or inline "
+                        "'use server' directives"
+                    ),
+                )
+            )
+    for posix_file, facts in sorted(file_facts.items()):
         if not facts.is_client_component:
             continue
         q: deque[tuple[str, tuple[str, ...]]] = deque([(posix_file, (posix_file,))])
@@ -211,6 +228,15 @@ def resolve_nextjs_react(
                 visited.add(nxt)
                 nxt_facts = file_facts.get(nxt)
                 nxt_chain = (*chain, nxt)
+                # A 'use server' module is the legal action boundary: importing
+                # Server Actions from it is allowed, and its own server-only
+                # imports must not be charged to the client.
+                if (
+                    nxt_facts is not None
+                    and nxt_facts.has_use_server
+                    and not nxt_facts.is_client_component
+                ):
+                    continue
                 if nxt_facts is not None and nxt_facts.is_server_module:
                     violations.append(
                         BoundaryViolation(
@@ -345,6 +371,10 @@ def resolve_nextjs_react(
                         )
 
     violations.sort(key=lambda v: (v.client_file, v.server_file))
+    sa_res = resolve_server_actions(file_facts, resolve_symbol, resolve_ts_file)
+    edges.extend(sa_res.edges)
+    extra_client_endpoints.extend(sa_res.extra_client_endpoints)
+    extra_client_endpoints.extend(sa_res.server_endpoints)
     return NextJsResolution(
         edges=tuple(edges),
         jsx_prop_slots=jsx_prop_slots,
