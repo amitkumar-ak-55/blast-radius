@@ -7,6 +7,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from blastradius.extractors.fastapi_helpers import (
+    ModuleResolver as ModuleResolver,
+    _join_url_paths as _join_url_paths,
+    _resolve_router_ref as _resolve_router_ref,
+)
 from blastradius.extractors.models import DependsRef, PydanticModelInfo
 from blastradius.indexer import ContractEndpoint, FileFacts, module_path_for_file
 
@@ -14,7 +19,6 @@ if TYPE_CHECKING:
     from blastradius.resolver import ResolvedEdge
 
 SymbolResolver = Callable[[str, str], tuple[str, str, str] | None]
-ModuleResolver = Callable[[str, str], str | None]
 
 _PYDANTIC_BASES: frozenset[str] = frozenset({
     "BaseModel",
@@ -33,99 +37,6 @@ class FastApiResolution:
     edges: tuple[ResolvedEdge, ...]
     resolved_routes: dict[tuple[str, int, str], list[ContractEndpoint]]
     pydantic_models: dict[str, PydanticModelInfo]
-
-
-def _join_url_paths(*parts: str) -> str:
-    """Join URL route prefixes cleanly into a normalized path starting with '/'."""
-    cleaned = [p.strip("/") for p in parts if p and p.strip("/")]
-    if not cleaned:
-        return "/"
-    return "/" + "/".join(cleaned)
-
-
-def _resolve_router_ref(
-    expr: str,
-    from_file: str,
-    file_facts: dict[str, FileFacts],
-    import_map: dict[str, dict[str, tuple[str, str]]],
-    module_index: dict[str, str],
-    resolve_rel_mod: ModuleResolver,
-) -> tuple[str, str] | None:
-    """Resolve a router expression (local var, imported alias, or mod.router) to (file, var)."""
-    facts = file_facts.get(from_file)
-    if facts is None:
-        return None
-    assignments_by_file = {
-        f: {a.name for a in ff.assignments} for f, ff in file_facts.items()
-    }
-    inits_by_file = {
-        f: {ri.var_name for ri in ff.router_inits} for f, ff in file_facts.items()
-    }
-
-    def _has_var(target_file: str, var_name: str) -> bool:
-        return (
-            var_name in inits_by_file.get(target_file, ())
-            or var_name in assignments_by_file.get(target_file, ())
-        )
-
-    if "." not in expr:
-        if _has_var(from_file, expr):
-            return (from_file, expr)
-        fmap = import_map.get(from_file, {})
-        if expr in fmap:
-            tgt_qn, tgt_file = fmap[expr]
-            return (tgt_file, tgt_qn.rsplit(".", 1)[-1])
-        for imp in facts.imports:
-            if not imp.is_from:
-                continue
-            res_mod = resolve_rel_mod(from_file, imp.module)
-            if res_mod and res_mod in module_index:
-                tgt_file = module_index[res_mod]
-                for orig, alias in imp.names:
-                    local = alias or orig
-                    if local == expr and _has_var(tgt_file, orig):
-                        return (tgt_file, orig)
-        return None
-
-    head, tail = expr.rsplit(".", 1)
-    fmap = import_map.get(from_file, {})
-    if head in fmap:
-        _, tgt_file = fmap[head]
-        if _has_var(tgt_file, tail):
-            return (tgt_file, tail)
-    if head in module_index:
-        tgt_file = module_index[head]
-        if _has_var(tgt_file, tail):
-            return (tgt_file, tail)
-    for imp in facts.imports:
-        if not imp.is_from:
-            continue
-        res_mod = resolve_rel_mod(from_file, imp.module)
-        if res_mod is not None:
-            cand_mod = (
-                f"{res_mod}.{head}"
-                if res_mod and not res_mod.endswith(f".{head}")
-                else (res_mod or head)
-            )
-            for orig, alias in imp.names:
-                local = alias or orig
-                if local == head:
-                    sub_mod = f"{res_mod}.{orig}" if res_mod else orig
-                    if sub_mod in module_index:
-                        tgt_file = module_index[sub_mod]
-                        if _has_var(tgt_file, tail):
-                            return (tgt_file, tail)
-            if cand_mod in module_index:
-                tgt_file = module_index[cand_mod]
-                if _has_var(tgt_file, tail):
-                    return (tgt_file, tail)
-        elif imp.module == ".":
-            for orig, alias in imp.names:
-                if (alias or orig) == head and orig in module_index:
-                    tgt_file = module_index[orig]
-                    if _has_var(tgt_file, tail):
-                        return (tgt_file, tail)
-    return None
 
 
 def _identify_pydantic_models(
