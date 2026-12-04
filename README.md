@@ -288,7 +288,7 @@ Milestone feature commits in a small library often create or update independent 
 
 ### Live Agent A/B Harness
 
-[benchmarks/run.py](benchmarks/run.py) also provides `--mode agent` to compare `without_tools` vs. `with_tools` end-to-end using `codex exec`. Full live A/B results are not yet published because local `codex exec` runs hit the machine's usage cap during Phase 4; no unmeasured turn or token savings are claimed here.
+[benchmarks/run.py](benchmarks/run.py) also provides `--mode agent` to compare `without_tools` vs. `with_tools` end-to-end using `codex exec`. Full live A/B results are not yet published because local `codex exec` runs hit the machine's usage cap during Phase 4; no unmeasured turn or token savings are claimed here. Users with an available `codex` CLI quota can run the agent A/B harness against the synthetic full-stack fixture with `--suite fullstack --mode agent`.
 
 Reproduce locally:
 

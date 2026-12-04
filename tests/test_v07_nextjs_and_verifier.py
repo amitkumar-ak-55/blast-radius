@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -677,3 +678,107 @@ def test_typecheck_status_failures_unedited_errors_and_combination(
         diff_text=diff_both, repo_path=str(tmp_path), run_typecheck=True
     )
     assert combo2["typecheck_status"] == "errors_found"
+
+
+def test_local_venv_node_modules_binary_resolution_and_cmd_shims(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prefer repo-local .venv/node_modules binaries over PATH and wrap .cmd shims safely."""
+    is_real_windows = sys.platform.startswith("win")
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='local-bins'\n", encoding="utf-8")
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / "tsconfig.json").write_text(
+        '{"compilerOptions": {"strict": true}}\n', encoding="utf-8"
+    )
+    (tmp_path / "mod.py").write_text("def f(x: int) -> int:\n    return x\n", encoding="utf-8")
+    (tmp_path / "frontend" / "app.ts").write_text(
+        "export const v: number = 'bad';\n", encoding="utf-8"
+    )
+
+    # 1. POSIX prefers .venv/bin and node_modules/.bin without cmd.exe wrapper
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    posix_py = tmp_path / ".venv" / "bin" / "basedpyright"
+    posix_py.write_text("", encoding="utf-8")
+    (tmp_path / "frontend" / "node_modules" / ".bin").mkdir(parents=True)
+    posix_tsc = tmp_path / "frontend" / "node_modules" / ".bin" / "tsc"
+    posix_tsc.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr("blastradius.verify_typecheck.sys.platform", "linux")
+    seen_cmds: list[tuple[list[str], object]] = []
+
+    def _fake_run_posix(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        seen_cmds.append((cmd, kwargs.get("stdin")))
+        if cmd[0] == str(posix_py):
+            return SimpleNamespace(returncode=0, stdout='{"generalDiagnostics": []}', stderr="")
+        return SimpleNamespace(
+            returncode=2,
+            stdout=(
+                "app.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+            ),
+            stderr="",
+        )
+
+    posix_res = execute_cli_typecheck(
+        tmp_path,
+        {"mod.py", "frontend/app.ts"},
+        enabled=True,
+        which_fn=lambda name: f"/global/bin/{name}",
+        run_fn=_fake_run_posix,
+    )
+    assert posix_res.status == "errors_found"
+    assert seen_cmds[0][0][0] == str(posix_py)
+    assert seen_cmds[1][0][0] == str(posix_tsc)
+    assert all(stdin_val == subprocess.DEVNULL for _, stdin_val in seen_cmds)
+
+    # 2. Windows prefers .venv/Scripts/*.exe and node_modules/.bin/tsc.cmd and wraps .cmd
+    (tmp_path / ".venv" / "Scripts").mkdir(parents=True)
+    win_py = tmp_path / ".venv" / "Scripts" / "basedpyright.exe"
+    win_py.write_text("", encoding="utf-8")
+    win_tsc = tmp_path / "frontend" / "node_modules" / ".bin" / "tsc.cmd"
+    if is_real_windows:
+        win_tsc.write_text(
+            "@echo off\n"
+            "echo app.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+            "exit /b 2\n",
+            encoding="utf-8",
+        )
+    else:
+        win_tsc.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr("blastradius.verify_typecheck.sys.platform", "win32")
+    win_seen: list[list[str]] = []
+
+    def _fake_run_win(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        win_seen.append(cmd)
+        if cmd[0] == str(win_py):
+            return SimpleNamespace(returncode=0, stdout='{"generalDiagnostics": []}', stderr="")
+        return SimpleNamespace(
+            returncode=2,
+            stdout=(
+                "app.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+            ),
+            stderr="",
+        )
+
+    win_res = execute_cli_typecheck(
+        tmp_path,
+        {"mod.py", "frontend/app.ts"},
+        enabled=True,
+        which_fn=lambda name: rf"C:\Global\{name}.exe",
+        run_fn=_fake_run_win,
+    )
+    assert win_res.status == "errors_found"
+    assert win_seen[0][0] == str(win_py)
+    assert win_seen[1][1:4] == ["/d", "/c", str(win_tsc)]
+
+    if is_real_windows:
+        real_ts = execute_cli_typecheck(
+            tmp_path,
+            {"frontend/app.ts"},
+            enabled=True,
+            which_fn=lambda _name: None,
+            run_fn=subprocess.run,
+        )
+        assert real_ts.status == "errors_found"
+        assert len(real_ts.diagnostics) == 1
+        assert real_ts.diagnostics[0]["file"] == "frontend/app.ts"
