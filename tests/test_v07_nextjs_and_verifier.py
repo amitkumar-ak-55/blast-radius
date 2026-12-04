@@ -387,6 +387,7 @@ def test_cli_typecheck_runner_mocked_and_graceful_skip(
         run_typecheck=True,
     )
     assert skipped["typecheck_diagnostics"] == []
+    assert skipped["typecheck_status"] == "skipped"
     assert any("skipped Python typecheck" in n for n in skipped.get("typecheck_notes", []))
 
     # 2. Mocked basedpyright JSON + tsc text diagnostics
@@ -435,6 +436,7 @@ def test_cli_typecheck_runner_mocked_and_graceful_skip(
     )
     tools_seen = {d["tool"] for d in res["typecheck_diagnostics"]}
     assert tools_seen == {"basedpyright", "tsc"}
+    assert res["typecheck_status"] == "errors_found"
     assert res["typecheck_diagnostics"][0]["file"] in {"app.ts", "mod.py"}
 
 
@@ -487,13 +489,191 @@ def test_typecheck_parsers_handle_real_captured_samples() -> None:
             return SimpleNamespace(returncode=2, stdout=tsc_raw, stderr="")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    combined, notes = execute_cli_typecheck(
+    tc = execute_cli_typecheck(
         repo_root,
         {"backend/app/routers/orders.py", "frontend/src/hooks/useAuth.ts"},
         enabled=True,
         which_fn=fake_which,
         run_fn=fake_run,
     )
-    assert notes == []
-    assert len(combined) == 16
-    assert {d["tool"] for d in combined} == {"basedpyright", "tsc"}
+    assert tc.status == "errors_found"
+    assert tc.failures == ()
+    assert any("65 diagnostic(s) in unedited files" in n for n in tc.notes)
+    assert len(tc.diagnostics) == 16
+    assert {d["tool"] for d in tc.diagnostics} == {"basedpyright", "tsc"}
+
+
+def test_typecheck_status_failures_unedited_errors_and_combination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Distinguish failed config/crash/timeout, unedited-only errors, edited errors, and combo."""
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='tc-status'\n", encoding="utf-8")
+    (tmp_path / "tsconfig.json").write_text(
+        '{"compilerOptions": {"strict": true, "baseUrl": "."}}\n', encoding="utf-8"
+    )
+    (tmp_path / "mod.py").write_text("def f(x: int) -> int:\n    return x\n", encoding="utf-8")
+    (tmp_path / "app.ts").write_text(
+        "export function g(x: number): number { return x; }\n", encoding="utf-8"
+    )
+    (tmp_path / "other.ts").write_text(
+        "export function h(x: number): number { return x; }\n", encoding="utf-8"
+    )
+    diff_ts = "--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n+export function g(x: number) {}\n"
+    diff_both = (
+        "--- a/mod.py\n+++ b/mod.py\n@@ -2 +2 @@\n+    return x\n"
+        + diff_ts
+    )
+
+    # 1. Real tsc TS5102 baseUrl failure -> failed (in both typecheck_notes and warnings)
+    monkeypatch.setattr(
+        "blastradius.verify_checks.shutil.which",
+        lambda n: f"/bin/{n}" if n == "tsc" else None,
+    )
+    monkeypatch.setattr(
+        "blastradius.verify_checks.subprocess.run",
+        lambda *_a, **_k: SimpleNamespace(
+            returncode=1,
+            stdout=(
+                "tsconfig.json(1,37): error TS5102: Option 'baseUrl' has been removed. "
+                "Please remove it from your configuration.\n"
+            ),
+            stderr="",
+        ),
+    )
+    _graph_cache.clear()
+    ts5102 = run_verify_edit_impact(diff_text=diff_ts, repo_path=str(tmp_path), run_typecheck=True)
+    assert ts5102["typecheck_status"] == "failed"
+    assert ts5102["typecheck_diagnostics"] == []
+    assert any("TS5102" in n for n in ts5102.get("typecheck_notes", []))
+    assert any("TS5102" in w for w in ts5102.get("warnings", []))
+
+    # 2. tsc stderr-only crash (returncode=2, zero parsed diagnostics) -> failed
+    monkeypatch.setattr(
+        "blastradius.verify_checks.subprocess.run",
+        lambda *_a, **_k: SimpleNamespace(
+            returncode=2, stdout="", stderr="Fatal error: out of memory\n"
+        ),
+    )
+    crash = run_verify_edit_impact(diff_text=diff_ts, repo_path=str(tmp_path), run_typecheck=True)
+    assert crash["typecheck_status"] == "failed"
+    assert any("exit code 2" in n for n in crash.get("typecheck_notes", []))
+    assert any("exit code 2" in w for w in crash.get("warnings", []))
+
+    # 3. basedpyright exit 3 (config error) -> failed
+    monkeypatch.setattr(
+        "blastradius.verify_checks.shutil.which",
+        lambda n: f"/bin/{n}" if n == "basedpyright" else None,
+    )
+    monkeypatch.setattr(
+        "blastradius.verify_checks.subprocess.run",
+        lambda *_a, **_k: SimpleNamespace(
+            returncode=3,
+            stdout='{"generalDiagnostics": []}',
+            stderr="Config file pyrightconfig.json could not be parsed\n",
+        ),
+    )
+    bp_cfg = run_verify_edit_impact(
+        diff_text="--- a/mod.py\n+++ b/mod.py\n@@ -2 +2 @@\n+    return x\n",
+        repo_path=str(tmp_path),
+        run_typecheck=True,
+    )
+    assert bp_cfg["typecheck_status"] == "failed"
+    assert any("exit code 3" in n for n in bp_cfg.get("typecheck_notes", []))
+    assert any("exit code 3" in w for w in bp_cfg.get("warnings", []))
+
+    # 4. Timeout -> failed
+    def _timeout_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=20)
+
+    monkeypatch.setattr("blastradius.verify_checks.subprocess.run", _timeout_run)
+    timed_out = run_verify_edit_impact(
+        diff_text="--- a/mod.py\n+++ b/mod.py\n@@ -2 +2 @@\n+    return x\n",
+        repo_path=str(tmp_path),
+        run_typecheck=True,
+    )
+    assert timed_out["typecheck_status"] == "failed"
+    assert any("timed out" in n.lower() for n in timed_out.get("typecheck_notes", []))
+    assert any("timed out" in w.lower() for w in timed_out.get("warnings", []))
+
+    # 5. Ordinary tsc error in edited file (returncode=2) -> errors_found (NOT failed)
+    monkeypatch.setattr(
+        "blastradius.verify_checks.shutil.which",
+        lambda n: f"/bin/{n}" if n == "tsc" else None,
+    )
+    monkeypatch.setattr(
+        "blastradius.verify_checks.subprocess.run",
+        lambda *_a, **_k: SimpleNamespace(
+            returncode=2,
+            stdout=(
+                "app.ts(1,10): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+            ),
+            stderr="",
+        ),
+    )
+    ts_err = run_verify_edit_impact(diff_text=diff_ts, repo_path=str(tmp_path), run_typecheck=True)
+    assert ts_err["typecheck_status"] == "errors_found"
+    assert len(ts_err["typecheck_diagnostics"]) == 1
+    assert not ts_err.get("warnings")
+
+    # 6. Type errors ONLY in unedited files -> passed + note reporting count
+    monkeypatch.setattr(
+        "blastradius.verify_checks.subprocess.run",
+        lambda *_a, **_k: SimpleNamespace(
+            returncode=2,
+            stdout=(
+                "other.ts(1,10): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+            ),
+            stderr="",
+        ),
+    )
+    unedited_only = run_verify_edit_impact(
+        diff_text=diff_ts, repo_path=str(tmp_path), run_typecheck=True
+    )
+    assert unedited_only["typecheck_status"] == "passed"
+    assert unedited_only["typecheck_diagnostics"] == []
+    assert any("1 diagnostic(s) in unedited files" in n for n in unedited_only["typecheck_notes"])
+    assert not unedited_only.get("warnings")
+
+    # 7. Multi-language combination: worst of failed > errors_found > passed
+    monkeypatch.setattr(
+        "blastradius.verify_checks.shutil.which",
+        lambda n: f"/bin/{n}" if n in ("basedpyright", "tsc") else None,
+    )
+
+    def _combo_bp_err_tsc_fail(cmd: list[str], **_k: object) -> SimpleNamespace:
+        if "basedpyright" in cmd[0]:
+            return SimpleNamespace(
+                returncode=1,
+                stdout=json.dumps({
+                    "generalDiagnostics": [{
+                        "file": "mod.py",
+                        "severity": "error",
+                        "message": "Bad return",
+                        "range": {"start": {"line": 1, "character": 4}},
+                    }]
+                }),
+                stderr="",
+            )
+        return SimpleNamespace(returncode=1, stdout="error TS18003: No inputs.\n", stderr="")
+
+    monkeypatch.setattr("blastradius.verify_checks.subprocess.run", _combo_bp_err_tsc_fail)
+    combo1 = run_verify_edit_impact(
+        diff_text=diff_both, repo_path=str(tmp_path), run_typecheck=True
+    )
+    assert combo1["typecheck_status"] == "failed"
+    assert any("TS18003" in w for w in combo1.get("warnings", []))
+
+    def _combo_bp_ok_tsc_err(cmd: list[str], **_k: object) -> SimpleNamespace:
+        if "basedpyright" in cmd[0]:
+            return SimpleNamespace(returncode=0, stdout='{"generalDiagnostics": []}', stderr="")
+        return SimpleNamespace(
+            returncode=2,
+            stdout="app.ts(1,10): error TS2322: Bad.\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr("blastradius.verify_checks.subprocess.run", _combo_bp_ok_tsc_err)
+    combo2 = run_verify_edit_impact(
+        diff_text=diff_both, repo_path=str(tmp_path), run_typecheck=True
+    )
+    assert combo2["typecheck_status"] == "errors_found"

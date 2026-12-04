@@ -16,7 +16,7 @@ from blastradius.indexer import (
     parse_file,
     parse_python_source,
 )
-from blastradius.verify_typecheck import execute_cli_typecheck
+from blastradius.verify_typecheck import TypecheckResult, execute_cli_typecheck
 
 _BREAKING_AST_CHANGES: frozenset[str] = frozenset({
     "signature_changed",
@@ -288,7 +288,7 @@ def run_cli_typecheck(
     relevant_files: set[str],
     *,
     enabled: bool = True,
-) -> tuple[list[dict[str, Any]], list[str]]:
+) -> TypecheckResult:
     """Run optional read-only basedpyright/pyright and tsc on relevant files."""
     return execute_cli_typecheck(
         repo_root,

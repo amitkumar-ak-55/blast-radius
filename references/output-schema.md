@@ -170,9 +170,12 @@ Compares predicted blast radius against unified diffs (`diff_text` or read-only 
   "test_recall": 1.0,
   "truncated": false,
   "typecheck_diagnostics": [],
+  "typecheck_status": "passed",
   "unmodified_predicted_files": []
 }
 ```
+
+`typecheck_status` is `"passed"`, `"errors_found"`, `"failed"`, or `"skipped"`. When both Python (`basedpyright`/`pyright`) and TypeScript (`tsc`) run, the combined status is the worst result across tools that ran (`failed` > `errors_found` > `passed`); `"skipped"` is returned only when no applicable binary (or `tsconfig.json` for TypeScript) is available or `run_typecheck=false`. Config/tool failures (`TS5xxx`, `TS18003`, `tsconfig*.json` errors, timeouts, crashes, or `basedpyright`/`pyright` exit code `>= 2`) set `"failed"` and are recorded in both `typecheck_notes` and `warnings`.
 
 ## `trace_error`
 

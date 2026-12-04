@@ -594,9 +594,12 @@ def verify_edit_impact_result(
         for bv in graph._boundary_violations
         if bv.client_file in relevant_files or bv.server_file in relevant_files
     ]
-    typecheck_diagnostics, typecheck_notes = run_cli_typecheck(
+    tc_result = run_cli_typecheck(
         repo_root, relevant_files, enabled=run_typecheck
     )
+    typecheck_diagnostics = list(tc_result.diagnostics)
+    typecheck_notes = list(tc_result.notes)
+    warnings.extend(tc_result.failures)
 
     all_lists = (
         actual_changed_files,
@@ -642,6 +645,7 @@ def verify_edit_impact_result(
         "test_recall": test_recall,
         "truncated": truncated,
         "typecheck_diagnostics": typecheck_diagnostics[:cap],
+        "typecheck_status": tc_result.status,
         "unmodified_predicted_files": unmodified_predicted_files[:cap],
     }
     if typecheck_notes:
