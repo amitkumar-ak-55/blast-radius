@@ -141,7 +141,7 @@
     ],
     "agent_prompt": "Change the `theme` prop of `ThemeIconButton` in `frontend/src/components/Navbar.tsx` from `\"light\" | \"dark\"` to a new `\"sepia\"` value, update the callers in `Navbar` and `page.tsx`, and keep tests passing.",
     "kind": "jsx_prop",
-    "test_command": "npx tsc --noEmit -p frontend/tsconfig.json"
+    "test_command": "npx --package typescript tsc --noEmit -p frontend/tsconfig.json"
   },
   {
     "id": "fs-ts-fetch-admin-users",
