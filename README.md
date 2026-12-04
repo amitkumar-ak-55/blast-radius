@@ -72,7 +72,7 @@ blastradius serve
 
 By default, `blastradius init` writes the portable `"command": "blastradius"` into `.mcp.json` and `.cursor/mcp.json` so configs stay shareable across machines and CI. If `blastradius` is not currently on `PATH`, `init` still writes the portable config and prints a `stderr` reminder to run `pipx ensurepath` (and restart your shell) or pass `--absolute-path` for a local machine-specific path. For `.claude/settings.json`, `init` selects a portable Python interpreter name (`python3` then `python` on POSIX; `python` then `py` on Windows; falling back to `python3`/`python` with a `stderr` warning if none is on `PATH`), and only writes an absolute interpreter path when `--absolute-path` is passed.
 
-The `pre_edit_guard.py` hook installed by `init` evaluates in under a millisecond in-process and always fails open (`exit 0`) once Python launches it. Note that if the configured interpreter name cannot be found on `PATH` (`exit 127` / Windows `9009`), that failure occurs before the script starts and cannot be caught inside `pre_edit_guard.py` (Claude Code reports non-`2` exits as non-blocking hook errors so edits still proceed). Each CLI invocation also pays Python interpreter startup (~80 ms measured on Windows), so end-to-end hook latency is dominated by interpreter startup, not the guard logic itself.
+The `pre_edit_guard.py` hook installed by `init` is stdlib-only and always fails open (`exit 0`) once Python launches it. Note that if the configured interpreter name cannot be found on `PATH` (`exit 127` / Windows `9009`), that failure occurs before the script starts and cannot be caught inside `pre_edit_guard.py` (Claude Code reports non-`2` exits as non-blocking hook errors so edits still proceed). End-to-end latency per hook trigger is dominated by Python interpreter startup rather than the guard evaluation itself.
 
 Or use `.mcp.json` (included in this repository):
 
@@ -268,23 +268,23 @@ Evaluated on the 26-file cross-stack monorepo **synthetic fixture built for this
 | Caller-file recall | 1.000 / 1.000 | 0.333 / 0.299 |
 | Caller-file precision | 0.938 / 0.921 | 1.000 / 0.750 |
 | Caller F1 | 0.967 / 0.957 | 0.500 / 0.421 |
-| Test-file recall | 1.000 / 1.000 | 0.500 / 0.542 |
+| Test-file recall | 1.000 / 1.000 | — |
 | Cold / Warm query latency | 691.1 ms / 375.7 ms | — |
 
 MCP schema overhead measured live from `mcp._tool_manager.list_tools()` (`ceil(chars / 3.8)`): `3,663 chars` (`964` est. tokens across 5 tools) vs. v0.5.0 baseline `5,040 chars` (`1,327` est. tokens across 9 tools), saving `363` estimated tokens (`-27.35%`).
 
-### Local Git Commit Replay Evaluation (9 code-only multi-file commits, `blastradius` history, n = 1 run/commit)
+### Local Git Commit Replay Evaluation (15 code-only multi-file commits, `blastradius` history, n = 1 run/commit)
 
-Replayed across 9 historical multi-file code commits in this repository (`git archive` read-only parent snapshots; highest parent-caller modified symbol targeted per commit):
+Replayed across 15 historical multi-file code commits in this repository (`git archive` read-only parent snapshots; highest parent-caller modified symbol targeted per commit):
 
 | Metric | BlastRadius v1.0.0 (Median / Mean) | Naive Lexical Grep Baseline (Median / Mean) |
 | --- | --- | --- |
-| Combined caller + test recall | 0.417 / 0.459 | 0.000 / 0.101 |
-| Test-file recall | 1.000 / 0.704 | 0.333 / 0.482 |
-| Combined precision | 0.143 / 0.229 | 0.000 / 0.138 |
-| Combined F1 | 0.250 / 0.267 | 0.000 / 0.116 |
+| Combined caller + test recall | 0.417 / 0.520 | 0.000 / 0.194 |
+| Test-file recall | 1.000 / 0.756 | 0.333 / 0.489 |
+| Combined precision | 0.067 / 0.280 | 0.000 / 0.096 |
+| Combined F1 | 0.125 / 0.311 | 0.000 / 0.093 |
 
-Milestone feature commits in a small library often create or update independent modules alongside a core change, capping single-symbol static F1 (`0.267` mean); historical `co_change_files` complements static traversal once multi-file commits accumulate. On git-replay, mean precision (`0.229`) is lower than mean recall (`0.459`) likely because static analysis is an over-approximation: it reports name-match-only candidates, transitive dependents, and cross-stack HTTP contracts that may not actually change in a given commit (false positives), while its transitive reach catches most truly-affected files (higher recall).
+Milestone feature commits in a small library often create or update independent modules alongside a core change, capping single-symbol static F1 (`0.311` mean); historical `co_change_files` complements static traversal once multi-file commits accumulate. On git-replay, mean precision (`0.280`) is lower than mean recall (`0.520`) likely because static analysis is an over-approximation: it reports name-match-only candidates, transitive dependents, and cross-stack HTTP contracts that may not actually change in a given commit (false positives), while its transitive reach catches most truly-affected files (higher recall).
 
 ### Live Agent A/B Harness
 
