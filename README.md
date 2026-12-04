@@ -273,18 +273,18 @@ Evaluated on the 26-file cross-stack monorepo **synthetic fixture built for this
 
 MCP schema overhead measured live from `mcp._tool_manager.list_tools()` (`ceil(chars / 3.8)`): `3,663 chars` (`964` est. tokens across 5 tools) vs. v0.5.0 baseline `5,040 chars` (`1,327` est. tokens across 9 tools), saving `363` estimated tokens (`-27.35%`).
 
-### Local Git Commit Replay Evaluation (15 code-only multi-file commits, `blastradius` history, n = 1 run/commit)
+### Local Git Commit Replay Evaluation (9 code-only multi-file commits from early `blastradius` history, n = 1 run/commit)
 
-Replayed across 15 historical multi-file code commits in this repository (`git archive` read-only parent snapshots; highest parent-caller modified symbol targeted per commit):
+Replayed across 9 pinned historical multi-file code commits from this repository's own early history ([git_replay_commits.json](benchmarks/tasks/git_replay_commits.json); `git archive` read-only parent snapshots; highest parent-caller modified symbol targeted per commit):
 
 | Metric | BlastRadius v1.0.0 (Median / Mean) | Naive Lexical Grep Baseline (Median / Mean) |
 | --- | --- | --- |
-| Combined caller + test recall | 0.417 / 0.520 | 0.000 / 0.194 |
-| Test-file recall | 1.000 / 0.756 | 0.333 / 0.489 |
-| Combined precision | 0.067 / 0.280 | 0.000 / 0.096 |
-| Combined F1 | 0.125 / 0.311 | 0.000 / 0.093 |
+| Combined caller + test recall | 0.417 / 0.459 | 0.000 / 0.101 |
+| Test-file recall | 1.000 / 0.704 | 0.333 / 0.482 |
+| Combined precision | 0.143 / 0.229 | 0.000 / 0.138 |
+| Combined F1 | 0.250 / 0.267 | 0.000 / 0.116 |
 
-Milestone feature commits in a small library often create or update independent modules alongside a core change, capping single-symbol static F1 (`0.311` mean); historical `co_change_files` complements static traversal once multi-file commits accumulate. On git-replay, mean precision (`0.280`) is lower than mean recall (`0.520`) likely because static analysis is an over-approximation: it reports name-match-only candidates, transitive dependents, and cross-stack HTTP contracts that may not actually change in a given commit (false positives), while its transitive reach catches most truly-affected files (higher recall).
+Milestone feature commits in a small library often create or update independent modules alongside a core change, capping single-symbol static F1 (`0.250` median / `0.267` mean); historical `co_change_files` complements static traversal once multi-file commits accumulate. On git-replay, precision (`0.143` median / `0.229` mean) is lower than recall (`0.417` median / `0.459` mean) likely because static analysis is an over-approximation: it reports name-match-only candidates, transitive dependents, and cross-stack HTTP contracts that may not actually change in a given commit (false positives), while its transitive reach catches most truly-affected files (higher recall).
 
 ### Live Agent A/B Harness
 

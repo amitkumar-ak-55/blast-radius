@@ -1,171 +1,6 @@
 {
-  "commit_count": 15,
+  "commit_count": 9,
   "commits": [
-    {
-      "commit": "843f54093c",
-      "expected_impacted": [
-        "src/blastradius/extractors/models.py",
-        "src/blastradius/verify_typecheck.py",
-        "tests/test_v07_nextjs_and_verifier.py"
-      ],
-      "expected_tests": [
-        "tests/test_v07_nextjs_and_verifier.py"
-      ],
-      "lexical_baseline": {
-        "f1": 0.0,
-        "precision": 0.0,
-        "recall": 0.0,
-        "test_recall": 0.0
-      },
-      "symbol": "extract_python_blind_spots",
-      "target_file": "src/blastradius/extractors/blind_spots.py",
-      "v1_graph": {
-        "f1": 0.069,
-        "precision": 0.0385,
-        "recall": 0.3333,
-        "test_recall": 1.0
-      }
-    },
-    {
-      "commit": "dd678be1f0",
-      "expected_impacted": [
-        "tests/test_v08_cochange_coverage_cli.py"
-      ],
-      "expected_tests": [
-        "tests/test_v08_cochange_coverage_cli.py"
-      ],
-      "lexical_baseline": {
-        "f1": 0.0,
-        "precision": 0.0,
-        "recall": 0.0,
-        "test_recall": 0.0
-      },
-      "symbol": "_upsert_claude_settings",
-      "target_file": "src/blastradius/cli.py",
-      "v1_graph": {
-        "f1": 1.0,
-        "precision": 1.0,
-        "recall": 1.0,
-        "test_recall": 1.0
-      }
-    },
-    {
-      "commit": "e0bf0e874a",
-      "expected_impacted": [
-        "src/blastradius/extractors/fastapi_resolver.py",
-        "tests/test_v06_graph_and_fastapi.py"
-      ],
-      "expected_tests": [
-        "tests/test_v06_graph_and_fastapi.py"
-      ],
-      "lexical_baseline": {
-        "f1": 0.0,
-        "precision": 0.0,
-        "recall": 0.0,
-        "test_recall": 0.0
-      },
-      "symbol": "_visit_func",
-      "target_file": "src/blastradius/extractors/blind_spots.py",
-      "v1_graph": {
-        "f1": 0.0,
-        "precision": 0.0,
-        "recall": 0.0,
-        "test_recall": 0.0
-      }
-    },
-    {
-      "commit": "b535ebd865",
-      "expected_impacted": [
-        "tests/test_v06_graph_and_fastapi.py"
-      ],
-      "expected_tests": [
-        "tests/test_v06_graph_and_fastapi.py"
-      ],
-      "lexical_baseline": {
-        "f1": 0.2222,
-        "precision": 0.125,
-        "recall": 1.0,
-        "test_recall": 1.0
-      },
-      "symbol": "BlastGraph",
-      "target_file": "src/blastradius/graph.py",
-      "v1_graph": {
-        "f1": 0.125,
-        "precision": 0.0667,
-        "recall": 1.0,
-        "test_recall": 1.0
-      }
-    },
-    {
-      "commit": "9ac7643b2f",
-      "expected_impacted": [
-        "src/blastradius/extractors/fastapi_pydantic.py",
-        "src/blastradius/extractors/nextjs_resolver.py",
-        "src/blastradius/verify_checks.py"
-      ],
-      "expected_tests": [],
-      "lexical_baseline": {
-        "f1": 0.0,
-        "precision": 0.0,
-        "recall": 0.0,
-        "test_recall": 1.0
-      },
-      "symbol": "_text",
-      "target_file": "src/blastradius/extractors/nextjs_react.py",
-      "v1_graph": {
-        "f1": 0.0714,
-        "precision": 0.04,
-        "recall": 0.3333,
-        "test_recall": 1.0
-      }
-    },
-    {
-      "commit": "d6df862887",
-      "expected_impacted": [
-        "src/blastradius/extractors/fastapi_resolver.py",
-        "tests/test_v06_graph_and_fastapi.py"
-      ],
-      "expected_tests": [
-        "tests/test_v06_graph_and_fastapi.py"
-      ],
-      "lexical_baseline": {
-        "f1": 0.0,
-        "precision": 0.0,
-        "recall": 0.0,
-        "test_recall": 0.0
-      },
-      "symbol": "_visit_func",
-      "target_file": "src/blastradius/extractors/blind_spots.py",
-      "v1_graph": {
-        "f1": 0.0,
-        "precision": 0.0,
-        "recall": 0.0,
-        "test_recall": 0.0
-      }
-    },
-    {
-      "commit": "323e093d92",
-      "expected_impacted": [
-        "tests/test_v08_cochange_coverage_cli.py"
-      ],
-      "expected_tests": [
-        "tests/test_v08_cochange_coverage_cli.py"
-      ],
-      "lexical_baseline": {
-        "f1": 0.125,
-        "precision": 0.0667,
-        "recall": 1.0,
-        "test_recall": 1.0
-      },
-      "symbol": "main",
-      "target_file": "src/blastradius/cli.py",
-      "v1_graph": {
-        "f1": 1.0,
-        "precision": 1.0,
-        "recall": 1.0,
-        "test_recall": 1.0
-      }
-    },
     {
       "commit": "49c4a37ba9",
       "expected_impacted": [
@@ -365,6 +200,33 @@
         "recall": 1.0,
         "test_recall": 1.0
       }
+    },
+    {
+      "commit": "0d38e161a0",
+      "expected_impacted": [
+        "src/blastradius/blast.py",
+        "src/blastradius/graph.py",
+        "src/blastradius/resolver.py",
+        "src/blastradius/server.py",
+        "tests/test_indexer_and_resolver.py"
+      ],
+      "expected_tests": [
+        "tests/test_indexer_and_resolver.py"
+      ],
+      "lexical_baseline": {
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "test_recall": 0.0
+      },
+      "symbol": "_expr_name",
+      "target_file": "src/blastradius/indexer.py",
+      "v1_graph": {
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "test_recall": 0.0
+      }
     }
   ],
   "mode": "git_replay",
@@ -378,49 +240,49 @@
   "summary": {
     "lexical_baseline_f1": {
       "max": 0.6667,
-      "mean": 0.093,
+      "mean": 0.1164,
       "median": 0.0,
       "min": 0.0
     },
     "lexical_baseline_precision": {
       "max": 0.8,
-      "mean": 0.0957,
+      "mean": 0.1383,
       "median": 0.0,
       "min": 0.0
     },
     "lexical_baseline_recall": {
-      "max": 1.0,
-      "mean": 0.1936,
+      "max": 0.5714,
+      "mean": 0.1005,
       "median": 0.0,
       "min": 0.0
     },
     "lexical_baseline_test_recall": {
       "max": 1.0,
-      "mean": 0.4889,
+      "mean": 0.4815,
       "median": 0.3333,
       "min": 0.0
     },
     "v1_f1": {
       "max": 1.0,
-      "mean": 0.3112,
-      "median": 0.125,
+      "mean": 0.267,
+      "median": 0.25,
       "min": 0.0
     },
     "v1_precision": {
       "max": 1.0,
-      "mean": 0.2804,
-      "median": 0.0667,
+      "mean": 0.229,
+      "median": 0.1429,
       "min": 0.0
     },
     "v1_recall": {
       "max": 1.0,
-      "mean": 0.5198,
+      "mean": 0.459,
       "median": 0.4167,
       "min": 0.0
     },
     "v1_test_recall": {
       "max": 1.0,
-      "mean": 0.7556,
+      "mean": 0.7037,
       "median": 1.0,
       "min": 0.0
     }

@@ -292,29 +292,69 @@ def _pick_highest_fanin_target(
     return best_file, best_line, best_sym
 
 
+def _load_pinned_git_replay_commits(repo_root: Path) -> list[str] | None:
+    """Return fixed commit SHAs from ``benchmarks/tasks/git_replay_commits.json`` if present."""
+    manifest = repo_root / "benchmarks" / "tasks" / "git_replay_commits.json"
+    if not manifest.is_file():
+        return None
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    raw = data.get("commits")
+    if not isinstance(raw, list):
+        return None
+    return [str(sha).strip() for sha in raw if str(sha).strip()]
+
+
 def run_git_replay_benchmark(
-    repo_root: Path, runs: int = 1, max_commits: int = 15
+    repo_root: Path,
+    runs: int = 1,
+    max_commits: int = 15,
+    pinned_commits: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Replay real code-only commits from ``repo_root`` using read-only ``git archive``."""
-    log_proc = subprocess.run(
-        [
-            "git", "-c", "core.quotepath=false", "log", "-n", "60",
-            "--no-merges", "--numstat", "--format=COMMIT:%ct:%H",
-        ],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
+    """Replay pinned (or recent) code-only commits from ``repo_root`` via ``git archive``."""
+    target_shas = (
+        pinned_commits
+        if pinned_commits is not None
+        else _load_pinned_git_replay_commits(repo_root)
     )
-    if log_proc.returncode != 0:
-        raise RuntimeError(f"git log failed in {repo_root}: {log_proc.stderr}")
+    if target_shas is not None:
+        log_chunks: list[str] = []
+        for sha in target_shas:
+            one_proc = subprocess.run(
+                [
+                    "git", "-c", "core.quotepath=false", "log", "-n", "1",
+                    "--numstat", "--format=COMMIT:%ct:%H", sha,
+                ],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if one_proc.returncode == 0 and one_proc.stdout:
+                log_chunks.append(one_proc.stdout)
+        log_stdout = "\n".join(log_chunks)
+    else:
+        log_proc = subprocess.run(
+            [
+                "git", "-c", "core.quotepath=false", "log", "-n", "60",
+                "--no-merges", "--numstat", "--format=COMMIT:%ct:%H",
+            ],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if log_proc.returncode != 0:
+            raise RuntimeError(f"git log failed in {repo_root}: {log_proc.stderr}")
+        log_stdout = log_proc.stdout
 
     commits_raw: list[tuple[str, set[str]]] = []
     block: list[str] = []
     cur_sha: str | None = None
-    for line in log_proc.stdout.splitlines():
+    for line in log_stdout.splitlines():
         if line.startswith("COMMIT:"):
             if cur_sha and block and (p := parse_git_numstat_log("\n".join(block))):
                 commits_raw.append((cur_sha, p[0][1]))

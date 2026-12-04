@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from blastradius import __version__
 from blastradius.server import (
@@ -191,3 +195,39 @@ def test_committed_fullstack_and_git_replay_benchmarks() -> None:
         git_eval["summary"]["v1_recall"]["mean"]
         > git_eval["summary"]["lexical_baseline_recall"]["mean"]
     )
+
+
+def test_pinned_git_replay_commits_exist_unless_shallow() -> None:
+    """Verify pinned 40-char git-replay SHAs exist on full clones; skip cleanly when shallow."""
+    manifest_path = BENCHMARKS_DIR / "tasks" / "git_replay_commits.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    commits = manifest["commits"]
+    assert len(commits) == 9
+    assert all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in commits)
+
+    shallow_proc = subprocess.run(
+        ["git", "rev-parse", "--is-shallow-repository"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if shallow_proc.returncode != 0:
+        pytest.skip("git repository metadata unavailable")
+    is_shallow = shallow_proc.stdout.strip().lower() == "true"
+
+    missing: list[str] = []
+    for sha in commits:
+        probe = subprocess.run(
+            ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode != 0:
+            missing.append(sha)
+
+    if missing and is_shallow:
+        pytest.skip("shallow git checkout; historical git-replay SHAs unavailable")
+    assert missing == [], f"Missing pinned git-replay commits in full clone: {missing}"
