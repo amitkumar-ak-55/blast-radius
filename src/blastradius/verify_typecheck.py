@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -171,6 +173,61 @@ def _combine_statuses(statuses: list[str]) -> str:
     return min(active, key=lambda s: _STATUS_PRECEDENCE.get(s, 99))
 
 
+def _find_local_bin(
+    search_dirs: tuple[Path, ...], names: tuple[str, ...]
+) -> tuple[str, str] | None:
+    """Find the first matching executable inside repo-local venv/node_modules dirs."""
+    is_win = sys.platform.startswith("win")
+    for tool_base in names:
+        cands = (f"{tool_base}.exe", f"{tool_base}.cmd", tool_base) if is_win else (tool_base,)
+        for directory in search_dirs:
+            for fname in cands:
+                cand = directory / fname
+                if cand.is_file():
+                    return tool_base, str(cand)
+    return None
+
+
+def _resolve_py_binary(
+    repo_root: Path, which_fn: Callable[[str], str | None]
+) -> tuple[str, str | None]:
+    """Prefer repo-local .venv/venv basedpyright/pyright before falling back to PATH."""
+    sub_dir = "Scripts" if sys.platform.startswith("win") else "bin"
+    hit = _find_local_bin(
+        (repo_root / ".venv" / sub_dir, repo_root / "venv" / sub_dir),
+        ("basedpyright", "pyright"),
+    )
+    if hit is not None:
+        return hit
+    for name in ("basedpyright", "pyright"):
+        if (global_hit := which_fn(name)) is not None:
+            return name, global_hit
+    return "", None
+
+
+def _resolve_tsc_binary(
+    repo_root: Path, tsconfig_dir: Path, which_fn: Callable[[str], str | None]
+) -> str | None:
+    """Prefer node_modules/.bin/tsc(.cmd) from tsconfig dir up to repo_root, then PATH."""
+    root_res = repo_root.resolve()
+    cur = tsconfig_dir.resolve()
+    bin_dirs: list[Path] = []
+    while cur.is_relative_to(root_res):
+        bin_dirs.append(cur / "node_modules" / ".bin")
+        if cur == root_res:
+            break
+        cur = cur.parent
+    hit = _find_local_bin(tuple(bin_dirs), ("tsc",))
+    return hit[1] if hit is not None else which_fn("tsc")
+
+
+def _build_tool_cmd(bin_path: str, args: list[str]) -> list[str]:
+    """Wrap Windows .cmd/.bat shims via cmd.exe /d /c so subprocess.run never hangs/fails."""
+    if sys.platform.startswith("win") and bin_path.lower().endswith((".cmd", ".bat")):
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", bin_path, *args]
+    return [bin_path, *args]
+
+
 def _run_py_typecheck(
     repo_root: Path,
     py_files: list[str],
@@ -178,14 +235,7 @@ def _run_py_typecheck(
     which_fn: Callable[[str], str | None],
     run_fn: Callable[..., Any],
 ) -> tuple[list[dict[str, Any]], list[str], list[str], str]:
-    py_tool_name = ""
-    py_bin = which_fn("basedpyright")
-    if py_bin is not None:
-        py_tool_name = "basedpyright"
-    else:
-        py_bin = which_fn("pyright")
-        if py_bin is not None:
-            py_tool_name = "pyright"
+    py_tool_name, py_bin = _resolve_py_binary(repo_root, which_fn)
 
     if py_bin is None:
         return [], ["basedpyright/pyright unavailable on PATH; skipped Python typecheck"], [], (
@@ -194,8 +244,9 @@ def _run_py_typecheck(
 
     try:
         proc = run_fn(
-            [py_bin, "--outputjson", *py_files],
+            _build_tool_cmd(py_bin, ["--outputjson", *py_files]),
             cwd=str(repo_root),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -219,10 +270,7 @@ def _run_py_typecheck(
     stderr_snippet = str(getattr(proc, "stderr", "") or "").strip().splitlines()
     if rc >= 2:
         detail = stderr_snippet[0] if stderr_snippet else f"exit code {rc}"
-        msg = (
-            f"{py_tool_name} failed with exit code {rc} ({detail}); "
-            "Python type check did not run properly"
-        )
+        msg = f"{py_tool_name} failed with exit code {rc} ({detail}); Python type check failed"
         return [], [msg], [msg], "failed"
 
     matched = parse_basedpyright_output(
@@ -245,8 +293,12 @@ def _run_ts_typecheck(
     which_fn: Callable[[str], str | None],
     run_fn: Callable[..., Any],
 ) -> tuple[list[dict[str, Any]], list[str], list[str], str]:
-    tsc_bin = which_fn("tsc")
     tsconfig = find_nearest_tsconfig(repo_root, ts_files)
+    tsc_bin = (
+        _resolve_tsc_binary(repo_root, tsconfig.parent, which_fn)
+        if tsconfig is not None
+        else which_fn("tsc")
+    )
     if tsc_bin is None or tsconfig is None:
         return [], ["tsc or tsconfig.json unavailable; skipped TypeScript typecheck"], [], (
             "skipped"
@@ -254,8 +306,9 @@ def _run_ts_typecheck(
 
     try:
         proc = run_fn(
-            [tsc_bin, "--noEmit", "--pretty", "false"],
+            _build_tool_cmd(tsc_bin, ["--noEmit", "--pretty", "false"]),
             cwd=str(tsconfig.parent),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -273,18 +326,12 @@ def _run_ts_typecheck(
     )
     rc = int(getattr(proc, "returncode", 0))
     if config_errors:
-        msg = (
-            f"tsc config/tool error ({config_errors[0]}); "
-            "TypeScript type check did not run properly"
-        )
+        msg = f"tsc config/tool error ({config_errors[0]}); TypeScript type check failed"
         return [], [msg], [msg], "failed"
     if rc != 0 and parsed_file_count == 0:
         err_lines = [ln.strip() for ln in combined_out.splitlines() if ln.strip()]
         detail = err_lines[0] if err_lines else f"exit code {rc}"
-        msg = (
-            f"tsc failed with exit code {rc} ({detail}); "
-            "TypeScript type check did not run properly"
-        )
+        msg = f"tsc failed with exit code {rc} ({detail}); TypeScript type check failed"
         return [], [msg], [msg], "failed"
 
     notes: list[str] = []

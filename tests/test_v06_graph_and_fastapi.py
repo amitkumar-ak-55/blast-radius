@@ -687,3 +687,73 @@ def test_blind_spot_traversal_skips_plain_static_depends_and_is_scoped(
     # Line 22 is inside clean_endpoint (21 is decorator, 22 is def)
     clean_blast = run_get_blast_radius("app.py", 22, repo_path=str(tmp_path))
     assert clean_blast["blind_spots"] == []
+
+
+def test_depth1_name_match_plus_three_hop_transparent_direct_path() -> None:
+    """Node with depth-1 name-match-only and 3-hop transparent direct path keeps depth=1 direct."""
+    from blastradius.indexer import Definition
+
+    facts = {
+        "target.py": FileFacts(
+            file="target.py",
+            line_count=5,
+            definitions=[
+                Definition(
+                    name="target_fn",
+                    qualified_name="target.target_fn",
+                    file="target.py",
+                    line_start=1,
+                    line_end=3,
+                    kind="function",
+                    signature="def target_fn()",
+                    docstring="",
+                )
+            ],
+        ),
+        "b1/__init__.py": FileFacts(file="b1/__init__.py", line_count=2),
+        "b2/__init__.py": FileFacts(file="b2/__init__.py", line_count=2),
+        "caller.py": FileFacts(
+            file="caller.py",
+            line_count=15,
+            definitions=[
+                Definition(
+                    name="run",
+                    qualified_name="caller.run",
+                    file="caller.py",
+                    line_start=4,
+                    line_end=14,
+                    kind="function",
+                    signature="def run()",
+                    docstring="",
+                )
+            ],
+        ),
+    }
+    edges = [
+        ResolvedEdge(
+            "caller.py",
+            "caller.run",
+            5,
+            "target.py",
+            "target.target_fn",
+            "call",
+            "name-match-only",
+        ),
+        ResolvedEdge(
+            "b1/__init__.py",
+            "b1",
+            1,
+            "target.py",
+            "target.target_fn",
+            "re_export",
+            "direct",
+        ),
+        ResolvedEdge("b2/__init__.py", "b2", 1, "b1/__init__.py", "b1", "re_export", "direct"),
+        ResolvedEdge("caller.py", "caller.run", 12, "b2/__init__.py", "b2", "call", "direct"),
+    ]
+    graph = BlastGraph(ResolutionResult(edges=edges, reexport_aliases={}), facts)
+    affected = {a.qualified_name: a for a in graph.get_reverse_dependencies("target.target_fn")}
+    result = affected["caller.run"]
+    assert result.depth == 1
+    assert result.confidence == "direct"
+    assert result.callsite_line == 12

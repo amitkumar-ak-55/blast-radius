@@ -8,11 +8,11 @@ Published as an open-source GitHub repository ([`amitkumar-ak-55/blast-radius`](
 
 ## Current Status Snapshot
 
-- **Current version:** `1.0.0` locally (`v0.1.0` and `v0.2.0` tagged on GitHub; awaiting CI verification on `v1.0.0` branch)
-- **Completed:** `v0.1.0`–`v0.5.0` (Python/TS indexing, architecture views, hidden contracts, risk calibration, post-edit verifier), `v0.6.0` (Pareto reverse traversal, LKG cache, FastAPI/Pydantic), `v0.7.0` (5-tool consolidation, Next.js/React, blind spots, diff containment, optional CLI typecheck), `v0.8.0` (Git co-change, passive `.coverage`/V8/Istanbul coverage, Claude `PreToolUse` hook, portable `blastradius init`/`doctor`/`serve`), and `v1.0.0` (`fullstack_rbac_repo` fixture, `--suite fullstack` & read-only `--mode git-replay` benchmarks)
-- **Verified locally (`win32`, Python `3.14.5`):** `pytest` (`89 passed, 3 skipped`), `ruff check`, `mypy src` (`29` source files), `evals/run_evals.py` (`6/6` task evals, `14+14` trigger cases), and `scripts/install_check.py --stdio`
-- **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on historical `f9ae19f` and `6669298` (`ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`); `v1.0.0` CI run pending branch push
-- **Next step:** push branch to GitHub and verify all 6 Linux/macOS/Windows CI matrix jobs pass on `v1.0.0`
+- **Current version:** `1.0.0` on `main` (PR #1 merged at `0ead1b5`; GitHub tags/releases `v0.1.0`, `v0.2.0`, and `v1.0.0` published)
+- **Completed:** `v0.1.0`–`v0.5.0` (Python/TS indexing, architecture views, hidden contracts, risk calibration, post-edit verifier), `v0.6.0` (Pareto reverse traversal, LKG cache, `_CACHE_VERSION = 6`, FastAPI/Pydantic), `v0.7.0` (consolidated 5-tool MCP surface: `get_blast_radius`, `get_symbol_context`, `verify_edit_impact`, `trace_error`, `get_architecture_view`; Next.js/React, blind spots, diff containment, optional CLI typecheck with `typecheck_status`), `v0.8.0` (Git co-change, passive `.coverage`/V8/Istanbul coverage, Claude `PreToolUse` hook, portable `blastradius init`/`doctor`/`serve`), and `v1.0.0` (`fullstack_rbac_repo` fixture, `--suite fullstack` & pinned 9-commit `--mode git-replay`)
+- **Verified locally (`win32`, Python `3.14.5`):** `pytest -q` (`99 passed, 3 skipped`), `mypy src/blastradius` (`30` source files), `ruff check src tests`, `evals/run_evals.py` (`6/6` task evals, `14+14` trigger cases), `blastradius doctor`, and `scripts/install_check.py --stdio`
+- **Verified in GitHub Actions CI:** 6/6 matrix jobs passed on PR #1 and merged `main` (`0ead1b5`, `ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.10`, `3.13`)
+- **Next step:** run live `benchmarks/run.py --mode agent` A/B evaluations when CLI/API quota is available
 
 ---
 
@@ -142,7 +142,7 @@ Each edge carries a confidence label (`direct`, `via-import`, `name-match-only`)
 
 ### 6.3 Storage, caching, and repository hygiene
 
-Parsed per-file AST facts (definitions, imports, raw call sites, type/decorator/string refs, line ranges) are cached under `<repo_root>/.blastradius/cache.json` keyed by each file's SHA-256 content hash, with `<repo_root>/.blastradius/.gitignore` containing `*`.
+Parsed per-file AST facts (definitions, imports, raw call sites, type/decorator/string refs, line ranges, framework metadata) are cached under `<repo_root>/.blastradius/cache.json` (`_CACHE_VERSION = 6`) keyed by each file's SHA-256 content hash, with `<repo_root>/.blastradius/.gitignore` containing `*`.
 
 Cache and discovery invariants:
 1. Prefer `git ls-files --cached --others --exclude-standard` when in a git repo with `git` installed; otherwise walk without following directory symlinks and apply a documented subset of `.gitignore`.
@@ -153,8 +153,8 @@ Cache and discovery invariants:
 
 ### 6.4 Query layer
 
-- Name-to-node lookup (`module.Class.method`, `Class.method`, bare name) and `NetworkX` directed graph + reverse adjacency lookup.
-- `get_blast_radius` accepts `int`, `list[int]`, or `"start-end"` line ranges, maps lines to innermost enclosing definitions (including decorator ranges), runs reverse BFS over call, import, inheritance, and type-reference edges, collects affected test files, sorts deterministically (`direct` -> `via-import` -> `name-match-only`, then path and line), and caps at `50` items (`truncated: bool`).
+- Name-to-node lookup (`module.Class.method`, `Class.method`, bare name) and `NetworkX` directed graph + reverse adjacency lookup exposed through the consolidated 5-tool MCP surface (`get_blast_radius`, `get_symbol_context`, `verify_edit_impact`, `trace_error`, `get_architecture_view`).
+- `get_blast_radius` accepts `int`, `list[int]`, or `"start-end"` line ranges, maps lines to innermost enclosing definitions (including decorator ranges), runs Pareto reverse BFS over call, import, inheritance, DI, contract, and type-reference edges, collects affected test files, sorts deterministically (`direct` -> `via-import` -> `name-match-only`, then path and line), and caps at `50` items (`truncated: bool`).
 - `v0.2` adds `trace_error` stack-frame parsing + mapping onto the same query layer.
 
 ### 6.5 Runtime: local MCP server
@@ -173,7 +173,7 @@ Every `repo_path`, `filepath`, and `scope` argument must resolve inside `repo_ro
 - **Zero-friction install:** `pyproject.toml` publishes `blastradius-skill` and `blastradius` console/uvx entry points, `.mcp.json` wires `uvx`, and `scripts/install_check.py --stdio` validates an end-to-end JSON-RPC handshake (`initialize`, `tools/list`, `tools/call`).
 - **Behavioral rules in `SKILL.md`:** instructs agents when to invoke BlastRadius (shared symbols, signature edits, multi-file refactors), when to skip it (trivial local variable renames), how to read `confidence` tags and `name-match-only`, and states the static completeness boundary.
 
-### 6.7 Repository layout (current + planned v0.4 extensions)
+### 6.7 Repository layout (`v1.0.0`)
 
 ```text
 blastradius/
@@ -184,20 +184,28 @@ blastradius/
 ├── README.md                 # limitations, Graphify diff, quickstart, static benchmarks
 ├── SKILL.md                  # agent trigger rules, confidence tags, completeness note
 ├── plan.md                   # this project plan
-├── pyproject.toml            # blastradius-skill package, ruff, mypy, pytest config
+├── pyproject.toml            # blastradius-skill 1.0.0 package, ruff, mypy, pytest config
 ├── src/blastradius/
-│   ├── __init__.py           # __version__ = "0.3.0" (bump to "0.4.0" in v0.4)
-│   ├── server.py             # FastMCP stdio server, repo_root resolution, path containment
+│   ├── __init__.py           # __version__ = "1.0.0"
+│   ├── server.py             # FastMCP stdio server (5 consolidated tools), repo_root resolution
+│   ├── cli.py                # CLI entry points: serve (default), init, doctor
 │   ├── indexer.py            # shared repo walk/git ls-files, Python ast facts, file guards
 │   ├── ts_parser.py          # tree-sitter TypeScript/TSX/JS/JSX parser
 │   ├── resolver.py           # Python + TS/JS imports, tsconfig paths, inheritance, MRO
-│   ├── graph.py              # NetworkX directed graph + reverse lookups
-│   ├── blast.py              # line-range mapping, reverse BFS, deterministic sort & cap
+│   ├── graph.py              # NetworkX directed graph + Pareto reverse traversal
+│   ├── blast.py              # line-range mapping, 2-tier hub packing, deterministic sort & cap
 │   ├── trace_error.py        # browser/Node/Python stack frame parser & caller mapper
-│   ├── architecture.py       # v0.3 graph-derived architecture views
-│   ├── risk.py               # v0.4 hidden contracts & explainable risk scorer
-│   ├── verify.py             # (planned v0.5) post-edit diff/test verifier & risk calibrator
-│   └── cache.py              # atomic SHA-256 cache & calibration store under .blastradius/
+│   ├── architecture.py       # graph-derived architecture & calibration views
+│   ├── risk.py               # hidden contracts & explainable risk scorer
+│   ├── verify.py             # post-edit diff/test verifier, typecheck status & risk calibrator
+│   ├── verify_checks.py      # diff containment & AST-diff change reconciliation
+│   ├── verify_typecheck.py   # optional local/PATH basedpyright/pyright/tsc runner
+│   ├── git_cochange.py       # time-decayed code-only Git co-change coupling
+│   ├── coverage_map.py       # symbol-keyed passive test coverage integration
+│   ├── coverage_parsers.py   # SQLite .coverage + V8/Istanbul coverage readers
+│   ├── cache.py              # atomic SHA-256 cache (_CACHE_VERSION = 6) & calibration store
+│   ├── extractors/           # FastAPI/Pydantic, Next.js/React, and Python/TS blind-spot extractors
+│   └── hooks/                # stdlib-only Claude PreToolUse guard (claude_pre_edit.py)
 ├── references/
 │   ├── limitations.md        # static AST limitations & completeness guarantee
 │   └── output-schema.md      # deterministic JSON schema for every tool
@@ -205,24 +213,28 @@ blastradius/
 │   └── install_check.py      # install, stdout-silence, and --stdio MCP smoke verifier
 ├── tests/
 │   ├── fixtures/
-│   │   ├── mini_repo/        # 12-file Python fixture repo
-│   │   ├── mini_ts_repo/     # TypeScript/TSX fixture repo
+│   │   ├── mini_repo/            # 12-file Python fixture repo
+│   │   ├── mini_ts_repo/         # TypeScript/TSX fixture repo
+│   │   ├── fullstack_rbac_repo/  # 26-file FastAPI + Next.js RBAC monorepo fixture
+│   │   ├── typecheck_samples/    # real captured basedpyright + tsc output samples
 │   │   ├── expected_outputs.json
 │   │   └── expected_outputs_ts.json
-│   └── test_*.py             # fixture exact-match, indexer/resolver, server/security, architecture, risk, evals, benchmarks
+│   └── test_*.py             # fixture exact-match, v0.6-v1.0 features, evals, benchmarks
 ├── evals/
 │   ├── run_evals.py          # executes all task eval graders & validates trigger cases
-│   ├── trigger-evals/cases.json  # 12 positive + 12 negative near-miss prompts
+│   ├── trigger-evals/cases.json  # 14 positive + 14 negative near-miss prompts
 │   └── <case-name>/          # 6 task evals (prompt.md, case.yaml, graders/grade.py)
 └── benchmarks/
     ├── repos.json            # 3 pinned Python repos (itsdangerous, pluggy, click)
     ├── repos_ts.json         # 2 pinned TS repos (ky, immer)
-    ├── tasks/tasks.json      # 18 Python refactoring tasks with test commands
-    ├── tasks/tasks_ts.json   # 8 TypeScript refactoring tasks
-    ├── run.py                # --mode static and --mode agent A/B harness
-    └── results/
-        ├── static_eval.json     # committed Python static benchmark (18 tasks, n=3)
-        └── static_eval_ts.json  # committed TypeScript static benchmark (8 tasks, n=3)
+    ├── tasks/
+    │   ├── tasks.json              # 18 Python refactoring tasks with test commands
+    │   ├── tasks_ts.json           # 8 TypeScript refactoring tasks
+    │   ├── tasks_fullstack.json    # 8 full-stack RBAC tasks
+    │   └── git_replay_commits.json # 9 pinned pre-v1.0.0 commits
+    ├── eval_modes.py         # full-stack static & pinned git-replay evaluators
+    ├── run.py                # --mode static, git-replay, and agent A/B harness
+    └── results/              # committed static_eval, static_eval_ts, fullstack_eval, git_replay_eval JSONs
 ```
 
 ---
@@ -230,7 +242,7 @@ blastradius/
 ## 7. Evaluation
 
 - [x] **Trigger evals (`evals/trigger-evals/cases.json`):** `14` positive prompts and `14` negative near-misses validated by `evals/run_evals.py` and `tests/test_evals.py`.
-- [x] **Task evals (`evals/*/graders/grade.py`):** `5` automated task eval cases on `tests/fixtures/mini_repo/` checking exact caller lists, confidence order before truncation, decorator edits, and signature/contract queries (`5/5` passing).
+- [x] **Task evals (`evals/*/graders/grade.py`):** `6` automated task eval cases (`mini_repo` + `mini_ts_repo`) checking exact caller lists, confidence order before truncation, decorator edits, signature/contract queries, and `trace_error` (`6/6` passing).
 - [x] **Static benchmark (`benchmarks/results/static_eval.json`):** `18` edit tasks (`6` each across `itsdangerous`, `pluggy`, `click`, `n = 3` runs/task) — median caller-file recall `1.000`, median confirmed precision `1.000`, median test-file recall `1.000` (`17/18` at `1.000`), median cold query `454.3 ms`, median warm query `238.8 ms`.
 - [ ] **Live agent A/B benchmark (`benchmarks/run.py --mode agent`):** run all `18` tasks × `3` runs per condition (`without_tools` vs `with_tools`) once API/Codex quota is available, measuring turns, tokens, wall time, false-positive impact, and test pass rate.
 
@@ -965,4 +977,56 @@ Repository [`amitkumar-ak-55/blast-radius`](https://github.com/amitkumar-ak-55/b
 - Added stdlib-only Claude `PreToolUse` guard (`src/blastradius/hooks/claude_pre_edit.py`) and onboarding CLI (`src/blastradius/cli.py`: `serve`, `init`, `doctor`).
 
 ### `v1.0.0` — Full-Stack RBAC Proof & Reproducible Benchmarks
-- Added the 26-file full-stack FastAPI + Pydantic + Next.js RBAC monorepo fixture (`tests/fixtures/fullstack_rbac_repo/`) and upgraded `benchmarks/run.py` / `benchmarks/eval_modes.py` with `--suite fullstack` and read-only `--mode git-replay` (`benchmarks/results/fullstack_eval.json`, `benchmarks/results/git_replay_eval.json`).
+- Added the 26-file full-stack FastAPI + Pydantic + Next.js RBAC monorepo fixture (`tests/fixtures/fullstack_rbac_repo/`) and upgraded `benchmarks/run.py` / `benchmarks/eval_modes.py` with `--suite fullstack` and pinned 9-commit read-only `--mode git-replay` (`benchmarks/results/fullstack_eval.json`, `benchmarks/results/git_replay_eval.json`).
+
+---
+
+## 15. Post-v1.0.0 Execution Roadmap (`v1.0.1` -> `v1.1.0`)
+
+Every step separates **proving the system** from **shipping it** and isolates work on a dedicated branch so `main` (`v1.0.0`) remains green.
+
+### Stage 1 — Clean Git Isolation & Hardening (`release/v1.0.1`)
+**Goal:** Lock down all uncommitted hardening and full-stack agent harness changes cleanly on a release branch before running live benchmarks.
+
+- **Sub-plan 1A: Branch & Core Hardening Commit**
+  - **Deliverables:** Create `release/v1.0.1` off `main`; commit `src/blastradius/verify_typecheck.py`, `plan.md`, `tests/test_v06_graph_and_fastapi.py`, and `tests/test_v07_nextjs_and_verifier.py` (sole author, zero stray files).
+  - **Exit Criteria:** Clean partial commit; no code outside scope.
+- **Sub-plan 1B: Benchmark Harness Commit & Full Gate**
+  - **Deliverables:** Fix two pre-smoke harness issues in `benchmarks/run.py` & `benchmarks/fullstack_agent.py` if approved (use `sys.executable` + `startup_timeout_sec=30` + `required=true` in `_build_codex_cmd`, and update `_TOOL_REMINDER` to reference `get_symbol_context` instead of removed `get_symbol_callers`); commit `benchmarks/fullstack_agent.py`, `benchmarks/run.py`, `benchmarks/tasks/tasks_fullstack.json`, and `tests/test_v10_fullstack_benchmark.py`.
+  - **Exit Criteria:** `git status` clean; `pytest -q` (`100 passed, 3 skipped`), `mypy src/blastradius`, `ruff check src tests benchmarks scripts evals`, and 6/6 CI matrix green on PR.
+
+### Stage 2 — Live Full-Stack Agent A/B Proof (`benchmarks/results/agent_ab_eval.json`)
+**Goal:** Measure real Codex CLI (`without_tools` vs. `with_tools`) net tokens, turns, pass rate, wrong-file edits, and line-level `out_of_scope_lines` on `fullstack_rbac_repo`.
+
+- **Sub-plan 2A: 1-Task Smoke Verification (`fs-ts-theme-icon-btn`)**
+  - **Deliverables:** Run 1 task (`--suite fullstack --mode agent --task-ids fs-ts-theme-icon-btn --runs 1 --out ...agent_ab_smoke.json`) in an isolated temp copy.
+  - **Exit Criteria:** `with_tools` trial connects to BlastRadius MCP (`mcp_tool_calls >= 1`, no silent MCP startup fallback); JSON schema validates cleanly.
+- **Sub-plan 2B: Full 5-Task Live A/B Suite**
+  - **Deliverables:** Run all 5 tasks in `benchmarks/tasks/tasks_fullstack.json` that define `agent_prompt` (`fs-py-get-current-user`, `fs-py-require-role`, `fs-py-token-payload`, `fs-contract-read-me`, `fs-ts-theme-icon-btn`); commit exact unedited raw output to `benchmarks/results/agent_ab_eval.json` (plus any harness notes, reporting honest trade-offs per task).
+  - **Exit Criteria:** `benchmarks/results/agent_ab_eval.json` committed with per-task & summary turns, net tokens, pass rate, `wrong_edit_count`, and `median_out_of_scope_lines`.
+
+### Stage 3 — `v1.0.1` Package Polish & Trusted PyPI Release
+**Goal:** Publish `blastradius-skill==1.0.1` via GitHub Actions OIDC Trusted Publishing and verify zero-friction `uvx` install.
+
+- **Sub-plan 3A: Docs, Version Bump & Wheel Verification**
+  - **Deliverables:** Document observed 5-task A/B metrics honestly in `README.md` (strictly citing `benchmarks/results/agent_ab_eval.json`, repo, task count, run count); bump `version = "1.0.1"` in `pyproject.toml` and `__version__ = "1.0.1"` in `src/blastradius/__init__.py` (keep `blastradius` & `blastradius-skill` entry points unchanged); verify wheel & sdist install in a fresh isolated venv (`install_check.py --stdio`).
+  - **Exit Criteria:** Clean local build + clean-venv smoke pass + `ruff` / `mypy` / `pytest` green.
+- **Sub-plan 3B: Trusted Publishing Workflow (`.github/workflows/publish.yml`)**
+  - **Deliverables:** Two-job release workflow on `v*` tags: `build` (`uv build` -> upload `dist/` artifact with zero publish permissions) and `publish` (`permissions: id-token: write`, `environment: pypi`, `uv publish --trusted-publishing always`). Rehearse against TestPyPI / clean wheel install first.
+  - **Exit Criteria:** Dry-run/TestPyPI rehearsal passes cleanly before tagging `v1.0.1`.
+- **Sub-plan 3C: Merge, Tag `v1.0.1` & Live `uvx` / IDE Smoke**
+  - **Deliverables:** Merge `release/v1.0.1` -> `main`, watch all 6 CI jobs pass, push tag `v1.0.1`, confirm `publish.yml` uploads to PyPI, then verify `uvx blastradius-skill doctor` in a fresh temp directory and test `blastradius init` in a live IDE session.
+  - **Exit Criteria:** `uvx blastradius-skill doctor` returns `[OK]` on clean PATH and GitHub Release `v1.0.1` is published.
+
+### Stage 4 — `v1.1.0` High-Leverage Accuracy Upgrades (`feat/v1.1-contracts`)
+**Goal:** Close real recall/precision gaps shown in benchmarks while preserving 5-tool schema backwards compatibility (`_CACHE_VERSION` bumped on any `FileFacts` schema change; <400 lines per new extractor module).
+
+- **Sub-plan 4A: SQLAlchemy / Alembic + Prisma / Drizzle `db_table` Contracts**
+  - **Deliverables:** New extractor `src/blastradius/extractors/sqlalchemy_prisma.py` (+ resolver wiring) emitting `db_table` hidden contracts in `BlastGraph.get_hidden_contracts`; bump `_CACHE_VERSION` in `cache.py`; unit & fixture tests.
+  - **Exit Criteria:** All existing tests pass + new `db_table` coupling tests pass with deterministic sorting.
+- **Sub-plan 4B: Dataclass / TypedDict Additive vs. Breaking Precision Fix**
+  - **Deliverables:** Refine field/attribute access vs. constructor call matching and additive-default classification (`risk.py`, `resolver.py`, `verify_checks.py`) to improve hub-commit precision (such as `FileFacts`) without dropping true callers.
+  - **Exit Criteria:** Improved F1 on `benchmarks/results/git_replay_eval.json` and zero regression on `benchmarks/results/fullstack_eval.json`.
+- **Sub-plan 4C: Next.js Server Actions (`"use server"`) Extractor**
+  - **Deliverables:** New extractor module `src/blastradius/extractors/nextjs_server_actions.py` linking `"use server"` functions and form/client invocations across App Router files + unit tests.
+  - **Exit Criteria:** Clean `pytest`, `mypy src/blastradius`, `ruff check`, and 6/6 CI matrix pass before merging `v1.1.0`.
