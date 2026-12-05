@@ -319,6 +319,26 @@ python benchmarks/run.py --suite fullstack --mode static --runs 3
 python benchmarks/run.py --mode git-replay --runs 1 --max-commits 15
 ```
 
+### Real-World Weak-Model A/B Trial (When to Use vs. When to Skip)
+
+To test whether BlastRadius genuinely lifts low-tier models rather than relying on frontier reasoning, we ran a 3-task A/B trial (`benchmarks/results/real_projects_ab_eval.json`) on two real local repositories (a Python FastAPI backend and a React/Tailwind frontend) using `opencode v2.4.5` with `opencode/hy4-flash-free` at its lowest effort setting (no thinking).
+
+| Task | Condition | Passed | Turns | Tool Calls (MCP) | Total Input Tokens (Uncached / Cached) | Output Tokens | Diff Lines | Wall Time |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Task 1: 11-file FastAPI `Depends` ripple** (`require_permission`) | Plain (A) | PASS | 49 | 48 (0) | 1,304,148 (52,820 / 1,251,328) | 3,041 | 60 (+30/-30) | 265.8s |
+| **Task 1: 11-file FastAPI `Depends` ripple** (`require_permission`) | **BlastRadius (B)** | **PASS** | **17 (-65.3%)** | **31 (2)** | **233,033 (-82.1%)** (26,185 / 206,848) | **2,472 (-18.7%)** | 63 (+33/-30) | **99.8s (2.66× faster)** |
+| **Task 3: 2-line localized Tailwind tweak** (`AuctionPanel.jsx`) | Plain (A) | PASS | 3 | 2 (0) | 16,775 (2,951 / 13,824) | 471 | 4 (+2/-2) | 14.1s |
+| **Task 3: 2-line localized Tailwind tweak** (`AuctionPanel.jsx`) | BlastRadius (B) | PASS | 17 (+14) | 21 (5) | 413,366 (43,702 / 369,664) | 2,670 | 4 (+2/-2) | 96.1s (+82.0s) |
+| **Task 2: 7-file JSX prop rename** (`StatCard`) | Plain (A) | PASS | 6 | 17 (0) | 60,968 (11,304 / 49,664) | 1,020 | 38 (+19/-19) | 29.0s |
+| **Task 2: 7-file JSX prop rename** (`StatCard`) | BlastRadius (B)* | FAIL | 11 | 13 (**0**) | 113,569 (22,561 / 91,008) | 1,024 | 0 (+0/-0) | 63.5s |
+
+*All passing runs produced `0` out-of-scope diff lines.*
+
+**What this trial proved (honestly):**
+- **Multi-file dependency ripples (Task 1):** Two MCP calls gave a weak model the exact 10 dependent route files upfront instead of 30+ blind grep/read loops—cutting total input tokens by **82.1%** (uncached **-50.4%**, cached **-83.5%**), turns by **65.3%**, and wall time by **62.4% (2.66× faster)**.
+- **Trivial single-file edits (Task 3):** Forcing BlastRadius on a 2-line localized UI tweak added **+14 turns** and **+82s** for the exact same 4-line diff. This empirically validates `SKILL.md`'s rule: **skip BlastRadius for small single-file edits**.
+- **Client harness & parser findings (Task 2 & `v1.1.2`):** \*In `opencode v2.4.5`, MCP tools are wrapped inside a JS `execute` sandbox rather than exposed as native JSON tools; on Task 2 the weak model failed to invoke the sandbox wrapper (`mcp_tool_calls: 0`) and exited without editing. The trial also exposed 17 `.jsx` partial-parse warnings caused by raw `&` characters in JSX text and URL attributes—fixed in `v1.1.2` (`144/144` `.js`/`.jsx` files now parse with `0` warnings).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
