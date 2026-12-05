@@ -49,8 +49,14 @@ from blastradius.cache import (
 from blastradius.coverage_map import merge_runtime_coverage_tests
 from blastradius.git_cochange import get_cochange_suggestions
 from blastradius.graph import BlastGraph, build_graph
-from blastradius.indexer import FileFacts, iter_source_files, parse_file, posix_rel
-from blastradius.resolver import resolve_references
+from blastradius.indexer import (
+    MAX_FILE_BYTES,
+    FileFacts,
+    iter_source_files,
+    parse_file,
+    posix_rel,
+)
+from blastradius.resolver import iter_ts_config_files, resolve_references
 from blastradius.risk import (
     assess_change_risk_result,
     get_hidden_contracts_result,
@@ -89,7 +95,10 @@ _CALIBRATION_WRITE_TOOL = (
 )
 
 # In-memory cache keyed by resolved repo_root string.
-_graph_cache: dict[str, tuple[BlastGraph, dict[str, FileFacts], dict[str, str]]] = {}
+# Value: (graph, file facts, source hashes, tsconfig/jsconfig hashes).
+_graph_cache: dict[
+    str, tuple[BlastGraph, dict[str, FileFacts], dict[str, str], dict[str, str]]
+] = {}
 _stale_files_cache: dict[str, list[dict[str, str]]] = {}
 
 
@@ -213,6 +222,14 @@ async def _extract_mcp_roots(ctx: Any | None) -> list[Path]:
     return paths
 
 
+def _hash_indexable_file(fpath: Path) -> str:
+    """Hash a file without reading oversized files; track their size instead."""
+    size = fpath.stat().st_size
+    if size > MAX_FILE_BYTES:
+        return f"oversized:{size}"
+    return compute_file_hash(fpath)
+
+
 def _collect_current_hashes(repo_root: Path) -> tuple[dict[str, str], dict[str, Path]]:
     """Return ({posix_rel: sha256}, {posix_rel: Path}) for all indexable source files."""
     hashes: dict[str, str] = {}
@@ -220,11 +237,23 @@ def _collect_current_hashes(repo_root: Path) -> tuple[dict[str, str], dict[str, 
     for fpath in iter_source_files(repo_root):
         rel = posix_rel(fpath, repo_root)
         try:
-            hashes[rel] = compute_file_hash(fpath)
+            hashes[rel] = _hash_indexable_file(fpath)
             paths[rel] = fpath
         except OSError as exc:
             print(f"[blastradius] warning: cannot hash {rel}: {exc}", file=sys.stderr)
     return hashes, paths
+
+
+def _collect_config_hashes(repo_root: Path) -> dict[str, str]:
+    """Return deterministic SHA-256 hashes for repo-contained TS/JS config files."""
+    hashes: dict[str, str] = {}
+    for cfg_path in iter_ts_config_files(repo_root):
+        rel = posix_rel(cfg_path, repo_root)
+        try:
+            hashes[rel] = _hash_indexable_file(cfg_path)
+        except OSError as exc:
+            print(f"[blastradius] warning: cannot hash {rel}: {exc}", file=sys.stderr)
+    return hashes
 
 
 def _prior_valid_facts(
@@ -259,16 +288,30 @@ def ensure_graph_state(
     root_key = str(repo_root)
 
     current_hashes, path_map = _collect_current_hashes(repo_root)
+    current_config_hashes = _collect_config_hashes(repo_root)
 
     if root_key in _graph_cache:
-        mem_graph, mem_facts, mem_hashes = _graph_cache[root_key]
+        mem_graph, mem_facts, mem_hashes, mem_config_hashes = _graph_cache[root_key]
         changed, deleted = get_stale_files(mem_hashes, current_hashes)
-        if not changed and not deleted:
+        config_changed = mem_config_hashes != current_config_hashes
+        if not changed and not deleted and not config_changed:
             return (
                 mem_graph,
-                _collect_warnings(mem_facts),
+                _collect_warnings(mem_facts) + list(mem_graph.warnings),
                 list(_stale_files_cache.get(root_key, [])),
             )
+        if not changed and not deleted:
+            # Config-only change: facts are unchanged, so only re-resolve and rebuild.
+            resolution = resolve_references(mem_facts, repo_root)
+            graph = build_graph(resolution, mem_facts)
+            _graph_cache[root_key] = (
+                graph,
+                mem_facts,
+                dict(mem_hashes),
+                current_config_hashes,
+            )
+            warnings = _collect_warnings(mem_facts) + list(graph.warnings)
+            return graph, warnings, list(_stale_files_cache.get(root_key, []))
         base_facts = dict(mem_facts)
         prior_hashes = dict(mem_hashes)
         disk_entries: dict[str, Any] = {
@@ -347,13 +390,18 @@ def ensure_graph_state(
             )
 
     stale_files.sort(key=lambda s: s["file"])
-    warnings = _collect_warnings(file_facts) + lkg_warnings
     if not save_cache(repo_root, new_cache_entries):
-        warnings.append("cache write failed; running with in-memory index")
+        lkg_warnings.append("cache write failed; running with in-memory index")
 
     resolution = resolve_references(file_facts, repo_root)
     graph = build_graph(resolution, file_facts)
-    _graph_cache[root_key] = (graph, file_facts, effective_hashes)
+    warnings = _collect_warnings(file_facts) + lkg_warnings + list(graph.warnings)
+    _graph_cache[root_key] = (
+        graph,
+        file_facts,
+        effective_hashes,
+        current_config_hashes,
+    )
     _stale_files_cache[root_key] = list(stale_files)
     return graph, warnings, stale_files
 
@@ -425,7 +473,7 @@ def run_get_blast_radius(
         parsed_lines = parse_modified_lines(modified_lines)
         graph, warnings, stale_files = ensure_graph_state(repo_root)
         validate_risk_target(rel_filepath, parsed_lines, graph)
-        _, mem_facts, mem_hashes = _graph_cache[str(repo_root.resolve())]
+        _, mem_facts, mem_hashes, _ = _graph_cache[str(repo_root.resolve())]
         result = compute_blast_radius(
             rel_filepath,
             parsed_lines,

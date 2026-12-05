@@ -37,6 +37,7 @@ class FastApiResolution:
     edges: tuple[ResolvedEdge, ...]
     resolved_routes: dict[tuple[str, int, str], list[ContractEndpoint]]
     pydantic_models: dict[str, PydanticModelInfo]
+    warnings: tuple[str, ...] = ()
 
 
 def _identify_pydantic_models(
@@ -202,12 +203,15 @@ def resolve_fastapi_pydantic(
             _emit_depends(posix_file, dep.caller_symbol, dep, posix_file)
 
     # Router prefixes and inherited dependencies across single and nested mounts.
-    router_prefix: dict[tuple[str, str], str] = {}
+    # Keep every mounted prefix so one router included under /v1 and /v2 exposes both.
+    router_prefix: dict[tuple[str, str], set[str]] = {}
     router_deps: dict[tuple[str, str], list[tuple[str, DependsRef]]] = {}
+    own_prefix: dict[tuple[str, str], set[str]] = {}
     for posix_file, facts in sorted(file_facts.items()):
         for ri in facts.router_inits:
             key = (posix_file, ri.var_name)
-            router_prefix[key] = ri.prefix
+            router_prefix[key] = set()
+            own_prefix[key] = {ri.prefix}
             router_deps[key] = [(posix_file, d) for d in ri.dependencies]
 
     mounted_children: list[
@@ -225,19 +229,31 @@ def resolve_fastapi_pydantic(
                 (parent_key, child_key, mount.prefix, mount.dependencies, posix_file)
             )
 
-    own_prefix = dict(router_prefix)
     own_deps = {k: list(v) for k, v in router_deps.items()}
+    mount_warnings: list[str] = []
+    _MAX_ROUTER_PREFIXES = 32
     for _ in range(8):
         changed = False
         for parent_key, child_key, mount_prefix, mount_deps, mount_file in mounted_children:
-            p_pref = router_prefix.get(parent_key, "")
-            c_own_pref = own_prefix.get(child_key, "")
-            composed = _join_url_paths(p_pref, mount_prefix, c_own_pref)
-            if composed == "/" and not (p_pref or mount_prefix or c_own_pref):
-                composed = ""
-            if router_prefix.get(child_key, "") != composed:
-                router_prefix[child_key] = composed
-                changed = True
+            child_prefixes = router_prefix.setdefault(child_key, set())
+            parent_prefixes = router_prefix.get(parent_key) or own_prefix.get(
+                parent_key, {""}
+            )
+            for p_pref in sorted(parent_prefixes):
+                for c_own_pref in sorted(own_prefix.get(child_key, {""})):
+                    composed = _join_url_paths(p_pref, mount_prefix, c_own_pref)
+                    if composed == "/" and not (p_pref or mount_prefix or c_own_pref):
+                        composed = ""
+                    if composed in child_prefixes:
+                        continue
+                    if len(child_prefixes) >= _MAX_ROUTER_PREFIXES:
+                        mount_warnings.append(
+                            f"router {child_key[1]} has more than {_MAX_ROUTER_PREFIXES} "
+                            "mounted prefixes; some route paths are omitted"
+                        )
+                        continue
+                    child_prefixes.add(composed)
+                    changed = True
             combined_deps = (
                 list(router_deps.get(parent_key, []))
                 + [(mount_file, d) for d in mount_deps]
@@ -250,25 +266,37 @@ def resolve_fastapi_pydantic(
         if not changed:
             break
 
+    for child_key, prefixes in sorted(router_prefix.items()):
+        if len(prefixes) > 1:
+            mount_warnings.append(
+                f"ambiguous router mount: {child_key[1]} is mounted under multiple "
+                f"prefixes: {', '.join(sorted(prefixes))}"
+            )
+
     resolved_routes: dict[tuple[str, int, str], list[ContractEndpoint]] = {}
     for posix_file, facts in sorted(file_facts.items()):
         for rd in facts.route_declarations:
             r_key = _resolve_router_ref(
                 rd.router_var, posix_file, file_facts, import_map, module_index, resolve_rel_mod
             ) or (posix_file, rd.router_var)
-            pref = router_prefix.get(r_key, "")
-            full_path = _join_url_paths(pref, rd.raw_path)
-            resolved_routes.setdefault((posix_file, rd.line, rd.handler_symbol), []).append(
-                ContractEndpoint(
-                    protocol="http",
-                    role="server",
-                    method=rd.http_method,
-                    path=full_path,
-                    symbol=rd.handler_symbol,
-                    file=posix_file,
-                    line=rd.line,
-                )
+            route_prefixes = (
+                router_prefix.get(r_key) or own_prefix.get(r_key) or {""}
             )
+            for pref in sorted(route_prefixes):
+                full_path = _join_url_paths(pref, rd.raw_path)
+                resolved_routes.setdefault(
+                    (posix_file, rd.line, rd.handler_symbol), []
+                ).append(
+                    ContractEndpoint(
+                        protocol="http",
+                        role="server",
+                        method=rd.http_method,
+                        path=full_path,
+                        symbol=rd.handler_symbol,
+                        file=posix_file,
+                        line=rd.line,
+                    )
+                )
             for dep_origin_file, dep in router_deps.get(r_key, []):
                 _emit_depends(posix_file, rd.handler_symbol, dep, dep_origin_file)
             if rd.response_model_expr:
@@ -317,4 +345,5 @@ def resolve_fastapi_pydantic(
         edges=tuple(edges),
         resolved_routes=resolved_routes,
         pydantic_models=pydantic_models,
+        warnings=tuple(dict.fromkeys(mount_warnings)),
     )

@@ -92,6 +92,7 @@ class CallSite:
     enclosing_function: str  # scope stack joined with '.', or "" for module-level
     snippet: str = ""
     receiver_type: str = ""  # statically known local type for receiver if any
+    locally_shadowed: bool = False  # name is bound by a parameter or local assignment
 
 
 @dataclass
@@ -795,6 +796,80 @@ def _extract_py_client_endpoint(
     )
 
 
+def _target_names(node: ast.expr) -> set[str]:
+    """Return names bound by an assignment, loop, or pattern target."""
+    if isinstance(node, ast.Name):
+        return {node.id}
+    if isinstance(node, ast.Starred):
+        return _target_names(node.value)
+    if isinstance(node, (ast.Tuple, ast.List)):
+        names: set[str] = set()
+        for elt in node.elts:
+            names.update(_target_names(elt))
+        return names
+    return set()
+
+
+def _collect_python_local_bindings(body: list[ast.stmt]) -> set[str]:
+    """Collect names bound in a function body without descending into nested scopes."""
+    bound: set[str] = set()
+    declared_global: set[str] = set()
+    stack: list[ast.AST] = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, ast.comprehension):
+            stack.append(node.iter)
+            stack.extend(node.ifs)
+            continue
+        if isinstance(node, ast.Global):
+            declared_global.update(node.names)
+            continue
+        if isinstance(node, ast.Nonlocal):
+            bound.update(node.names)
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound.add(alias.asname or alias.name.split(".")[0])
+            continue
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                bound.update(_target_names(target))
+        elif isinstance(node, ast.AnnAssign):
+            bound.update(_target_names(node.target))
+        elif isinstance(node, ast.AugAssign):
+            bound.update(_target_names(node.target))
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            bound.update(_target_names(node.target))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    bound.update(_target_names(item.optional_vars))
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name:
+                bound.add(node.name)
+        elif isinstance(node, ast.NamedExpr):
+            bound.update(_target_names(node.target))
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                bound.update(_target_names(target))
+        elif isinstance(node, ast.MatchAs):
+            if node.name:
+                bound.add(node.name)
+        elif isinstance(node, ast.MatchStar):
+            if node.name:
+                bound.add(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            if node.rest:
+                bound.add(node.rest)
+        stack.extend(ast.iter_child_nodes(node))
+    return bound - declared_global
+
+
 class _FactExtractor(ast.NodeVisitor):
     """AST visitor extracting definitions, imports, calls, and local type hints."""
 
@@ -810,6 +885,7 @@ class _FactExtractor(ast.NodeVisitor):
         self._scope_stack: list[str] = []
         self._kind_stack: list[str] = []
         self._local_types_stack: list[dict[str, str]] = [{}]
+        self._function_bindings_stack: list[set[str]] = []
         self._module_globals: set[str] = set(module_globals or ())
 
     @property
@@ -819,6 +895,12 @@ class _FactExtractor(ast.NodeVisitor):
     @property
     def _current_locals(self) -> dict[str, str]:
         return self._local_types_stack[-1]
+
+    def _is_locally_shadowed(self, name: str) -> bool:
+        """True when a name is bound by a parameter or local assignment."""
+        if name in ("self", "super"):
+            return False
+        return any(name in bindings for bindings in self._function_bindings_stack)
 
     def _make_qualified(self, name: str) -> str:
         module_prefix = module_path_for_file(self.file)
@@ -860,8 +942,21 @@ class _FactExtractor(ast.NodeVisitor):
                         line=dec.lineno,
                         enclosing_function=scope_for_call,
                         snippet=_snippet_at(self._lines, dec.lineno),
+                        locally_shadowed=self._is_locally_shadowed(name.split(".", 1)[0]),
                     )
                 )
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        """Visit a lambda body with its parameters marked as local bindings."""
+        args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+        names = {a.arg for a in args}
+        if node.args.vararg is not None:
+            names.add(node.args.vararg.arg)
+        if node.args.kwarg is not None:
+            names.add(node.args.kwarg.arg)
+        self._function_bindings_stack.append(names)
+        self.visit(node.body)
+        self._function_bindings_stack.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._visit_func(node)
@@ -906,6 +1001,11 @@ class _FactExtractor(ast.NodeVisitor):
         # Enter function scope with parameter type annotations recorded locally
         local_types: dict[str, str] = {}
         all_args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+        parameter_names = {a.arg for a in all_args}
+        if node.args.vararg is not None:
+            parameter_names.add(node.args.vararg.arg)
+        if node.args.kwarg is not None:
+            parameter_names.add(node.args.kwarg.arg)
         for a in all_args:
             if a.annotation:
                 ann_name = _annotated_type_name(a.annotation)
@@ -918,6 +1018,8 @@ class _FactExtractor(ast.NodeVisitor):
         self._scope_stack.append(node.name)
         self._kind_stack.append(kind)
         self._local_types_stack.append(local_types)
+        local_bindings = parameter_names | _collect_python_local_bindings(node.body)
+        self._function_bindings_stack.append(local_bindings)
 
         for a in all_args:
             if a.annotation:
@@ -928,6 +1030,7 @@ class _FactExtractor(ast.NodeVisitor):
         for stmt in node.body:
             self.visit(stmt)
 
+        self._function_bindings_stack.pop()
         self._local_types_stack.pop()
         self._kind_stack.pop()
         self._scope_stack.pop()
@@ -1127,6 +1230,7 @@ class _FactExtractor(ast.NodeVisitor):
                     enclosing_function=self._current_scope,
                     snippet=_snippet_at(self._lines, node.lineno),
                     receiver_type=receiver_type,
+                    locally_shadowed=self._is_locally_shadowed(raw.split(".", 1)[0]),
                 )
             )
         env_hit = _extract_env_key_from_call(node)

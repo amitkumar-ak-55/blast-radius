@@ -297,7 +297,7 @@ def test_concurrent_sessions_and_worktree_isolation(tmp_path: Path) -> None:
         assert (main_repo / ".blastradius" / "cache.json").is_file()
         assert (wt_repo / ".blastradius" / "cache.json").is_file()
 
-        _, mem_facts, _ = _graph_cache[str(main_repo.resolve())]
+        _, mem_facts, _, _ = _graph_cache[str(main_repo.resolve())]
         # Ensure two distinct PIDs keep separate snapshots intact alongside active_session.json
         assert record_pre_edit_snapshot(
             main_repo,
