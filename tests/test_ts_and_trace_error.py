@@ -327,3 +327,37 @@ def test_trace_error_truncation_errors_and_mcp_registration(tmp_path: Path) -> N
     assert buf.getvalue() == ""
     assert mcp_res["in_repo_frames"] == 1
     assert "trace_error" in {t.name for t in mcp._tool_manager.list_tools()}
+
+
+def test_jsx_raw_ampersand_text_and_attr_urls_parse_cleanly_while_real_errors_remain() -> None:
+    """Raw '&' in JSX text/attrs recovers without masking real TS/JSX syntax errors."""
+    from blastradius.ts_parser import parse_ts_source
+
+    valid_jsx = (
+        'import { helper } from "./helper";\n'
+        "export function Banner({ saving }) {\n"
+        "  const ok = saving && helper();\n"
+        "  return (\n"
+        "    <>\n"
+        '      <img src="https://example.com/photo?auto=format&fit=crop&w=800&q=85" '
+        'alt="hero" />\n'
+        "      <p>Terms & Conditions</p>\n"
+        "      <button disabled={saving}>{saving && <span>Wait</span>} Save & Continue</button>\n"
+        "    </>\n"
+        "  );\n"
+        "}\n"
+    )
+    facts = parse_ts_source("src/Banner.jsx", valid_jsx, valid_jsx.splitlines())
+    assert facts.parse_status == "ok", facts.warnings
+    assert facts.warnings == []
+    assert any(d.name == "Banner" for d in facts.definitions)
+    assert any(c.raw_name == "helper" for c in facts.calls)
+
+    broken_expr = "export const bad = a & ;\n"
+    bad_facts = parse_ts_source("src/Broken.jsx", broken_expr, broken_expr.splitlines())
+    assert bad_facts.parse_status == "parse_error_stale"
+    assert any("syntax error" in w for w in bad_facts.warnings)
+
+    unclosed = "export function Broken() { return <p>hi;\n"
+    unclosed_facts = parse_ts_source("src/Unclosed.jsx", unclosed, unclosed.splitlines())
+    assert unclosed_facts.parse_status == "parse_error_stale"
