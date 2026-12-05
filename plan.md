@@ -6,6 +6,8 @@
 > - **Quality & CI Gates:** `pytest -q`, `mypy src/blastradius` (strict `disallow_untyped_defs = true`), `ruff check src tests scripts evals benchmarks`, `python evals/run_evals.py`, `python scripts/install_check.py --stdio`
 > - **Benchmark Baselines (`Windows`):** `fullstack_eval.json` (`8` tasks, `n=3`) median `confirmed_f1 = 0.9667` (`v1_f1 = 0.9667`); `git_replay_eval.json` `9` commits (`n=1`; `42bf481693` on `@dataclass FileFacts`: `v1_graph` P=`0.3846` / R=`0.7143` / F1=`0.5000` / TestR=`1.0000` vs `ast_routed` P=`1.0000` / R=`0.2857` / F1=`0.4444` / TestR=`1.0000`, `actual_change = "dataclass_schema_additive"`)
 > - **Cache Schema:** `_CACHE_VERSION = 9` in `src/blastradius/cache.py`
+>
+> **v1.1.2 patch:** `.jsx` raw-ampersand recovery in `ts_parser.py` (`144/144` `.js`/`.jsx` files parse with `0` warnings; `135 passed`) and committed `benchmarks/results/real_projects_ab_eval.json`.
 
 ---
 
