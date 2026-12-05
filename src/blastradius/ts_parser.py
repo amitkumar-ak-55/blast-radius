@@ -1347,12 +1347,58 @@ class _TsFactExtractor:
             self._visit_node(ch)
 
 
+def _is_jsx_ampersand_error(node: tree_sitter.Node, buf: bytearray) -> bool:
+    """True when tree-sitter-typescript rejects a raw '&' inside JSX text or JSX attr strings."""
+    if node.type != "ERROR" or node.parent is None:
+        return False
+    raw = bytes(buf[node.start_byte : node.end_byte])
+    if not raw.startswith(b"&") or raw.startswith(b"&&"):
+        return False
+    parent = node.parent
+    if parent.type in ("jsx_element", "jsx_fragment"):
+        return True
+    return (
+        parent.type == "string"
+        and parent.parent is not None
+        and parent.parent.type in ("jsx_attribute", "jsx_element")
+    )
+
+
+def _parse_ts_tree(parser: tree_sitter.Parser, src_bytes: bytes) -> tree_sitter.Tree:
+    """Parse TS/TSX bytes, recovering from tree-sitter's strict JSX '&' entity rule."""
+    tree = parser.parse(src_bytes)
+    if not tree.root_node.has_error or parser is not _TSX_PARSER:
+        return tree
+
+    buf = bytearray(src_bytes)
+    for _ in range(32):
+        offsets: list[int] = []
+        stack = [tree.root_node]
+        while stack:
+            n = stack.pop()
+            if n.type == "ERROR":
+                if _is_jsx_ampersand_error(n, buf):
+                    offsets.append(n.start_byte)
+            elif n.is_missing:
+                return tree
+            if n.has_error:
+                stack.extend(n.children)
+        if not offsets:
+            return tree
+        for off in offsets:
+            buf[off] = ord(" ")
+        tree = parser.parse(bytes(buf))
+        if not tree.root_node.has_error:
+            return tree
+    return tree
+
+
 def parse_ts_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     """Parse already-decoded TypeScript/TSX/JS/JSX source text into FileFacts."""
     # Parse .js with TSX grammar so React/CRA files with JSX in .js parse without errors.
     parser = _TSX_PARSER if posix.endswith((".tsx", ".jsx", ".js", ".mjs")) else _TS_PARSER
     src_bytes = source.encode("utf-8")
-    tree = parser.parse(src_bytes)
+    tree = _parse_ts_tree(parser, src_bytes)
     mod_globals = _collect_ts_module_globals(tree.root_node, src_bytes)
     extractor = _TsFactExtractor(posix, source, lines, module_globals=mod_globals)
     if tree.root_node.has_error:
