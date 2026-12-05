@@ -2,7 +2,7 @@
 
 Covers module-level and inline ``"use server"`` extraction, form/hook/call
 bindings, refined client boundary semantics, RPC contract surfaces, combined
-Prisma -> action -> client traversal, and cache round-trip at version 9.
+Prisma -> action -> client traversal, and cache round-trip at version 10.
 """
 
 from __future__ import annotations
@@ -376,7 +376,7 @@ def test_prisma_to_server_action_to_client_two_hop(tmp_path: Path) -> None:
     assert ("api_contract", "RPC server_action://app/actions.ts#createOrder") in contracts
 
 
-def test_cache_round_trip_version_9_and_crlf_bom_parity(tmp_path: Path) -> None:
+def test_cache_round_trip_version_10_and_crlf_bom_parity(tmp_path: Path) -> None:
     base = tmp_path / "base"
     crlf = tmp_path / "crlf_bom"
     source = (
@@ -424,7 +424,7 @@ def test_cache_round_trip_version_9_and_crlf_bom_parity(tmp_path: Path) -> None:
     assert serialize_file_facts(base_action) == serialize_file_facts(crlf_action)
 
     cache_raw = json.loads((crlf / ".blastradius" / "cache.json").read_text(encoding="utf-8"))
-    assert cache_raw["_version"] == _CACHE_VERSION == 9
+    assert cache_raw["_version"] == _CACHE_VERSION == 10
     payload = cache_raw["files"]["app/actions.ts"]["facts"]
     assert payload["has_use_server"] is True
     assert payload["server_action_defs"]

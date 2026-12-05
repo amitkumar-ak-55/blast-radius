@@ -192,8 +192,15 @@ class BlastGraph:
             self._db_tables_by_name.setdefault(rec.table_name, []).append(rec)
         self._bare_name_index: dict[str, list[str]] = {}
         self._file_to_symbols: dict[str, list[str]] = {}
+        self.identity_collisions: dict[str, list[str]] = {}
+        self.warnings: list[str] = list(resolution.warnings)
 
         self._populate_nodes(file_facts, resolution.jsx_prop_slots)
+        self.warnings.extend(
+            f"ambiguous graph identity {qn}: declared in {', '.join(files)}; "
+            f"keeping {files[0]}"
+            for qn, files in sorted(self.identity_collisions.items())
+        )
         self._populate_edges(resolution.edges)
         self._env_by_key: dict[str, list[EnvKeyRef]] = {}
         self._state_by_key: dict[tuple[str, str], list[StateAccess]] = {}
@@ -204,6 +211,18 @@ class BlastGraph:
             resolution.extra_client_endpoints,
         )
 
+    def _add_identity_node(self, qn: str, **attrs: Any) -> None:
+        """Add a node once and record when distinct files claim the same identity."""
+        if qn in self._graph:
+            kept_file = str(self._graph.nodes[qn].get("file", ""))
+            new_file = str(attrs.get("file", ""))
+            if kept_file != new_file:
+                files = self.identity_collisions.setdefault(qn, [kept_file])
+                if new_file not in files:
+                    files.append(new_file)
+            return
+        self._graph.add_node(qn, **attrs)
+
     def _populate_nodes(
         self,
         file_facts: dict[str, FileFacts],
@@ -211,7 +230,7 @@ class BlastGraph:
     ) -> None:
         """Add module nodes, definition nodes, and JSX prop slot nodes."""
         for slot_qn, slot_file in (jsx_prop_slots or {}).items():
-            self._graph.add_node(
+            self._add_identity_node(
                 slot_qn,
                 file=slot_file,
                 line_start=0,
@@ -226,7 +245,7 @@ class BlastGraph:
             )
         for table_name in sorted(self._db_tables_by_name):
             table_node = f"TABLE:{table_name}"
-            self._graph.add_node(
+            self._add_identity_node(
                 table_node,
                 file="",
                 line_start=0,
@@ -239,9 +258,9 @@ class BlastGraph:
                 return_annotation="",
                 base_classes=[],
             )
-        for posix_file, facts in file_facts.items():
+        for posix_file, facts in sorted(file_facts.items()):
             mod_qn = module_path_for_file(posix_file)
-            self._graph.add_node(
+            self._add_identity_node(
                 mod_qn,
                 file=posix_file,
                 line_start=1,
@@ -257,7 +276,7 @@ class BlastGraph:
 
             for defn in facts.definitions:
                 qn = defn.qualified_name
-                self._graph.add_node(
+                self._add_identity_node(
                     qn,
                     file=defn.file,
                     line_start=defn.line_start,

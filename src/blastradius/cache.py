@@ -55,7 +55,7 @@ from blastradius.indexer import (
 
 _CACHE_DIR_NAME = ".blastradius"
 _CACHE_FILE_NAME = "cache.json"
-_CACHE_VERSION = 9
+_CACHE_VERSION = 10
 _CALIBRATION_FILE_NAME = "calibration.json"
 _CALIBRATION_VERSION = 1
 _ACTIVE_SESSION_FILE_NAME = "active_session.json"

@@ -337,6 +337,100 @@ def _collect_ts_module_globals(root: tree_sitter.Node, src_bytes: bytes) -> set[
     return names
 
 
+def _binding_pattern_names(node: tree_sitter.Node, src_bytes: bytes) -> set[str]:
+    """Collect identifiers bound by an identifier or destructuring pattern."""
+    ntype = node.type
+    if ntype in ("identifier", "type_identifier", "shorthand_property_identifier_pattern"):
+        return {_node_text(node, src_bytes)}
+    if ntype == "assignment_pattern":
+        left = node.child_by_field_name("left")
+        if left is None and node.named_children:
+            left = node.named_children[0]
+        return _binding_pattern_names(left, src_bytes) if left is not None else set()
+    if ntype == "pair_pattern":
+        value = node.child_by_field_name("value")
+        if value is None and node.named_children:
+            value = node.named_children[-1]
+        return _binding_pattern_names(value, src_bytes) if value is not None else set()
+    if ntype in ("object_pattern", "array_pattern", "rest_pattern"):
+        names: set[str] = set()
+        for child in node.named_children:
+            names.update(_binding_pattern_names(child, src_bytes))
+        return names
+    return set()
+
+
+def _parameter_names(params_node: tree_sitter.Node | None, src_bytes: bytes) -> set[str]:
+    """Return names bound by a function's formal parameters."""
+    if params_node is None:
+        return set()
+    if params_node.type == "identifier":
+        return {_node_text(params_node, src_bytes)}
+    names: set[str] = set()
+    for child in params_node.named_children:
+        if child.type in ("required_parameter", "optional_parameter", "rest_parameter"):
+            pattern = child.child_by_field_name("pattern")
+            if pattern is None and child.named_children:
+                pattern = child.named_children[0]
+            if pattern is not None:
+                names.update(_binding_pattern_names(pattern, src_bytes))
+        else:
+            names.update(_binding_pattern_names(child, src_bytes))
+    return names
+
+
+def _collect_ts_local_bindings(
+    body: tree_sitter.Node | None,
+    src_bytes: bytes,
+) -> set[str]:
+    """Collect variable bindings in a function body without entering nested scopes."""
+    if body is None:
+        return set()
+    bound: set[str] = set()
+    stack: list[tree_sitter.Node] = list(body.named_children)
+    while stack:
+        node = stack.pop()
+        ntype = node.type
+        if ntype in (
+            "function_declaration",
+            "generator_function_declaration",
+            "class_declaration",
+            "abstract_class_declaration",
+        ):
+            name = node.child_by_field_name("name")
+            if name is not None:
+                bound.add(_node_text(name, src_bytes))
+            continue
+        if ntype in ("function_expression", "arrow_function"):
+            continue
+        if ntype == "variable_declarator":
+            name = node.child_by_field_name("name")
+            if name is not None:
+                bound.update(_binding_pattern_names(name, src_bytes))
+            continue
+        if ntype == "catch_clause":
+            parameter = node.child_by_field_name("parameter")
+            if parameter is not None:
+                bound.update(_binding_pattern_names(parameter, src_bytes))
+        elif ntype == "for_in_statement":
+            left = node.child_by_field_name("left")
+            if left is not None:
+                if left.type == "variable_declaration":
+                    stack.extend(left.named_children)
+                else:
+                    bound.update(_binding_pattern_names(left, src_bytes))
+        elif ntype == "assignment_expression":
+            left = node.child_by_field_name("left")
+            if left is not None and left.type == "identifier":
+                bound.add(_node_text(left, src_bytes))
+        elif ntype == "enum_declaration":
+            name = node.child_by_field_name("name")
+            if name is not None:
+                bound.add(_node_text(name, src_bytes))
+        stack.extend(node.named_children)
+    return bound
+
+
 class _TsFactExtractor:
     """Tree-sitter walker producing normalized FileFacts for TS/TSX/JS/JSX."""
 
@@ -354,6 +448,7 @@ class _TsFactExtractor:
         self._scope_stack: list[str] = []
         self._kind_stack: list[str] = []
         self._local_types_stack: list[dict[str, str]] = [{}]
+        self._function_bindings_stack: list[set[str]] = []
         self._module_globals: set[str] = set(module_globals or ())
         self._pending_overloads: dict[tuple[str, str], list[dict[str, object]]] = {}
 
@@ -364,6 +459,12 @@ class _TsFactExtractor:
     @property
     def _current_locals(self) -> dict[str, str]:
         return self._local_types_stack[-1]
+
+    def _is_locally_shadowed(self, name: str) -> bool:
+        """True when a name is bound by a parameter or local declaration."""
+        if name in ("this", "super"):
+            return False
+        return any(name in bindings for bindings in self._function_bindings_stack)
 
     def _qualify(self, name: str) -> str:
         mod_prefix = module_path_for_file(self.file)
@@ -411,6 +512,7 @@ class _TsFactExtractor:
                         line=ln,
                         enclosing_function=self._current_scope,
                         snippet=snippet_at(self._lines, ln),
+                        locally_shadowed=self._is_locally_shadowed(name.split(".", 1)[0]),
                     )
                 )
 
@@ -796,8 +898,13 @@ class _TsFactExtractor:
         self._kind_stack.append(kind)
         self._local_types_stack.append(dict(local_types))
         body = node.child_by_field_name("body")
+        local_bindings = _parameter_names(params_node, self.src_bytes) | (
+            _collect_ts_local_bindings(body, self.src_bytes)
+        )
+        self._function_bindings_stack.append(local_bindings)
         if body is not None:
             self._visit_node(body)
+        self._function_bindings_stack.pop()
         self._local_types_stack.pop()
         self._kind_stack.pop()
         self._scope_stack.pop()
@@ -1281,6 +1388,7 @@ class _TsFactExtractor:
                             enclosing_function=self._current_scope,
                             snippet=snippet_at(self._lines, ln),
                             receiver_type=receiver_type,
+                            locally_shadowed=self._is_locally_shadowed(raw.split(".", 1)[0]),
                         )
                     )
                     if self._scope_stack and "." in raw:
@@ -1316,6 +1424,7 @@ class _TsFactExtractor:
                             line=ln,
                             enclosing_function=self._current_scope,
                             snippet=snippet_at(self._lines, ln),
+                            locally_shadowed=self._is_locally_shadowed(raw.split(".", 1)[0]),
                         )
                     )
             targs = node.child_by_field_name("type_arguments")
@@ -1336,9 +1445,22 @@ class _TsFactExtractor:
                             line=ln,
                             enclosing_function=self._current_scope,
                             snippet=snippet_at(self._lines, ln),
+                            locally_shadowed=self._is_locally_shadowed(raw.split(".", 1)[0]),
                         )
                     )
             self._visit_children(node)
+            return
+        if ntype in ("arrow_function", "function_expression"):
+            params = node.child_by_field_name("parameters")
+            if params is None:
+                params = node.child_by_field_name("parameter")
+            body = node.child_by_field_name("body")
+            bindings = _parameter_names(params, self.src_bytes) | (
+                _collect_ts_local_bindings(body, self.src_bytes)
+            )
+            self._function_bindings_stack.append(bindings)
+            self._visit_children(node)
+            self._function_bindings_stack.pop()
             return
         self._visit_children(node)
 
