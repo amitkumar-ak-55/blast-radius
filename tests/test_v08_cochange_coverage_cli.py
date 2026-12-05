@@ -307,7 +307,8 @@ def test_concurrent_sessions_and_worktree_isolation(tmp_path: Path) -> None:
             modified_lines=[1],
             change_type="signature",
             mutation_kind="breaking_change",
-            pid=91001,
+            target_symbols=[], predicted_sites=[], predicted_tests=[],
+            breaking_files=[], risk_factors=[], pid=91001,
         )
         assert record_pre_edit_snapshot(
             main_repo,
@@ -317,7 +318,8 @@ def test_concurrent_sessions_and_worktree_isolation(tmp_path: Path) -> None:
             modified_lines=[2],
             change_type="internal_body",
             mutation_kind="additive_compatible",
-            pid=91002,
+            target_symbols=[], predicted_sites=[], predicted_tests=[],
+            breaking_files=[], risk_factors=[], pid=91002,
         )
         snap_a = load_pre_edit_snapshot(main_repo, "app.py", pid=91001)
         snap_b = load_pre_edit_snapshot(main_repo, "app.py", pid=91002)

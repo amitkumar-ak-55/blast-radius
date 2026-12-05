@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -25,6 +26,7 @@ except ImportError:  # pragma: no cover — compatibility with mcp v1.x
 from blastradius.blast import (
     DEFAULT_CAP,
     DEFAULT_MAX_TOKENS,
+    _compute_blast_radius_full,
     canonicalize_dict,
     compute_blast_radius,
     get_symbol_callers_result,
@@ -37,17 +39,24 @@ from blastradius.blast import (
 from blastradius.cache import (
     build_cache_entry,
     compute_file_hash,
+    contained_cache_path,
     deserialize_file_facts,
     get_stale_files,
     load_cache,
     record_pre_edit_snapshot,
     save_cache,
 )
+from blastradius.coverage_map import merge_runtime_coverage_tests
 from blastradius.git_cochange import get_cochange_suggestions
 from blastradius.graph import BlastGraph, build_graph
 from blastradius.indexer import FileFacts, iter_source_files, parse_file, posix_rel
 from blastradius.resolver import resolve_references
-from blastradius.risk import assess_change_risk_result, get_hidden_contracts_result
+from blastradius.risk import (
+    assess_change_risk_result,
+    get_hidden_contracts_result,
+    score_prediction,
+    validate_risk_target,
+)
 from blastradius.trace_error import trace_error_result
 from blastradius.verify import get_calibration_status_result, verify_edit_impact_result
 from blastradius.architecture import get_architecture_view_result
@@ -246,6 +255,7 @@ def ensure_graph_state(
 ) -> tuple[BlastGraph, list[str], list[dict[str, str]]]:
     """Return (BlastGraph, warnings, stale_files) preserving LKG facts on syntax errors."""
     repo_root = repo_root.resolve()
+    contained_cache_path(repo_root)
     root_key = str(repo_root)
 
     current_hashes, path_map = _collect_current_hashes(repo_root)
@@ -414,9 +424,8 @@ def run_get_blast_radius(
         rel_filepath = normalize_rel_filepath(filepath, repo_root)
         parsed_lines = parse_modified_lines(modified_lines)
         graph, warnings, stale_files = ensure_graph_state(repo_root)
-        root_key = str(repo_root.resolve())
-        cached_entry = _graph_cache.get(root_key)
-        mem_facts_for_cov = cached_entry[1] if cached_entry is not None else None
+        validate_risk_target(rel_filepath, parsed_lines, graph)
+        _, mem_facts, mem_hashes = _graph_cache[str(repo_root.resolve())]
         result = compute_blast_radius(
             rel_filepath,
             parsed_lines,
@@ -426,16 +435,10 @@ def run_get_blast_radius(
             change_type=change_type,
             mutation_kind=mutation_kind,
             max_tokens=max_tokens,
-            file_facts=mem_facts_for_cov,
+            file_facts=mem_facts,
         )
-        risk_res = assess_change_risk_result(
-            rel_filepath,
-            parsed_lines,
-            graph,
-            cap=cap,
-            repo_root=repo_root,
-            calibrated=calibrated,
-        )
+        breaking = _compute_blast_radius_full(rel_filepath, parsed_lines, graph, repo_root)
+        risk_res = score_prediction(breaking, graph, cap, repo_root, calibrated)
         static_affected_files = {
             str(entry.get("file", ""))
             for entry in result.get("affected", [])
@@ -456,25 +459,49 @@ def run_get_blast_radius(
         result["total_contracts"] = risk_res["total_contracts"]
         warnings = list(warnings) + list(risk_res.get("warnings", []))
 
-        if cached_entry is not None:
-            _, mem_facts, mem_hashes = cached_entry
-            if rel_filepath in mem_facts:
-                high_fan_in = sorted({
-                    f
-                    for f, syms in graph._file_to_symbols.items()
-                    if any(len(graph.get_callers(qn)) >= 5 for qn in syms)
-                })
-                record_pre_edit_snapshot(
-                    repo_root,
-                    rel_filepath,
-                    mem_hashes.get(rel_filepath, ""),
-                    mem_facts[rel_filepath],
-                    modified_lines=parsed_lines,
-                    change_type=change_type,
-                    mutation_kind=mutation_kind,
-                    edit_scope=result.get("edit_scope"),
-                    high_fan_in_files=high_fan_in,
+        if any(item["file"] == rel_filepath for item in stale_files):
+            warnings.append("pre-edit baseline unavailable for an unparseable target")
+        else:
+            prediction = breaking
+            if (change_type, mutation_kind) != ("signature", "breaking_change"):
+                prediction = _compute_blast_radius_full(
+                    rel_filepath, parsed_lines, graph, repo_root, change_type, mutation_kind
                 )
+            _, symbols, _, sites, static_tests = prediction
+            tests = result["test_files"]
+            if len(tests) == cap and result["truncated"]:
+                tests = [
+                    asdict(t)
+                    for t in merge_runtime_coverage_tests(
+                        repo_root,
+                        mem_facts,
+                        symbols,
+                        [s.qualified_name for s in sites],
+                        static_tests,
+                    )
+                ]
+            high_fan_in = sorted(
+                f
+                for f, syms in graph._file_to_symbols.items()
+                if any(len(graph.get_callers(qn)) >= 5 for qn in syms)
+            )
+            if not record_pre_edit_snapshot(
+                repo_root,
+                rel_filepath,
+                mem_hashes[rel_filepath],
+                mem_facts[rel_filepath],
+                modified_lines=parsed_lines,
+                change_type=change_type,
+                mutation_kind=mutation_kind,
+                target_symbols=symbols,
+                predicted_sites=[asdict(s) for s in sites],
+                predicted_tests=tests,
+                risk_factors=risk_res["factors"],
+                breaking_files=sorted({s.file for s in breaking[3]}),
+                edit_scope=result.get("edit_scope"),
+                high_fan_in_files=high_fan_in,
+            ):
+                warnings.append("could not persist pre-edit baseline")
     except (ValueError, OSError) as exc:
         return canonicalize_dict({
             "affected": [],
@@ -488,8 +515,9 @@ def run_get_blast_radius(
             "layer_2_modules": [],
             "mutation_kind": mutation_kind,
             "risk_factors": [],
-            "risk_level": "low",
-            "risk_score": 0,
+            "risk_level": None,
+            "risk_score": None,
+            "risk_status": "unavailable",
             "source_definitions": [],
             "stale_files": [],
             "test_files": [],
@@ -660,8 +688,9 @@ def run_assess_change_risk(
             "error": str(exc),
             "factors": [],
             "hidden_contracts": [],
-            "risk_level": "low",
-            "risk_score": 0,
+            "risk_level": None,
+            "risk_score": None,
+            "risk_status": "unavailable",
             "source_definitions": [],
             "test_files": [],
             "total_affected": 0,
@@ -711,6 +740,7 @@ def run_verify_edit_impact(
         return canonicalize_dict({
             "actual_changed_files": [],
             "actual_failed_files": [],
+            "baseline_status": "unavailable",
             "ast_change_classifications": [],
             "boundary_violations": [],
             "calibration_recorded": False,
@@ -731,7 +761,12 @@ def run_verify_edit_impact(
             "target_files": [],
             "test_recall": None,
             "truncated": False,
+            "typecheck_checked_scope": [],
             "typecheck_diagnostics": [],
+            "typecheck_notes": ["verification failed before typecheck"],
+            "typecheck_outside_prediction_errors": {"count": 0, "sample": []},
+            "typecheck_skipped_scope": [],
+            "typecheck_status": "skipped",
             "unmodified_predicted_files": [],
         })
     merged_warnings = list(graph_warnings) + list(result.get("warnings", []))

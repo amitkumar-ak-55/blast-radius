@@ -11,7 +11,6 @@ from typing import Any
 
 from blastradius.blast import (
     DEFAULT_CAP,
-    _compute_blast_radius_full,
     normalize_rel_filepath,
     parse_modified_lines,
     resolve_contained_path,
@@ -22,18 +21,14 @@ from blastradius.cache import (
     MIN_CALIBRATION_RUNS,
     compute_calibration_weights,
     load_calibration,
-    load_pre_edit_snapshot,
     save_calibration,
+    verification_baseline,
 )
 from blastradius.graph import (
-    CONFIDENCE_ORDER,
     AffectedInfo,
     BlastGraph,
-    TestFileInfo,
-    _best_confidence,
     is_test_file,
 )
-from blastradius.risk import assess_change_risk_result
 from blastradius.verify_checks import (
     check_diff_containment,
     reconcile_change_types,
@@ -43,7 +38,7 @@ from blastradius.verify_checks import (
 _DIFF_MINUS_RE = re.compile(r"^---\s+(?P<path>.+)$")
 _DIFF_PLUS_RE = re.compile(r"^\+\+\+\s+(?P<path>.+)$")
 _DIFF_HUNK_RE = re.compile(
-    r"^@@\s+-\d+(?:,\d+)?\s+\+(?P<start>\d+)(?:,(?P<count>\d+))?\s+@@"
+    r"^@@\s+-(?P<old>\d+)(?:,(?P<length>\d+))?\s+\+(?P<start>\d+)(?:,(?P<count>\d+))?\s+@@"
 )
 
 _PYTEST_STATUS_RE = re.compile(
@@ -63,6 +58,7 @@ class DiffHunk:
 
     file: str
     lines: list[int]
+    pre_edit_spans: list[tuple[int, int]]
     is_deleted: bool = False
 
 
@@ -103,6 +99,7 @@ def parse_unified_diff(
     warnings: list[str] = []
     warned_paths: set[str] = set()
     lines_by_file: dict[str, set[int]] = {}
+    pre_edit_spans: dict[str, list[tuple[int, int]]] = {}
     deleted_files: set[str] = set()
 
     pending_minus: str | None = None
@@ -145,6 +142,9 @@ def parse_unified_diff(
 
         hunk_m = _DIFF_HUNK_RE.match(raw_line)
         if hunk_m and current_file is not None:
+            old = int(hunk_m.group("old"))
+            length = int(hunk_m.group("length") or 1)
+            pre_edit_spans.setdefault(current_file, []).append((old, old + max(1, length) - 1))
             start = max(1, int(hunk_m.group("start")))
             count_str = hunk_m.group("count")
             count = 1 if count_str is None else int(count_str)
@@ -158,6 +158,7 @@ def parse_unified_diff(
         DiffHunk(
             file=fpath,
             lines=sorted(line_set) if line_set else [1],
+            pre_edit_spans=pre_edit_spans.get(fpath, []),
             is_deleted=fpath in deleted_files,
         )
         for fpath, line_set in sorted(lines_by_file.items())
@@ -381,34 +382,6 @@ def update_calibration_store(
     return cal_data
 
 
-def _collect_targets(
-    filepath: str | None,
-    modified_lines: int | list[int] | str | None,
-    diff_hunks: list[DiffHunk],
-    repo_root: Path,
-    warnings: list[str],
-) -> list[tuple[str, list[int]]]:
-    if filepath is not None:
-        norm_file = normalize_rel_filepath(filepath, repo_root)
-        if modified_lines is not None:
-            return [(norm_file, parse_modified_lines(modified_lines))]
-        hunk_map = {h.file: h.lines for h in diff_hunks}
-        if norm_file in hunk_map:
-            return [(norm_file, hunk_map[norm_file])]
-        warnings.append(
-            f"no diff hunk found for {norm_file}; defaulting modified_lines to [1]"
-        )
-        return [(norm_file, [1])]
-
-    if not diff_hunks:
-        raise ValueError(
-            "Either filepath or a non-empty diff (diff_text or git diff) is required"
-        )
-    non_test_hunks = [h for h in diff_hunks if not is_test_file(h.file)]
-    chosen = non_test_hunks if non_test_hunks else diff_hunks
-    return [(h.file, h.lines) for h in chosen]
-
-
 def verify_edit_impact_result(
     graph: BlastGraph,
     repo_root: Path,
@@ -436,64 +409,45 @@ def verify_edit_impact_result(
     diff_hunks, parse_warnings = parse_unified_diff(raw_diff, repo_root)
     warnings.extend(parse_warnings)
 
-    targets = _collect_targets(filepath, modified_lines, diff_hunks, repo_root, warnings)
-    target_file_set = {t_file for t_file, _ in targets}
+    observed = {h.file for h in diff_hunks}
+    target = normalize_rel_filepath(filepath, repo_root) if filepath is not None else None
+    lines = parse_modified_lines(modified_lines) if modified_lines is not None else None
+    candidates = {target} if target is not None else observed
+    spans = None
+    if lines is None:
+        spans = {
+            hunk.file: hunk.pre_edit_spans
+            for hunk in diff_hunks
+            if hunk.file in candidates
+        } or None
+    with verification_baseline(repo_root, candidates, lines, spans) as (baseline_status, snap):
+        if snap is not None:
+            target = snap["target_file"]
+            check_targets = [(snap["target_file"], snap["modified_lines"])]
+        elif target is not None:
+            hunk_lines = next((h.lines for h in diff_hunks if h.file == target), [])
+            check_targets = [(target, lines or hunk_lines)]
+        else:
+            check_targets = [(h.file, h.lines) for h in diff_hunks]
+        ast_classifications, needs_escalation = reconcile_change_types(check_targets, repo_root)
+        diff_containment_warnings = check_diff_containment(
+            diff_hunks, check_targets, graph, repo_root
+        )
 
-    def _merge_predictions(
-        target_list: list[tuple[str, list[int]]],
-        override_change_type: str | None = None,
-        override_mutation_kind: str | None = None,
-    ) -> tuple[list[AffectedInfo], list[TestFileInfo]]:
-        merged_aff: dict[tuple[str, str | None, int], AffectedInfo] = {}
-        merged_t: dict[str, TestFileInfo] = {}
-        for t_file, t_lines in target_list:
-            snap = load_pre_edit_snapshot(repo_root, t_file)
-            ct = override_change_type or (
-                str(snap["change_type"]) if snap else "signature"
-            )
-            mk = override_mutation_kind or (
-                str(snap["mutation_kind"]) if snap else "breaking_change"
-            )
-            _, _, _, aff_objs, t_objs = _compute_blast_radius_full(
-                t_file, t_lines, graph, repo_root=repo_root, change_type=ct, mutation_kind=mk
-            )
-            for dep in aff_objs:
-                key = (dep.file, dep.function, dep.line)
-                prev = merged_aff.get(key)
-                if prev is None or CONFIDENCE_ORDER.get(dep.confidence, 99) < CONFIDENCE_ORDER.get(
-                    prev.confidence, 99
-                ):
-                    merged_aff[key] = dep
-            for tf in t_objs:
-                prev_tf = merged_t.get(tf.file)
-                if prev_tf is None:
-                    merged_t[tf.file] = tf
-                else:
-                    merged_t[tf.file] = TestFileInfo(
-                        file=tf.file,
-                        references=sorted(set(prev_tf.references) | set(tf.references)),
-                        confidence=_best_confidence(prev_tf.confidence, tf.confidence),
-                    )
-        return list(merged_aff.values()), list(merged_t.values())
+    target_file_set = {target} if target is not None else set()
+    all_affected = snap["predicted_sites"] if snap else []
+    predicted_test_set = {t.file for t in snap["predicted_tests"]} if snap else set()
+    predicted_affected_files = {
+        a.file for a in all_affected if not is_test_file(a.file)
+    } - target_file_set
 
-    all_affected, all_test_files = _merge_predictions(targets)
-    initial_pred_files = (
-        {a.file for a in all_affected if not is_test_file(a.file)} - target_file_set
-    )
-
-    ast_classifications, needs_escalation = reconcile_change_types(targets, repo_root)
     change_type_mismatch_warnings: list[dict[str, Any]] = []
     reconciled_affected_files: list[str] = []
-    if needs_escalation:
-        full_affected, full_tests = _merge_predictions(
-            targets, override_change_type="signature", override_mutation_kind="breaking_change"
+    if needs_escalation and snap is not None:
+        reconciled_affected_files = sorted(
+            {f for f in snap["breaking_files"] if not is_test_file(f)}
+            - target_file_set - predicted_affected_files
         )
-        full_pred_files = {
-            a.file for a in full_affected if not is_test_file(a.file)
-        } - target_file_set
-        reconciled_affected_files = sorted(full_pred_files - initial_pred_files)
-        all_affected = full_affected
-        all_test_files = full_tests
         for cls in ast_classifications:
             if cls.mismatch:
                 change_type_mismatch_warnings.append({
@@ -502,14 +456,12 @@ def verify_edit_impact_result(
                     "message": (
                         f"Pre-edit query used change_type={cls.queried_change_type!r} / "
                         f"mutation_kind={cls.queried_mutation_kind!r}, but AST diff is "
-                        f"{cls.actual_change!r}; re-ran blast radius at breaking depth."
+                        f"{cls.actual_change!r}; additional files use pre-edit breaking depth."
                     ),
                     "missed_under_narrow_scope": reconciled_affected_files,
                     "queried_change_type": cls.queried_change_type,
                     "queried_mutation_kind": cls.queried_mutation_kind,
                 })
-
-    diff_containment_warnings = check_diff_containment(diff_hunks, targets, graph, repo_root)
 
     test_summary = parse_test_output(
         test_output,
@@ -519,28 +471,21 @@ def verify_edit_impact_result(
     )
     warnings.extend(test_summary.warnings)
 
-    actual_changed_files = sorted(
-        {h.file for h in diff_hunks if not is_test_file(h.file)} - target_file_set
-    )
-    actual_changed_set = set(actual_changed_files)
-    predicted_affected_files = {
-        a.file for a in all_affected if not is_test_file(a.file)
-    } - target_file_set
-
+    actual_changed_files = sorted(f for f in observed if not is_test_file(f))
+    actual_changed_set = set(actual_changed_files) - target_file_set
     hit_files = sorted(predicted_affected_files & actual_changed_set)
-    missed_files = sorted(actual_changed_set - predicted_affected_files)
+    missed_files = sorted(actual_changed_set - predicted_affected_files) if snap else []
     unmodified_predicted_files = sorted(predicted_affected_files - actual_changed_set)
 
-    predicted_test_set = {tf.file for tf in all_test_files}
     actual_failed_set = set(test_summary.failed_files)
     actual_passed_set = set(test_summary.passed_files)
 
     predicted_test_hits = sorted(predicted_test_set & actual_failed_set)
-    missed_test_files = sorted(actual_failed_set - predicted_test_set)
+    missed_test_files = sorted(actual_failed_set - predicted_test_set) if snap else []
     passed_predicted_tests = sorted(predicted_test_set & actual_passed_set)
 
     file_recall = (
-        round(len(hit_files) / len(actual_changed_set), 4) if actual_changed_set else None
+        round(len(hit_files) / len(actual_changed_set), 4) if snap and actual_changed_set else None
     )
     file_precision = (
         round(len(hit_files) / len(predicted_affected_files), 4)
@@ -549,7 +494,7 @@ def verify_edit_impact_result(
     )
     test_recall = (
         round(len(predicted_test_hits) / len(actual_failed_set), 4)
-        if actual_failed_set
+        if snap and actual_failed_set
         else None
     )
 
@@ -563,16 +508,12 @@ def verify_edit_impact_result(
     missed_diagnostics.sort(key=lambda d: (d["kind"], d["file"]))
 
     calibration_recorded = False
-    if record_calibration:
-        primary_file, primary_lines = targets[0]
-        risk_res = assess_change_risk_result(
-            primary_file, primary_lines, graph, cap=cap, repo_root=repo_root
-        )
+    if record_calibration and snap is not None:
         cal_data, cal_warnings = load_calibration(repo_root)
         warnings.extend(cal_warnings)
         updated = update_calibration_store(
             cal_data,
-            risk_res["factors"],
+            snap["risk_factors"],
             set(hit_files),
             actual_failed_set,
             all_affected,
@@ -582,7 +523,7 @@ def verify_edit_impact_result(
         else:
             warnings.append("could not persist calibration.json; kept verification in memory")
 
-    relevant_files = target_file_set | actual_changed_set | predicted_affected_files
+    relevant_files = target_file_set | observed | predicted_affected_files
     boundary_violations = [
         {
             "client_file": bv.client_file,
@@ -630,6 +571,7 @@ def verify_edit_impact_result(
             }
             for c in ast_classifications
         ],
+        "baseline_status": baseline_status,
         "boundary_violations": boundary_violations[:cap],
         "calibration_recorded": calibration_recorded,
         "change_type_mismatch_warnings": change_type_mismatch_warnings,

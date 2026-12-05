@@ -11,6 +11,7 @@ from blastradius.blast import (
     _compute_blast_radius_full,
     normalize_rel_filepath,
     normalize_scope,
+    parse_modified_lines,
 )
 from blastradius.cache import (
     DEFAULT_FACTOR_MAX_POINTS,
@@ -107,12 +108,37 @@ def assess_change_risk_result(
     calibrated: bool = False,
 ) -> dict[str, Any]:
     """Compute explainable risk score, factor breakdown, and hidden contracts for an edit."""
+    validate_risk_target(
+        normalize_rel_filepath(file_path, repo_root),
+        parse_modified_lines(modified_lines),
+        graph,
+    )
+    prediction = _compute_blast_radius_full(
+        file_path, modified_lines, graph, repo_root=repo_root
+    )
+    return score_prediction(prediction, graph, cap, repo_root, calibrated)
+
+
+def validate_risk_target(file: str, lines: list[int], graph: BlastGraph) -> None:
+    """Reject missing files and out-of-range line numbers before scoring."""
+    facts = graph._file_facts.get(file)
+    if facts is None:
+        raise ValueError(f"target file is missing or not indexed: {file}")
+    if max(lines) > facts.line_count:
+        raise ValueError(f"target line outside {file} (length {facts.line_count})")
+
+
+def score_prediction(
+    prediction: tuple[str, list[str], list[dict[str, Any]], list[Any], list[Any]],
+    graph: BlastGraph,
+    cap: int,
+    repo_root: Path | None,
+    calibrated: bool,
+) -> dict[str, Any]:
+    """Score the full breaking-change prediction before its response is capped."""
     if cap < 1:
         raise ValueError(f"cap must be >= 1, got {cap}")
-
-    posix_file, source_defs, source_definitions, affected_objs, test_files = (
-        _compute_blast_radius_full(file_path, modified_lines, graph, repo_root=repo_root)
-    )
+    posix_file, source_defs, source_definitions, affected_objs, test_files = prediction
     contracts = _matching_contracts_for_change(graph, posix_file, source_defs)
 
     # Factor 1: Blast radius (0..35)
