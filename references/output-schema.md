@@ -90,6 +90,8 @@ Replaces `get_blast_radius`, `assess_change_risk`, and `get_hidden_contracts`. A
 
 Note: `edit_scope` and `migration_advisory` are included only when applicable (single targeted symbol inside a larger file `> symbol_loc + 20`, and breaking changes affecting `> 15` files respectively). `stale_files` lists any files currently holding a syntax error whose previous valid facts were preserved via LKG cache. `co_change_files` lists advisory code files (`>= 3` commits and `>= 0.55` time-decayed confidence, excluding bulk commits >25 files) not already linked in `affected`. `test_files[].source` is `"static_graph"`, `"runtime_coverage"`, or `"static_graph+runtime_coverage"`.
 
+On validation or analysis failure, `error` is set and risk is explicitly unavailable: `"risk_status": "unavailable"`, `"risk_level": null`, and `"risk_score": null`. A failed query is never reported as `"risk_level": "low"` with `"risk_score": 0`.
+
 ### `contracts[].kind` values
 
 - `shared_env` — two or more non-test files read/write the same environment key.
@@ -152,6 +154,8 @@ Definitions include `pydantic_fields` / `from_attributes` for Pydantic `BaseMode
 
 Compares predicted blast radius against unified diffs (`diff_text` or read-only `git diff`), checks diff containment against `edit_scope`, reconciles AST-derived `change_type` against the pre-edit snapshot (or `HEAD` fallback), runs optional `basedpyright`/`pyright`/`tsc` diagnostics (`run_typecheck=true`), parses `pytest`/`vitest`/`jest` test output, and optionally records calibration in `.blastradius/calibration.json`.
 
+Verification prefers the uncapped prediction saved by `get_blast_radius` in the same worktree and server session. Baselines are keyed by target file, edited lines/symbols, and source hash, so two queries targeting different symbols in one file are preserved separately. `target_files` lists the queried target; `actual_changed_files` lists every observed non-test diff file, including the target. `file_precision`, `file_recall`, and `test_recall` are `null` when there is no valid denominator or no usable baseline.
+
 ```json
 {
   "actual_changed_files": ["routes.py"],
@@ -164,6 +168,7 @@ Compares predicted blast radius against unified diffs (`diff_text` or read-only 
       "source_basis": "pre_edit_snapshot"
     }
   ],
+  "baseline_status": "available",
   "boundary_violations": [],
   "calibration_recorded": true,
   "change_type_mismatch_warnings": [],
@@ -193,6 +198,12 @@ Compares predicted blast radius against unified diffs (`diff_text` or read-only 
   "unmodified_predicted_files": []
 }
 ```
+
+`baseline_status` is one of:
+
+- `available` — one pre-edit baseline matched the edit intent. File and test metrics are computed from its uncapped predicted sites and merged static + runtime-coverage test files.
+- `ambiguous` — multiple plausible baselines matched and no explicit target disambiguated them. `file_precision`, `file_recall`, and `test_recall` are `null`.
+- `unavailable` — no valid pre-edit baseline or identifiable target exists. `actual_changed_files`, diff containment, and typecheck results are still returned; `file_precision`, `file_recall`, and `test_recall` are `null`. The verifier never fabricates `0.0` or `1.0` for a missing baseline.
 
 The verifier assigns `typecheck_status` before filtering diagnostics for display.
 

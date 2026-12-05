@@ -19,6 +19,7 @@ from blastradius.server import (
     mcp,
     run_assess_change_risk,
     run_get_architecture_view,
+    run_get_blast_radius,
     run_get_calibration_status,
     run_verify_edit_impact,
     verify_edit_impact as mcp_verify_edit_impact,
@@ -148,6 +149,7 @@ def test_verify_edit_impact_metrics_and_git_diff(tmp_path: Path) -> None:
         capture_output=True,
     )
 
+    run_get_blast_radius("core.py", "1-2", repo_path=str(tmp_path))
     (tmp_path / "core.py").write_text("def compute(x: int) -> int:\n    return x * 3\n", "utf-8")
     (tmp_path / "api.py").write_text(
         "from core import compute\n\ndef handle(x: int) -> int:\n    return compute(x) + 1\n",
@@ -204,6 +206,8 @@ def test_calibration_threshold_bounds_and_readonly_fallback(
         "-    return compute(x)\n"
         "+    return compute(x) + 1\n"
     )
+
+    run_get_blast_radius("core.py", 1, repo_path=str(tmp_path))
 
     # Fewer than 5 runs -> calibration inactive and warning emitted when calibrated=True
     for _ in range(4):
@@ -301,6 +305,7 @@ def test_verify_truncation_errors_determinism_and_mcp_wiring(tmp_path: Path) -> 
         "-    return compute(5)\n"
         "+    return compute(6)\n"
     )
+    run_get_blast_radius("core.py", 1, repo_path=str(tmp_path))
     capped = run_verify_edit_impact(
         filepath="core.py",
         modified_lines=1,

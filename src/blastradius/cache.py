@@ -9,8 +9,13 @@ import os
 import sys
 import tempfile
 import time
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict
 from pathlib import Path
+from threading import Lock
 from typing import Any, Literal
 
 from blastradius.extractors.models import (
@@ -35,6 +40,7 @@ from blastradius.extractors.models import (
     deserialize_structured_type,
     deserialize_structured_usage,
 )
+from blastradius.graph import AffectedInfo, TestFileInfo
 from blastradius.indexer import (
     Assignment,
     CallSite,
@@ -54,7 +60,13 @@ _CALIBRATION_FILE_NAME = "calibration.json"
 _CALIBRATION_VERSION = 1
 _ACTIVE_SESSION_FILE_NAME = "active_session.json"
 _SESSIONS_DIR_NAME = "sessions"
-_SESSION_VERSION = 1
+_SESSION_VERSION = 2
+_PROCESS_TOKEN = uuid.uuid4().hex
+_SESSION_LOCK = Lock()
+# The two verifier checks must see the same selected intent, even during concurrent queries.
+_SELECTED: ContextVar[tuple[Path, dict[str, Any] | None] | None] = ContextVar(
+    "verification_snapshot", default=None
+)
 _GITIGNORE_CONTENT = "*\n"
 _REGISTERED_SESSION_ROOTS: set[Path] = set()
 _ATEXIT_REGISTERED = False
@@ -88,10 +100,10 @@ def compute_file_hash(filepath: Path) -> str:
 
 def load_cache(repo_root: Path) -> dict[str, Any]:
     """Load cached per-file entries from ``.blastradius/cache.json``."""
-    cache_path = repo_root / _CACHE_DIR_NAME / _CACHE_FILE_NAME
-    if not cache_path.is_file():
-        return {}
     try:
+        cache_path = contained_cache_path(repo_root, _CACHE_FILE_NAME)
+        if not cache_path.is_file():
+            return {}
         data = json.loads(cache_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return {}
@@ -106,6 +118,10 @@ def load_cache(repo_root: Path) -> dict[str, Any]:
 
 def _atomic_write_text(target: Path, text: str) -> None:
     """Atomically write text via a same-directory temp file and os.replace."""
+    for directory in target.parents:
+        if directory.name == _CACHE_DIR_NAME:
+            contained_cache_path(directory.parent, *target.relative_to(directory).parts)
+            break
     tmp_path: Path | None = None
     retry_delays = (0.02, 0.06, 0.18)
     try:
@@ -141,11 +157,26 @@ def _atomic_write_text(target: Path, text: str) -> None:
         raise
 
 
+def contained_cache_path(repo_root: Path, *parts: str) -> Path:
+    """Reject cache paths that resolve outside the worktree before any I/O."""
+    root = repo_root.resolve()
+    path = root
+    for part in (_CACHE_DIR_NAME, *parts):
+        path = path / part
+        try:
+            resolved = path.resolve()
+        except RuntimeError as exc:
+            raise OSError("cache path contains a symlink loop") from exc
+        if resolved == root or not resolved.is_relative_to(root):
+            raise OSError("cache path resolves outside the repository")
+    return path
+
+
 def _ensure_cache_dir(repo_root: Path) -> Path:
     """Create ``.blastradius/`` and its wildcard ``.gitignore`` if absent."""
-    cache_dir = repo_root / _CACHE_DIR_NAME
+    gitignore = contained_cache_path(repo_root, ".gitignore")
+    cache_dir = gitignore.parent
     cache_dir.mkdir(exist_ok=True)
-    gitignore = cache_dir / ".gitignore"
     if not gitignore.is_file():
         _atomic_write_text(gitignore, _GITIGNORE_CONTENT)
     return cache_dir
@@ -212,10 +243,10 @@ def _normalize_calibration_data(raw: dict[str, Any]) -> dict[str, Any]:
 
 def load_calibration(repo_root: Path) -> tuple[dict[str, Any], list[str]]:
     """Load calibration aggregates from ``.blastradius/calibration.json``."""
-    cal_path = repo_root / _CACHE_DIR_NAME / _CALIBRATION_FILE_NAME
-    if not cal_path.is_file():
-        return default_calibration_data(), []
     try:
+        cal_path = contained_cache_path(repo_root, _CALIBRATION_FILE_NAME)
+        if not cal_path.is_file():
+            return default_calibration_data(), []
         data = json.loads(cal_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             msg = "calibration.json is not a JSON object; resetting in memory"
@@ -437,40 +468,38 @@ def _cleanup_all_sessions() -> None:
 def cleanup_session_state(repo_root: Path, pid: int | None = None) -> None:
     """Remove the process-scoped session file for repo_root."""
     use_pid = os.getpid() if pid is None else pid
-    session_path = repo_root / _CACHE_DIR_NAME / _SESSIONS_DIR_NAME / f"session_{use_pid}.json"
     try:
-        session_path.unlink(missing_ok=True)
+        _session_file_for_pid(repo_root, use_pid).unlink(missing_ok=True)
     except OSError as exc:
         print(f"[blastradius] warning: cannot clean up session file: {exc}", file=sys.stderr)
 
 
 def _session_file_for_pid(repo_root: Path, pid: int | None = None) -> Path:
     use_pid = os.getpid() if pid is None else pid
-    return repo_root / _CACHE_DIR_NAME / _SESSIONS_DIR_NAME / f"session_{use_pid}.json"
+    return contained_cache_path(repo_root, _SESSIONS_DIR_NAME, f"session_{use_pid}.json")
 
 
-def _load_session_dict(session_path: Path) -> dict[str, Any]:
-    if not session_path.is_file():
-        return {
-            "_version": _SESSION_VERSION,
-            "high_fan_in_files": [],
-            "pid": os.getpid(),
-            "queried_files": [],
-            "snapshots": {},
-        }
-    try:
-        raw = json.loads(session_path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict) and raw.get("_version") == _SESSION_VERSION:
-            return raw
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        print(f"[blastradius] warning: cannot read session state: {exc}", file=sys.stderr)
-    return {
+def _session_data(repo_root: Path, pid: int) -> dict[str, Any]:
+    identity = {
         "_version": _SESSION_VERSION,
-        "high_fan_in_files": [],
-        "pid": os.getpid(),
-        "queried_files": [],
-        "snapshots": {},
+        "pid": pid,
+        "session_id": f"{pid}-{_PROCESS_TOKEN}",
+        "worktree_root": repo_root.resolve().as_posix(),
     }
+    path = _session_file_for_pid(repo_root, pid)
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                isinstance(data, dict)
+                and isinstance(data.get("snapshots"), dict)
+                and isinstance(data.get("queried_files"), list)
+                and all(data.get(k) == v for k, v in identity.items())
+            ):
+                return data
+        except (OSError, ValueError) as exc:
+            print(f"[blastradius] warning: cannot read session state: {exc}", file=sys.stderr)
+    return {**identity, "snapshots": {}, "queried_files": [], "high_fan_in_files": []}
 
 
 def record_pre_edit_snapshot(
@@ -482,55 +511,132 @@ def record_pre_edit_snapshot(
     modified_lines: list[int],
     change_type: str,
     mutation_kind: str,
+    target_symbols: list[str],
+    predicted_sites: list[dict[str, Any]],
+    predicted_tests: list[dict[str, Any]],
+    breaking_files: list[str],
+    risk_factors: list[dict[str, Any]],
     edit_scope: dict[str, Any] | None = None,
     high_fan_in_files: list[str] | None = None,
     pid: int | None = None,
 ) -> bool:
-    """Persist per-PID pre-edit snapshot and atomic active_session pointer."""
+    """Save the uncapped prediction under its worktree, session and edit intent."""
     global _ATEXIT_REGISTERED
+    use_pid = os.getpid() if pid is None else pid
     try:
-        cache_dir = _ensure_cache_dir(repo_root)
-        sessions_dir = cache_dir / _SESSIONS_DIR_NAME
-        sessions_dir.mkdir(exist_ok=True)
-        use_pid = os.getpid() if pid is None else pid
-        session_path = _session_file_for_pid(repo_root, pid=use_pid)
-        data = _load_session_dict(session_path)
-        data["pid"] = use_pid
-
-        queried = set(data.get("queried_files", []))
-        queried.add(posix_file)
-        data["queried_files"] = sorted(queried)
-
-        if high_fan_in_files is not None:
-            data["high_fan_in_files"] = sorted(set(high_fan_in_files))
-
-        snapshots = data.setdefault("snapshots", {})
-        snapshots[posix_file] = {
-            "change_type": change_type,
-            "edit_scope": edit_scope,
-            "facts": serialize_file_facts(facts),
-            "modified_lines": sorted(modified_lines),
-            "mutation_kind": mutation_kind,
+        session_path = _session_file_for_pid(repo_root, use_pid)
+        pointer_path = contained_cache_path(repo_root, _ACTIVE_SESSION_FILE_NAME)
+        _ensure_cache_dir(repo_root)
+        session_path.parent.mkdir(exist_ok=True)
+        record = {
+            "target_file": posix_file,
+            "modified_lines": sorted(set(modified_lines)),
+            "target_symbols": sorted(target_symbols),
             "sha256": file_hash,
+            "change_type": change_type,
+            "mutation_kind": mutation_kind,
+            "facts": serialize_file_facts(facts),
+            "edit_scope": edit_scope,
+            "predicted_sites": predicted_sites,
+            "predicted_tests": predicted_tests,
+            "breaking_files": breaking_files,
+            "risk_factors": risk_factors,
         }
-        _atomic_write_text(session_path, json.dumps(data, indent=2, sort_keys=True) + "\n")
-
-        pointer = {
-            "_version": _SESSION_VERSION,
-            "pid": use_pid,
-            "session_file": f"{_SESSIONS_DIR_NAME}/session_{use_pid}.json",
-        }
-        pointer_path = cache_dir / _ACTIVE_SESSION_FILE_NAME
-        _atomic_write_text(pointer_path, json.dumps(pointer, indent=2, sort_keys=True) + "\n")
-
-        _REGISTERED_SESSION_ROOTS.add(repo_root.resolve())
-        if not _ATEXIT_REGISTERED:
-            atexit.register(_cleanup_all_sessions)
-            _ATEXIT_REGISTERED = True
+        # Dependencies can change between queries even if the target hash is unchanged.
+        key = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+        with _SESSION_LOCK:
+            data = _session_data(repo_root, use_pid)
+            data["queried_files"] = sorted(set(data["queried_files"]) | {posix_file})
+            if high_fan_in_files is not None:
+                data["high_fan_in_files"] = sorted(set(high_fan_in_files))
+            data["snapshots"][key] = record
+            _atomic_write_text(session_path, json.dumps(data, sort_keys=True) + "\n")
+            # The hook uses this advisory pointer. Verification never follows it.
+            pointer = {
+                "_version": _SESSION_VERSION,
+                "pid": use_pid,
+                "session_file": f"{_SESSIONS_DIR_NAME}/{session_path.name}",
+            }
+            _atomic_write_text(pointer_path, json.dumps(pointer, sort_keys=True) + "\n")
+            _REGISTERED_SESSION_ROOTS.add(repo_root.resolve())
+            if not _ATEXIT_REGISTERED:
+                atexit.register(_cleanup_all_sessions)
+                _ATEXIT_REGISTERED = True
         return True
     except OSError as exc:
         print(f"[blastradius] warning: cannot write session snapshot: {exc}", file=sys.stderr)
         return False
+
+
+def _select_snapshot(
+    repo_root: Path,
+    files: set[str],
+    lines: list[int] | None,
+    pid: int,
+    hunk_spans: dict[str, list[tuple[int, int]]] | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    try:
+        data = _session_data(repo_root, pid)
+        matches = [
+            snap
+            for snap in data["snapshots"].values()
+            if snap["target_file"] in files
+            and (
+                lines is None
+                or not set(snap["modified_lines"]).isdisjoint(lines)
+            )
+        ]
+        if hunk_spans is not None:
+            matches = [
+                snap
+                for snap in matches
+                if _overlaps_intent(snap, hunk_spans[snap["target_file"]])
+            ]
+        if len(matches) > 1:
+            return "ambiguous", None
+        if matches:
+            snap = matches[0]
+            return "available", {
+                **snap,
+                "facts": deserialize_file_facts(snap["facts"]),
+                "predicted_sites": [AffectedInfo(**s) for s in snap["predicted_sites"]],
+                "predicted_tests": [TestFileInfo(**t) for t in snap["predicted_tests"]],
+                "breaking_files": list(snap["breaking_files"]),
+                "risk_factors": list(snap["risk_factors"]),
+            }
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        print(f"[blastradius] warning: cannot load pre-edit baseline: {exc}", file=sys.stderr)
+    return "unavailable", None
+
+
+def _overlaps_intent(snap: dict[str, Any], spans: list[tuple[int, int]]) -> bool:
+    """Compare diff preimage coordinates with the original target, including deletions."""
+    if not spans:  # Whole-file deletion or diff without line information.
+        return True
+    intervals = [(n, n) for n in snap["modified_lines"]]
+    intervals.extend(
+        (definition["line_start"], definition["line_end"])
+        for definition in snap["facts"]["definitions"]
+        if definition["qualified_name"] in snap["target_symbols"]
+        and definition["kind"] != "module"
+    )
+    return any(a <= end and start <= b for a, b in intervals for start, end in spans)
+
+
+@contextmanager
+def verification_baseline(
+    repo_root: Path,
+    files: set[str],
+    lines: list[int] | None,
+    hunk_spans: dict[str, list[tuple[int, int]]] | None,
+) -> Iterator[tuple[str, dict[str, Any] | None]]:
+    """Pin one selection for metrics, AST reconciliation and containment checks."""
+    status, snap = _select_snapshot(repo_root, files, lines, os.getpid(), hunk_spans)
+    token = _SELECTED.set((repo_root, snap))
+    try:
+        yield status, snap
+    finally:
+        _SELECTED.reset(token)
 
 
 def load_pre_edit_snapshot(
@@ -538,40 +644,10 @@ def load_pre_edit_snapshot(
     posix_file: str,
     pid: int | None = None,
 ) -> dict[str, Any] | None:
-    """Load pre-edit FileFacts snapshot for posix_file from current or active session."""
-    cache_dir = (repo_root / _CACHE_DIR_NAME).resolve()
-    candidates: list[Path] = [_session_file_for_pid(repo_root, pid=pid)]
-    pointer_path = cache_dir / _ACTIVE_SESSION_FILE_NAME
-    if pointer_path.is_file():
-        try:
-            ptr = json.loads(pointer_path.read_text(encoding="utf-8"))
-            if isinstance(ptr, dict) and isinstance(ptr.get("session_file"), str):
-                target = (cache_dir / ptr["session_file"]).resolve()
-                if target.is_relative_to(cache_dir) and target not in candidates:
-                    candidates.append(target)
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-            print(
-                f"[blastradius] warning: cannot read active session pointer: {exc}",
-                file=sys.stderr,
-            )
-
-    for sess_path in candidates:
-        if not sess_path.is_file():
-            continue
-        data = _load_session_dict(sess_path)
-        snaps = data.get("snapshots")
-        if isinstance(snaps, dict) and posix_file in snaps:
-            snap = snaps[posix_file]
-            if isinstance(snap, dict) and isinstance(snap.get("facts"), dict):
-                try:
-                    return {
-                        "change_type": str(snap.get("change_type", "signature")),
-                        "edit_scope": snap.get("edit_scope"),
-                        "facts": deserialize_file_facts(snap["facts"]),
-                        "modified_lines": list(snap.get("modified_lines", [])),
-                        "mutation_kind": str(snap.get("mutation_kind", "breaking_change")),
-                        "sha256": str(snap.get("sha256", "")),
-                    }
-                except (KeyError, TypeError, ValueError):
-                    return None
-    return None
+    """Return only a uniquely identifiable snapshot from this worktree and session."""
+    selected = _SELECTED.get()
+    if selected is not None and selected[0] == repo_root and pid is None:
+        snap = selected[1]
+        return snap if snap is not None and snap["target_file"] == posix_file else None
+    use_pid = os.getpid() if pid is None else pid
+    return _select_snapshot(repo_root, {posix_file}, None, use_pid)[1]
