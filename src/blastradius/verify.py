@@ -598,7 +598,8 @@ def verify_edit_impact_result(
         repo_root, relevant_files, enabled=run_typecheck
     )
     typecheck_diagnostics = list(tc_result.diagnostics)
-    typecheck_notes = list(tc_result.notes)
+    outside_errors = tc_result.outside_prediction_errors
+    outside_sample_cap = min(cap, 5)
     warnings.extend(tc_result.failures)
 
     all_lists = (
@@ -613,7 +614,9 @@ def verify_edit_impact_result(
         unmodified_predicted_files,
         typecheck_diagnostics,
     )
-    truncated = any(len(lst) > cap for lst in all_lists)
+    truncated = (
+        any(len(lst) > cap for lst in all_lists) or len(outside_errors) > outside_sample_cap
+    )
 
     result: dict[str, Any] = {
         "actual_changed_files": actual_changed_files[:cap],
@@ -644,12 +647,17 @@ def verify_edit_impact_result(
         "target_files": sorted(target_file_set)[:cap],
         "test_recall": test_recall,
         "truncated": truncated,
+        "typecheck_checked_scope": list(tc_result.checked_scope),
         "typecheck_diagnostics": typecheck_diagnostics[:cap],
+        "typecheck_notes": list(tc_result.notes),
+        "typecheck_outside_prediction_errors": {
+            "count": len(outside_errors),
+            "sample": list(outside_errors[:outside_sample_cap]),
+        },
+        "typecheck_skipped_scope": list(tc_result.skipped_scope),
         "typecheck_status": tc_result.status,
         "unmodified_predicted_files": unmodified_predicted_files[:cap],
     }
-    if typecheck_notes:
-        result["typecheck_notes"] = typecheck_notes
     if warnings:
         result["warnings"] = warnings
     return result
