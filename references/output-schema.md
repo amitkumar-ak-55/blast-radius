@@ -182,13 +182,42 @@ Compares predicted blast radius against unified diffs (`diff_text` or read-only 
   "target_files": ["auth.py"],
   "test_recall": 1.0,
   "truncated": false,
+  "typecheck_checked_scope": [
+    {"exit_code": 0, "paths": ["auth.py", "routes.py"], "status": "passed", "tool": "pyright"}
+  ],
   "typecheck_diagnostics": [],
+  "typecheck_notes": [],
+  "typecheck_outside_prediction_errors": {"count": 0, "sample": []},
+  "typecheck_skipped_scope": [],
   "typecheck_status": "passed",
   "unmodified_predicted_files": []
 }
 ```
 
-`typecheck_status` is `"passed"`, `"errors_found"`, `"failed"`, or `"skipped"`. When both Python (`basedpyright`/`pyright`) and TypeScript (`tsc`) run, the combined status is the worst result across tools that ran (`failed` > `errors_found` > `passed`); `"skipped"` is returned only when no applicable binary (or `tsconfig.json` for TypeScript) is available or `run_typecheck=false`. Config/tool failures (`TS5xxx`, `TS18003`, `tsconfig*.json` errors, timeouts, crashes, or `basedpyright`/`pyright` exit code `>= 2`) set `"failed"` and are recorded in both `typecheck_notes` and `warnings`.
+The verifier assigns `typecheck_status` before filtering diagnostics for display.
+
+- `failed` means at least one checker timed out, crashed, returned malformed output or an
+  unclassified nonzero exit, or reported a config failure. An applicable TypeScript file with
+  no enclosing `tsconfig.json` also counts as a config failure. See `typecheck_notes` and
+  `warnings`.
+- `errors_found` means a checker reported type errors anywhere in its checked scope and no
+  check failed. Errors can predate the edit.
+- `skipped` means no applicable check ran, or some required scope was skipped and every check
+  that ran was clean. This includes unavailable binaries, disabled checks, and project limits.
+- `passed` means every applicable check completed with a clean, zero-error exit.
+
+`typecheck_checked_scope` lists each attempted checker with its `tool`, repository-relative
+`paths`, per-check `status`, and `exit_code` (`null` when unavailable). Paths are the exact
+Python file arguments or the TypeScript project config passed to the checker. TypeScript
+project membership follows that config. The verifier checks up to three nearest distinct TS
+projects in path order. `typecheck_skipped_scope` lists the `language`, `paths`, and `reason`
+for applicable files or projects that were skipped.
+
+`typecheck_diagnostics` lists diagnostics in predicted or edited files. The separate
+`typecheck_outside_prediction_errors` object counts all error occurrences outside that set and
+samples up to five (or the result cap, if lower). Each sample includes `file`, `line`, `code`,
+`message`, `severity`, and `tool`. Global or out-of-repository locations may have a null
+`file` or `line`. An empty `code` means the checker provided no diagnostic rule.
 
 ## `trace_error`
 

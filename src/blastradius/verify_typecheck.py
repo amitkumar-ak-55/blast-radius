@@ -20,25 +20,31 @@ _TSC_DIAG_RE = re.compile(
     r"(?P<code>TS\d+):\s*(?P<message>.+)$"
 )
 _TSC_NO_FILE_RE = re.compile(
-    r"^(?:error|warning)\s+(?P<code>TS\d+):\s*(?P<message>.+)$"
+    r"^(?P<severity>error|warning)\s+(?P<code>TS\d+):\s*(?P<message>.+)$"
 )
-_TSC_CONFIG_CODES: frozenset[str] = frozenset({"TS18003"})
-_STATUS_PRECEDENCE: dict[str, int] = {
-    "failed": 0,
-    "errors_found": 1,
-    "passed": 2,
-    "skipped": 3,
-}
+_MAX_TS_PROJECTS = 3
+_STATUS_PRECEDENCE = {"failed": 0, "errors_found": 1, "skipped": 2, "passed": 3}
 
 
 @dataclass(frozen=True)
 class TypecheckResult:
-    """Combined CLI typecheck output, informational notes, failure messages, and status."""
+    """Checker results with scope and errors outside the predicted files."""
 
     diagnostics: tuple[dict[str, Any], ...]
     notes: tuple[str, ...]
     failures: tuple[str, ...]
-    status: str  # "passed" | "errors_found" | "failed" | "skipped"
+    status: str
+    checked_scope: tuple[dict[str, Any], ...]
+    skipped_scope: tuple[dict[str, Any], ...]
+    outside_prediction_errors: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class _Check:
+    status: str
+    exit_code: int | None
+    diagnostics: tuple[dict[str, Any], ...] = ()
+    failure: str = ""
 
 
 def contain_rel(raw_path: str, repo_root: Path, base_dir: Path | None = None) -> str | None:
@@ -61,116 +67,105 @@ def contain_rel(raw_path: str, repo_root: Path, base_dir: Path | None = None) ->
         return None
 
 
-def find_nearest_tsconfig(repo_root: Path, ts_files: list[str]) -> Path | None:
-    """Find the closest enclosing tsconfig.json for edited TypeScript files."""
-    root_res = repo_root.resolve()
-    for rel in ts_files:
-        cur = (root_res / rel).parent
-        while cur.is_relative_to(root_res):
-            cand = cur / "tsconfig.json"
-            if cand.is_file():
-                return cand
-            if cur == root_res:
-                break
-            cur = cur.parent
-    root_cfg = root_res / "tsconfig.json"
-    return root_cfg if root_cfg.is_file() else None
+def _nearest_tsconfig(repo_root: Path, ts_file: str) -> Path | None:
+    for directory in (repo_root / ts_file).parents:
+        if not directory.is_relative_to(repo_root):
+            break
+        config = directory / "tsconfig.json"
+        if config.is_file():
+            return config
+        if directory == repo_root:
+            break
+    return None
 
 
-def parse_basedpyright_output(
-    raw_stdout: str,
-    repo_root: Path,
-    relevant_files: set[str],
-    *,
-    tool_name: str = "basedpyright",
-) -> list[dict[str, Any]]:
-    """Parse JSON stdout from ``basedpyright --outputjson`` / ``pyright --outputjson``."""
-    payload = json.loads(raw_stdout or "{}")
-    out: list[dict[str, Any]] = []
-    for diag in payload.get("generalDiagnostics", []):
-        rel = contain_rel(str(diag.get("file", "")), repo_root)
-        if rel is None or rel not in relevant_files:
-            continue
-        rng = diag.get("range", {})
-        start = rng.get("start", {}) if isinstance(rng, dict) else {}
-        line = int(start.get("line", 0)) + 1
-        out.append({
-            "file": rel,
-            "line": line,
-            "message": str(diag.get("message", "")).strip(),
-            "severity": str(diag.get("severity", "error")).lower(),
-            "tool": tool_name,
+def _pyright_diagnostics(raw_stdout: str, root: Path, tool: str) -> list[dict[str, Any]]:
+    payload = json.loads(raw_stdout)
+    rows = payload.get("generalDiagnostics") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("invalid generalDiagnostics list")
+    diagnostics: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid diagnostic entry")
+        file, severity, message = row.get("file", ""), row.get("severity"), row.get("message")
+        if not isinstance(file, str) or not isinstance(message, str):
+            raise ValueError("invalid diagnostic file or message")
+        if severity not in ("error", "warning", "information"):
+            raise ValueError("invalid diagnostic severity")
+        bounds = row.get("range", {})
+        start = bounds.get("start") if isinstance(bounds, dict) else None
+        line = start.get("line") if isinstance(start, dict) else None
+        if file and (type(line) is not int or line < 0):
+            raise ValueError("invalid diagnostic line")
+        diagnostics.append({
+            "file": contain_rel(file, root) if file else None,
+            "line": line + 1 if type(line) is int else None,
+            "message": message.strip(),
+            "severity": severity,
+            "tool": tool,
+            "code": str(row.get("rule") or ""),
         })
-    return out
+    return diagnostics
 
 
-def _is_tsc_config_diag(raw_file: str, code: str) -> bool:
-    """Return True when a tsc diagnostic points to tsconfig or a TS5xxx/TS18003 config error."""
-    base = Path(raw_file.strip().replace("\\", "/")).name.lower()
-    if base.startswith("tsconfig") and base.endswith(".json"):
-        return True
-    return code.startswith("TS5") or code in _TSC_CONFIG_CODES
-
-
-def _analyze_tsc_output(
-    raw_output: str,
-    repo_root: Path,
-    tsconfig_dir: Path,
-    relevant_files: set[str],
-) -> tuple[list[dict[str, Any]], int, int, list[str]]:
-    """Inspect all tsc lines, separating relevant, unedited, and config/tool diagnostics."""
-    matched: list[dict[str, Any]] = []
-    parsed_file_count = 0
-    unedited_count = 0
-    config_errors: list[str] = []
+def _tsc_diagnostics(
+    raw_output: str, root: Path, project_dir: Path
+) -> tuple[list[dict[str, Any]], str]:
+    diagnostics: list[dict[str, Any]] = []
+    problem = ""
+    continuation = False
     for raw_line in raw_output.splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        m = _TSC_DIAG_RE.match(line)
-        if m:
-            code = m.group("code")
-            if _is_tsc_config_diag(m.group("file"), code):
-                config_errors.append(f"{code}: {m.group('message').strip()}")
-                continue
-            parsed_file_count += 1
-            rel = contain_rel(m.group("file"), repo_root, base_dir=tsconfig_dir)
-            if rel is None or rel not in relevant_files:
-                unedited_count += 1
-                continue
-            matched.append({
-                "file": rel,
-                "line": int(m.group("line")),
-                "message": f"{code}: {m.group('message').strip()}",
-                "severity": m.group("severity").lower(),
-                "tool": "tsc",
-            })
+        match = _TSC_DIAG_RE.match(line) or _TSC_NO_FILE_RE.match(line)
+        if match is None:
+            if not (continuation and raw_line[0].isspace()):
+                problem = problem or f"unrecognized output ({line[:160]})"
+                continuation = False
             continue
-        m_global = _TSC_NO_FILE_RE.match(line)
-        if m_global:
-            config_errors.append(
-                f"{m_global.group('code')}: {m_global.group('message').strip()}"
-            )
-    return matched, parsed_file_count, unedited_count, config_errors
+        continuation = True
+        row = match.groupdict()
+        file, code = row.get("file", ""), row["code"]
+        message = row["message"].strip()
+        base = Path(file.replace("\\", "/")).name.lower()
+        if code.startswith("TS5") or code == "TS18003" or (
+            base.startswith("tsconfig") and base.endswith(".json")
+        ):
+            problem = f"config/tool error ({code}: {message})"
+            continue
+        diagnostics.append({
+            "file": contain_rel(file, root, project_dir) if file else None,
+            "line": int(row["line"]) if "line" in row else None,
+            "message": f"{code}: {message}",
+            "severity": row["severity"],
+            "tool": "tsc",
+            "code": code,
+        })
+    return diagnostics, problem
+
+
+def _focused_diag(diag: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in diag.items() if key != "code"}
+
+
+def parse_basedpyright_output(
+    raw_stdout: str, repo_root: Path, relevant_files: set[str], *, tool_name: str = "basedpyright"
+) -> list[dict[str, Any]]:
+    """Return relevant diagnostics from Pyright-compatible JSON."""
+    return [
+        _focused_diag(diag) for diag in _pyright_diagnostics(raw_stdout, repo_root, tool_name)
+        if diag["file"] in relevant_files
+    ]
 
 
 def parse_tsc_output(
-    raw_output: str,
-    repo_root: Path,
-    tsconfig_dir: Path,
-    relevant_files: set[str],
+    raw_output: str, repo_root: Path, tsconfig_dir: Path, relevant_files: set[str]
 ) -> list[dict[str, Any]]:
-    """Parse text output from ``tsc --noEmit --pretty false``."""
-    matched, _, _, _ = _analyze_tsc_output(raw_output, repo_root, tsconfig_dir, relevant_files)
-    return matched
-
-
-def _combine_statuses(statuses: list[str]) -> str:
-    """Combine per-language statuses: worst of failed > errors_found > passed, else skipped."""
-    active = [s for s in statuses if s != "skipped"]
-    if not active:
-        return "skipped"
-    return min(active, key=lambda s: _STATUS_PRECEDENCE.get(s, 99))
+    """Return relevant diagnostics from tsc's plain text output."""
+    diagnostics, _ = _tsc_diagnostics(raw_output, repo_root, tsconfig_dir)
+    return [_focused_diag(diag) for diag in diagnostics if diag["file"] in relevant_files]
 
 
 def _find_local_bin(
@@ -228,119 +223,42 @@ def _build_tool_cmd(bin_path: str, args: list[str]) -> list[str]:
     return [bin_path, *args]
 
 
-def _run_py_typecheck(
+def _run_check(
+    tool: str,
+    command: list[str],
     repo_root: Path,
-    py_files: list[str],
-    relevant_files: set[str],
-    which_fn: Callable[[str], str | None],
+    cwd: Path,
     run_fn: Callable[..., Any],
-) -> tuple[list[dict[str, Any]], list[str], list[str], str]:
-    py_tool_name, py_bin = _resolve_py_binary(repo_root, which_fn)
-
-    if py_bin is None:
-        return [], ["basedpyright/pyright unavailable on PATH; skipped Python typecheck"], [], (
-            "skipped"
-        )
-
+) -> _Check:
+    is_tsc = tool == "tsc"
     try:
         proc = run_fn(
-            _build_tool_cmd(py_bin, ["--outputjson", *py_files]),
-            cwd=str(repo_root),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-            check=False,
-        )
-        payload = json.loads(proc.stdout or "{}")
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
-        msg = f"{py_tool_name} failed ({exc}); Python type check did not run properly"
-        return [], [msg], [msg], "failed"
-
-    raw_diags = payload.get("generalDiagnostics", [])
-    if not isinstance(raw_diags, list):
-        msg = (
-            f"{py_tool_name} returned invalid JSON schema; Python type check did not run properly"
-        )
-        return [], [msg], [msg], "failed"
-
-    rc = int(getattr(proc, "returncode", 0))
-    stderr_snippet = str(getattr(proc, "stderr", "") or "").strip().splitlines()
-    if rc >= 2:
-        detail = stderr_snippet[0] if stderr_snippet else f"exit code {rc}"
-        msg = f"{py_tool_name} failed with exit code {rc} ({detail}); Python type check failed"
-        return [], [msg], [msg], "failed"
-
-    matched = parse_basedpyright_output(
-        proc.stdout or "{}", repo_root, relevant_files, tool_name=py_tool_name
-    )
-    unedited_count = max(0, len(raw_diags) - len(matched))
-    notes: list[str] = []
-    if unedited_count > 0:
-        notes.append(
-            f"{py_tool_name} reported {unedited_count} diagnostic(s) in unedited files (excluded)"
-        )
-    has_errors = any(d["severity"] == "error" for d in matched)
-    return matched, notes, [], ("errors_found" if has_errors else "passed")
-
-
-def _run_ts_typecheck(
-    repo_root: Path,
-    ts_files: list[str],
-    relevant_files: set[str],
-    which_fn: Callable[[str], str | None],
-    run_fn: Callable[..., Any],
-) -> tuple[list[dict[str, Any]], list[str], list[str], str]:
-    tsconfig = find_nearest_tsconfig(repo_root, ts_files)
-    tsc_bin = (
-        _resolve_tsc_binary(repo_root, tsconfig.parent, which_fn)
-        if tsconfig is not None
-        else which_fn("tsc")
-    )
-    if tsc_bin is None or tsconfig is None:
-        return [], ["tsc or tsconfig.json unavailable; skipped TypeScript typecheck"], [], (
-            "skipped"
-        )
-
-    try:
-        proc = run_fn(
-            _build_tool_cmd(tsc_bin, ["--noEmit", "--pretty", "false"]),
-            cwd=str(tsconfig.parent),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
+            command, cwd=str(cwd), stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=20 if is_tsc else 15,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        msg = f"tsc failed ({exc}); TypeScript type check did not run properly"
-        return [], [msg], [msg], "failed"
+        return _Check("failed", None, failure=f"{tool} failed ({exc})")
 
-    combined_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    matched, parsed_file_count, unedited_count, config_errors = _analyze_tsc_output(
-        combined_out, repo_root, tsconfig.parent, relevant_files
-    )
-    rc = int(getattr(proc, "returncode", 0))
-    if config_errors:
-        msg = f"tsc config/tool error ({config_errors[0]}); TypeScript type check failed"
-        return [], [msg], [msg], "failed"
-    if rc != 0 and parsed_file_count == 0:
-        err_lines = [ln.strip() for ln in combined_out.splitlines() if ln.strip()]
-        detail = err_lines[0] if err_lines else f"exit code {rc}"
-        msg = f"tsc failed with exit code {rc} ({detail}); TypeScript type check failed"
-        return [], [msg], [msg], "failed"
+    rc = proc.returncode
+    stdout, stderr = proc.stdout or "", proc.stderr or ""
+    if rc not in ((0, 1, 2) if is_tsc else (0, 1)):
+        return _Check("failed", rc, failure=f"{tool} failed with exit code {rc}")
 
-    notes: list[str] = []
-    if unedited_count > 0:
-        notes.append(
-            f"tsc reported {unedited_count} diagnostic(s) in unedited files (excluded)"
-        )
-    has_errors = any(d["severity"] == "error" for d in matched)
-    return matched, notes, [], ("errors_found" if has_errors else "passed")
+    problem = ""
+    if is_tsc:
+        diagnostics, problem = _tsc_diagnostics(stdout + "\n" + stderr, repo_root, cwd)
+    else:
+        try:
+            diagnostics = _pyright_diagnostics(stdout, repo_root, tool)
+        except ValueError as exc:
+            return _Check("failed", rc, failure=f"{tool} returned malformed output ({exc})")
+
+    has_errors = any(diag["severity"] == "error" for diag in diagnostics)
+    if problem or (rc != 0 and not has_errors):
+        detail = f" ({problem})" if problem else ""
+        return _Check("failed", rc, tuple(diagnostics), f"{tool} exit code {rc}{detail}")
+    return _Check("errors_found" if has_errors else "passed", rc, tuple(diagnostics))
 
 
 def execute_cli_typecheck(
@@ -351,41 +269,89 @@ def execute_cli_typecheck(
     which_fn: Callable[[str], str | None],
     run_fn: Callable[..., Any],
 ) -> TypecheckResult:
-    """Run optional read-only basedpyright/pyright and tsc on relevant files."""
-    if not enabled:
-        return TypecheckResult(diagnostics=(), notes=(), failures=(), status="skipped")
-
+    """Check relevant Python files and up to three nearest TypeScript projects."""
+    repo_root = repo_root.resolve()
+    checked: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
     diagnostics: list[dict[str, Any]] = []
     notes: list[str] = []
     failures: list[str] = []
     statuses: list[str] = []
-    py_files = sorted(f for f in relevant_files if f.endswith(".py") and (repo_root / f).is_file())
-    ts_files = sorted(
-        f for f in relevant_files if f.endswith(TS_EXTENSIONS) and (repo_root / f).is_file()
-    )
+
+    def skip(language: str, paths: list[str], reason: str) -> None:
+        skipped.append({"language": language, "paths": paths, "reason": reason})
+        label = "Python" if language == "python" else "TypeScript"
+        notes.append(f"{reason}; skipped {label} typecheck for {', '.join(paths)}")
+        statuses.append("skipped")
+
+    def check(tool: str, paths: list[str], command: list[str], cwd: Path) -> None:
+        outcome = _run_check(tool, command, repo_root, cwd, run_fn)
+        checked.append({
+            "tool": tool, "paths": paths, "exit_code": outcome.exit_code, "status": outcome.status,
+        })
+        statuses.append(outcome.status)
+        if outcome.failure:
+            notes.append(outcome.failure)
+            failures.append(outcome.failure)
+        diagnostics.extend(outcome.diagnostics)
+
+    py_files: list[str] = []
+    projects: set[Path] = set()
+    for file in sorted(relevant_files):
+        if not file.endswith((".py", *TS_EXTENSIONS)):
+            continue
+        language = "python" if file.endswith(".py") else "typescript"
+        if not enabled:
+            skip(language, [file], "Typechecking disabled")
+        elif contain_rel(file, repo_root) is None or not (repo_root / file).is_file():
+            skip(language, [file], "File unavailable")
+        elif language == "python":
+            py_files.append(file)
+        elif (config := _nearest_tsconfig(repo_root, file)) is not None:
+            projects.add(config)
+        else:
+            reason = f"Missing tsconfig.json for {file}"
+            skip(language, [file], reason)
+            failures.append(reason)
+            statuses.append("failed")
 
     if py_files:
-        py_diags, py_notes, py_fails, py_status = _run_py_typecheck(
-            repo_root, py_files, relevant_files, which_fn, run_fn
-        )
-        diagnostics.extend(py_diags)
-        notes.extend(py_notes)
-        failures.extend(py_fails)
-        statuses.append(py_status)
+        tool, binary = _resolve_py_binary(repo_root, which_fn)
+        if binary is None:
+            skip("python", py_files, "basedpyright/pyright unavailable")
+        else:
+            check(tool, py_files, _build_tool_cmd(binary, ["--outputjson", *py_files]), repo_root)
 
-    if ts_files:
-        ts_diags, ts_notes, ts_fails, ts_status = _run_ts_typecheck(
-            repo_root, ts_files, relevant_files, which_fn, run_fn
-        )
-        diagnostics.extend(ts_diags)
-        notes.extend(ts_notes)
-        failures.extend(ts_fails)
-        statuses.append(ts_status)
+    for index, config in enumerate(sorted(projects, key=lambda p: p.as_posix())):
+        path = config.relative_to(repo_root).as_posix()
+        if index >= _MAX_TS_PROJECTS:
+            skip("typescript", [path], f"Project limit ({_MAX_TS_PROJECTS}) reached")
+        elif contain_rel(path, repo_root) is None:
+            reason = f"tsconfig.json resolves outside the repository: {path}"
+            skip("typescript", [path], reason)
+            failures.append(reason)
+            statuses.append("failed")
+        elif (binary := _resolve_tsc_binary(repo_root, config.parent, which_fn)) is None:
+            skip("typescript", [path], "tsc unavailable")
+        else:
+            args = ["--project", config.name, "--noEmit", "--pretty", "false"]
+            check("tsc", [path], _build_tool_cmd(binary, args), config.parent)
 
-    diagnostics.sort(key=lambda d: (d["file"], d["line"], d["tool"], d["message"]))
+    diagnostics.sort(key=lambda d: (d["file"] or "", d["line"] or 0, d["tool"], d["message"]))
+    focused = tuple(_focused_diag(d) for d in diagnostics if d["file"] in relevant_files)
+    outside = [d for d in diagnostics if d["file"] not in relevant_files]
+    if outside:
+        notes.append(f"{len(outside)} diagnostic(s) outside predicted or edited files")
+    outside_errors = tuple(
+        {**d, "message": d["message"].removeprefix(f"{d['code']}: ")[:200]}
+        for d in outside if d["severity"] == "error"
+    )
     return TypecheckResult(
-        diagnostics=tuple(diagnostics),
+        diagnostics=focused,
         notes=tuple(notes),
         failures=tuple(failures),
-        status=_combine_statuses(statuses),
+        status=min(statuses, key=_STATUS_PRECEDENCE.__getitem__, default="skipped"),
+        checked_scope=tuple(checked),
+        skipped_scope=tuple(skipped),
+        outside_prediction_errors=outside_errors,
     )

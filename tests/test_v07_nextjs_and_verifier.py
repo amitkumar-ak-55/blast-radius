@@ -499,7 +499,7 @@ def test_typecheck_parsers_handle_real_captured_samples() -> None:
     )
     assert tc.status == "errors_found"
     assert tc.failures == ()
-    assert any("65 diagnostic(s) in unedited files" in n for n in tc.notes)
+    assert any("65 diagnostic(s) outside predicted or edited files" in n for n in tc.notes)
     assert len(tc.diagnostics) == 16
     assert {d["tool"] for d in tc.diagnostics} == {"basedpyright", "tsc"}
 
@@ -616,7 +616,7 @@ def test_typecheck_status_failures_unedited_errors_and_combination(
     assert len(ts_err["typecheck_diagnostics"]) == 1
     assert not ts_err.get("warnings")
 
-    # 6. Type errors ONLY in unedited files -> passed + note reporting count
+    # 6. Type errors in unedited files still fail the type check.
     monkeypatch.setattr(
         "blastradius.verify_checks.subprocess.run",
         lambda *_a, **_k: SimpleNamespace(
@@ -630,9 +630,12 @@ def test_typecheck_status_failures_unedited_errors_and_combination(
     unedited_only = run_verify_edit_impact(
         diff_text=diff_ts, repo_path=str(tmp_path), run_typecheck=True
     )
-    assert unedited_only["typecheck_status"] == "passed"
+    assert unedited_only["typecheck_status"] == "errors_found"
     assert unedited_only["typecheck_diagnostics"] == []
-    assert any("1 diagnostic(s) in unedited files" in n for n in unedited_only["typecheck_notes"])
+    outside = unedited_only["typecheck_outside_prediction_errors"]
+    assert outside["count"] == 1
+    assert outside["sample"][0]["file"] == "other.ts"
+    assert outside["sample"][0]["code"] == "TS2322"
     assert not unedited_only.get("warnings")
 
     # 7. Multi-language combination: worst of failed > errors_found > passed
