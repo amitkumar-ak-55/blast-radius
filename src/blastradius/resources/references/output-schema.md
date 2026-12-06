@@ -1,0 +1,264 @@
+# Output Schema
+
+All 5 consolidated MCP tools return deterministic JSON with sorted keys, sorted lists, and POSIX paths relative to `repo_root` (never absolute paths, timestamps, or machine-specific values). Every response includes `truncated` (`bool`).
+
+## Common fields
+
+- `truncated` (`bool`): `true` if results were capped by `cap` (default 50) or `max_tokens` (default 3500).
+- `warnings` (`list[str]`, optional): Present when files were skipped (syntax error, non-UTF-8, binary, >1 MB, symlink escape), LKG cache was preserved, or cache fell back to in-memory mode.
+- `error` (`string`, optional): Present when `repo_root` resolution, path containment (`filepath`, `repo_path`, `scope`), or input validation fails. Empty tool schema fields and `truncated: false` are still preserved.
+
+## `get_blast_radius`
+
+Replaces `get_blast_radius`, `assess_change_risk`, and `get_hidden_contracts`. Accepts `filepath`, `modified_lines` (`int | list[int] | "start-end"`), `change_type` (`"internal_body" | "signature" | "return_type" | "schema_or_dto" | "jsx_prop" | "rename" | "delete"`), `mutation_kind` (`"additive_compatible" | "breaking_change"`), `max_tokens` (`int`, default `3500`), `calibrated` (`bool`, default `false`), and `repo_path`.
+
+```json
+{
+  "affected": [
+    {
+      "confidence": "direct",
+      "file": "routes.py",
+      "function": "handle_register",
+      "line": 18,
+      "snippet": "    user = create_user(name, email, password)"
+    }
+  ],
+  "blind_spots": [
+    {
+      "enclosing_symbol": "routes.handle_register",
+      "file": "routes.py",
+      "kind": "dynamic_attr",
+      "line": 24,
+      "severity": "high",
+      "snippet": "getattr(user, field_name)"
+    }
+  ],
+  "boundary_violations": [
+    {
+      "client_file": "frontend/components/ClientCard.tsx",
+      "import_chain": ["frontend/components/ClientCard.tsx", "frontend/lib/db.ts"],
+      "reason": "Client component imports server-only module",
+      "server_file": "frontend/lib/db.ts",
+      "severity": "high"
+    }
+  ],
+  "calibrated": false,
+  "change_type": "signature",
+  "co_change_files": [
+    {
+      "co_occurrences": 4,
+      "confidence": 0.85,
+      "file": "backend/app/schemas.py",
+      "reason": "Historically co-changed with backend/app/auth.py in 4 commits (85% time-decayed confidence)"
+    }
+  ],
+  "contracts": [],
+  "edit_scope": {
+    "advisory": "Restrict edits to lines 82-101 and top-level imports.",
+    "editable_line_span": [82, 101],
+    "file": "frontend/src/components/Navbar.tsx",
+    "file_total_lines": 342,
+    "target_symbol": "components.Navbar.ThemeIconButton"
+  },
+  "layer_2_modules": [
+    {
+      "count": 12,
+      "edge_types": ["depends_inject"],
+      "module": "backend/app/routers",
+      "sample_symbols": ["backend.app.routers.admin.list_users"]
+    }
+  ],
+  "mutation_kind": "breaking_change",
+  "risk_factors": [],
+  "risk_level": "medium",
+  "risk_score": 36,
+  "source_definitions": [],
+  "stale_files": [],
+  "test_files": [
+    {
+      "confidence": "direct",
+      "file": "tests/test_auth.py",
+      "references": ["create_user"],
+      "source": "static_graph"
+    }
+  ],
+  "total_affected": 6,
+  "total_contracts": 0,
+  "truncated": false
+}
+```
+
+Note: `edit_scope` and `migration_advisory` are included only when applicable (single targeted symbol inside a larger file `> symbol_loc + 20`, and breaking changes affecting `> 15` files respectively). `stale_files` lists any files currently holding a syntax error whose previous valid facts were preserved via LKG cache. `co_change_files` lists advisory code files (`>= 3` commits and `>= 0.55` time-decayed confidence, excluding bulk commits >25 files) not already linked in `affected`. `test_files[].source` is `"static_graph"`, `"runtime_coverage"`, or `"static_graph+runtime_coverage"`.
+
+On validation or analysis failure, `error` is set and risk is explicitly unavailable: `"risk_status": "unavailable"`, `"risk_level": null`, and `"risk_score": null`. A failed query is never reported as `"risk_level": "low"` with `"risk_score": 0`.
+
+### `contracts[].kind` values
+
+- `shared_env` — two or more non-test files read/write the same environment key.
+- `shared_state` — two or more functions read/mutate the same module global.
+- `api_contract` — an HTTP client endpoint matches a backend server route (same path/method), or a Client Component invokes a `"use server"` Server Action. Server Action contracts use `method="RPC"` and `path="server_action://<action_file>#<action_name>"`; they surface only when the caller and action live in different files.
+- `db_table` — two or more distinct non-test files touch the same canonical database table. Roles: `def:sqlalchemy`, `def:prisma`, `def:drizzle` (schema producers) and `ref:query`, `ref:migration`, `ref:raw_sql` (schema consumers). Table names are normalized case-insensitively with quotes stripped while preserving explicit `schema.table` qualifiers so `public.users` and `audit.users` do not collide; `public.users` matches `public.users` directly, and unqualified `users` matches a single unambiguous or unqualified table as `name-match-only`. Confidence is `direct` when a reference resolves to a registered table definition, otherwise `name-match-only`.
+
+`db_contract` is a directional traversal edge (consumer -> table hub -> producer) and never produces symmetric query <-> query fan-out; virtual `TABLE:*` hub nodes are excluded from user-visible `affected` output.
+
+`server_action` is a directional traversal edge from a form `action`, `formAction`, `useActionState` / `useFormState` binding, direct `await action(...)`, or `startTransition` call to a registered `"use server"` action. It is emitted only when the target is a module-level or inline Server Action definition; ordinary functions and components never receive this edge.
+
+`boundary_violations` flags illegal Client Component imports of server-only modules (`server-only`, `next/headers`, `fs`, `prisma`, `drizzle-orm`, etc.) and files that mix `"use client"` with top-level or inline `"use server"`. Importing a legal `"use server"` action module from a Client Component is not a violation, and traversal stops at that action boundary.
+
+## `get_symbol_context`
+
+Replaces `get_symbol_callers` and `get_type_definition`. Accepts `symbol`, `scope` (`"repo"` or relative POSIX path), `include_body` (`bool`, default `false`), and `repo_path`.
+
+```json
+{
+  "ambiguous": false,
+  "callers": [
+    {
+      "confidence": "direct",
+      "definition": "auth.create_user",
+      "enclosing_function": "handle_register",
+      "file": "routes.py",
+      "line": 20,
+      "snippet": "    user = create_user(name, email, password)\n    return {"
+    }
+  ],
+  "definitions": [
+    {
+      "base_classes": [],
+      "decorators": [],
+      "docstring": "Create and save a new user.",
+      "file": "auth.py",
+      "kind": "function",
+      "line": 5,
+      "name": "create_user",
+      "parameter_annotations": {
+        "email": "str",
+        "name": "str",
+        "password": "str"
+      },
+      "qualified_name": "auth.create_user",
+      "return_annotation": "User",
+      "signature": "def create_user(name: str, email: str, password: str) -> User"
+    }
+  ],
+  "grouped_callers": {},
+  "symbol": "create_user",
+  "total_callers": 4,
+  "truncated": false
+}
+```
+
+Definitions include `pydantic_fields` / `from_attributes` for Pydantic `BaseModel` subclasses, `structured_fields` / `structured_kind` for `@dataclass` / `TypedDict` / `NamedTuple` types, `jsx_props` / `jsx_props_type` for typed React components, and `body` when `include_body=true`.
+
+## `verify_edit_impact`
+
+Compares predicted blast radius against unified diffs (`diff_text` or read-only `git diff`), checks diff containment against `edit_scope`, reconciles AST-derived `change_type` against the pre-edit snapshot (or `HEAD` fallback), runs optional `basedpyright`/`pyright`/`tsc` diagnostics (`run_typecheck=true`), parses `pytest`/`vitest`/`jest` test output, and optionally records calibration in `.blastradius/calibration.json`.
+
+Verification prefers the uncapped prediction saved by `get_blast_radius` in the same worktree and server session. Baselines are keyed by target file, edited lines/symbols, and source hash, so two queries targeting different symbols in one file are preserved separately. `target_files` lists the queried target; `actual_changed_files` lists every observed non-test diff file, including the target. `file_precision`, `file_recall`, and `test_recall` are `null` when there is no valid denominator or no usable baseline.
+
+```json
+{
+  "actual_changed_files": ["routes.py"],
+  "actual_failed_files": ["tests/test_routes.py"],
+  "ast_change_classifications": [
+    {
+      "actual_change": "signature_changed",
+      "file": "auth.py",
+      "mismatch": false,
+      "source_basis": "pre_edit_snapshot"
+    }
+  ],
+  "baseline_status": "available",
+  "boundary_violations": [],
+  "calibration_recorded": true,
+  "change_type_mismatch_warnings": [],
+  "diff_containment_warnings": [],
+  "file_precision": 1.0,
+  "file_recall": 1.0,
+  "hit_files": ["routes.py"],
+  "missed_diagnostics": [],
+  "missed_files": [],
+  "missed_test_files": [],
+  "passed_predicted_tests": [],
+  "predicted_test_hits": ["tests/test_routes.py"],
+  "reconciled_affected_files": [],
+  "runner": "pytest",
+  "stale_files": [],
+  "target_files": ["auth.py"],
+  "test_recall": 1.0,
+  "truncated": false,
+  "typecheck_checked_scope": [
+    {"exit_code": 0, "paths": ["auth.py", "routes.py"], "status": "passed", "tool": "pyright"}
+  ],
+  "typecheck_diagnostics": [],
+  "typecheck_notes": [],
+  "typecheck_outside_prediction_errors": {"count": 0, "sample": []},
+  "typecheck_skipped_scope": [],
+  "typecheck_status": "passed",
+  "unmodified_predicted_files": []
+}
+```
+
+`baseline_status` is one of:
+
+- `available` — one pre-edit baseline matched the edit intent. File and test metrics are computed from its uncapped predicted sites and merged static + runtime-coverage test files.
+- `ambiguous` — multiple plausible baselines matched and no explicit target disambiguated them. `file_precision`, `file_recall`, and `test_recall` are `null`.
+- `unavailable` — no valid pre-edit baseline or identifiable target exists. `actual_changed_files`, diff containment, and typecheck results are still returned; `file_precision`, `file_recall`, and `test_recall` are `null`. The verifier never fabricates `0.0` or `1.0` for a missing baseline.
+
+The verifier assigns `typecheck_status` before filtering diagnostics for display.
+
+- `failed` means at least one checker timed out, crashed, returned malformed output or an
+  unclassified nonzero exit, or reported a config failure. An applicable TypeScript file with
+  no enclosing `tsconfig.json` also counts as a config failure. See `typecheck_notes` and
+  `warnings`.
+- `errors_found` means a checker reported type errors anywhere in its checked scope and no
+  check failed. Errors can predate the edit.
+- `skipped` means no applicable check ran, or some required scope was skipped and every check
+  that ran was clean. This includes unavailable binaries, disabled checks, and project limits.
+- `passed` means every applicable check completed with a clean, zero-error exit.
+
+`typecheck_checked_scope` lists each attempted checker with its `tool`, repository-relative
+`paths`, per-check `status`, and `exit_code` (`null` when unavailable). Paths are the exact
+Python file arguments or the TypeScript project config passed to the checker. TypeScript
+project membership follows that config. The verifier checks up to three nearest distinct TS
+projects in path order. `typecheck_skipped_scope` lists the `language`, `paths`, and `reason`
+for applicable files or projects that were skipped.
+
+`typecheck_diagnostics` lists diagnostics in predicted or edited files. The separate
+`typecheck_outside_prediction_errors` object counts all error occurrences outside that set and
+samples up to five (or the result cap, if lower). Each sample includes `file`, `line`, `code`,
+`message`, `severity`, and `tool`. Global or out-of-repository locations may have a null
+`file` or `line`. An empty `code` means the checker provided no diagnostic rule.
+
+## `trace_error`
+
+Parses pasted Python, V8/Node/React, or Firefox stack traces into contained repository frames, enclosing definitions, callers, and affected test files.
+
+```json
+{
+  "callers": [],
+  "external_frames": 2,
+  "frames": [],
+  "in_repo_frames": 1,
+  "test_files": [],
+  "total_callers": 1,
+  "total_frames": 3,
+  "truncated": false
+}
+```
+
+## `get_architecture_view`
+
+Replaces `get_architecture_view` and `get_calibration_status`. Valid `view` values: `"summary"`, `"entry_points"`, `"core_modules"`, `"shared_utilities"`, `"critical_paths"`, `"module_boundaries"`, `"circular_dependencies"`, `"layers"`, `"calibration"`.
+
+### `view="calibration"`
+
+Returns observed breakage calibration statistics and adjusted factor weights from `.blastradius/calibration.json` alongside `scope` and `view: "calibration"`.
+
+## Confidence levels
+
+Results are sorted by confidence (`direct` -> `via-import` -> `name-match-only`), then file path, then line number, **before** truncation:
+
+1. `direct` — confirmed through static import, local type binding, FastAPI DI, JSX prop, Server Action binding, or HTTP/RPC contract
+2. `via-import` — reachable transitively through downstream calls, inheritance, barrel re-exports, or test mocks
+3. `name-match-only` — shares the symbol name or dotted string path without static confirmation

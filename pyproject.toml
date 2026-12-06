@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "blastradius-skill"
-version = "1.1.3"
+version = "1.2.0"
 description = "Call-graph and blast-radius analysis skill for coding agents"
 readme = "README.md"
 license = {text = "MIT"}
@@ -49,6 +49,14 @@ Issues = "https://github.com/amitkumar-ak-55/blast-radius/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/blastradius"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/blastradius",
+    "README.md",
+    "LICENSE",
+    "pyproject.toml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

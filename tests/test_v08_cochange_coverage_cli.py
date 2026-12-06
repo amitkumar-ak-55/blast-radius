@@ -341,28 +341,38 @@ def test_cli_init_idempotency_and_doctor(
     )
     (tmp_path / "CLAUDE.md").write_text("# Team Rules\nKeep commits small.\n", encoding="utf-8")
 
-    rc1 = cli.main(["init", "--client", "all", "--repo", str(tmp_path), "--json"])
+    rc1 = cli.main(
+        ["init", "--client", "all", "--repo", str(tmp_path), "--yes", "--json"]
+    )
     assert rc1 == 0
     first_out = json.loads(capsys.readouterr().out)
-    assert ".mcp.json" in first_out["updated_files"]
-    assert ".claude/settings.json" in first_out["updated_files"]
-    assert ".blastradius/hooks/pre_edit_guard.py" in first_out["updated_files"]
-    assert "CLAUDE.md" in first_out["updated_files"]
-    assert ".cursor/mcp.json" in first_out["updated_files"]
-    assert ".cursor/rules/blastradius.mdc" in first_out["updated_files"]
+    changed = {item["path"] for item in first_out["files"]}
+    assert ".mcp.json" in changed
+    assert ".claude/settings.json" in changed
+    assert ".blastradius/hooks/pre_edit_guard.py" in changed
+    assert "CLAUDE.md" in changed
+    assert ".cursor/mcp.json" in changed
+    assert ".cursor/rules/blastradius.mdc" in changed
+    assert ".blastradius/install-manifest.json" in changed
 
     mcp_data = json.loads((tmp_path / ".mcp.json").read_text(encoding="utf-8"))
     assert "other" in mcp_data["mcpServers"]
     assert mcp_data["mcpServers"]["blastradius"]["args"] == ["serve"]
+    assert mcp_data["mcpServers"]["blastradius"]["command"].endswith(
+        ("blastradius", "blastradius.cmd")
+    )
     claude_md = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8")
     assert "# Team Rules" in claude_md
-    assert claude_md.count("<!-- BLASTRADIUS:START -->") == 1
+    assert claude_md.count("<!-- blastradius:start -->") == 1
+    assert "Check BlastRadius once before changing a signature" in claude_md
 
     # Second run is a no-op
-    rc2 = cli.main(["init", "--client", "all", "--repo", str(tmp_path), "--json"])
+    rc2 = cli.main(
+        ["init", "--client", "all", "--repo", str(tmp_path), "--yes", "--json"]
+    )
     assert rc2 == 0
     second_out = json.loads(capsys.readouterr().out)
-    assert second_out["updated_files"] == []
+    assert second_out["files"] == []
 
     rc_doc = cli.main(["doctor", "--repo", str(tmp_path), "--json"])
     assert rc_doc == 0
@@ -379,64 +389,73 @@ def test_cli_init_idempotency_and_doctor(
         assert captured.out == ""
 
 
-def test_cli_init_portable_default_and_absolute_path_modes(
+def test_cli_init_launcher_and_absolute_path_modes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Default init stays portable; --absolute-path opts in; mode switching is duplicate-free."""
+    """Init uses the private launcher; --absolute-path only pins the Claude hook interpreter."""
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "portable"\n', encoding="utf-8")
     (tmp_path / ".mcp.json").write_text(
         json.dumps({"mcpServers": {"other": {"command": "echo"}}}, indent=2) + "\n",
         encoding="utf-8",
     )
+    monkeypatch.setattr("blastradius.setup.config_files.sys.platform", "linux")
+    monkeypatch.setattr("blastradius.setup.config_files.shutil.which", lambda _name: None)
 
-    abs_bin = str((tmp_path / "opt" / "bin" / "blastradius").resolve())
-    # 1. Default init writes "blastradius" even when shutil.which returns an absolute path
-    monkeypatch.setattr("blastradius.cli.shutil.which", lambda _name: abs_bin)
-    assert cli.main(["init", "--client", "all", "--repo", str(tmp_path), "--json"]) == 0
-    _ = capsys.readouterr()
+    # 1. Default init points every MCP config at the private repo-local launcher.
+    assert (
+        cli.main(["init", "--client", "all", "--repo", str(tmp_path), "--yes", "--json"]) == 0
+    )
+    cap_default = capsys.readouterr()
+    assert "no Python interpreter (python3/python) found on PATH" in cap_default.err
+    launcher_name = "blastradius.cmd" if os.name == "nt" else "blastradius"
+    launcher = str((tmp_path / ".blastradius" / "bin" / launcher_name).resolve())
     for cfg in (tmp_path / ".mcp.json", tmp_path / ".cursor" / "mcp.json"):
         data = json.loads(cfg.read_text(encoding="utf-8"))
-        assert data["mcpServers"]["blastradius"] == {"args": ["serve"], "command": "blastradius"}
-
-    # 2. Switching to --absolute-path writes resolved path, warns on stderr, and is idempotent
-    assert (
-        cli.main(
-            ["init", "--client", "all", "--repo", str(tmp_path), "--absolute-path", "--json"]
-        )
-        == 0
-    )
-    cap_abs1 = capsys.readouterr()
-    assert "machine-specific absolute path" in cap_abs1.err
-    assert ".mcp.json" in json.loads(cap_abs1.out)["updated_files"]
-    for cfg in (tmp_path / ".mcp.json", tmp_path / ".cursor" / "mcp.json"):
-        data = json.loads(cfg.read_text(encoding="utf-8"))
-        assert data["mcpServers"]["blastradius"] == {"args": ["serve"], "command": abs_bin}
-
-    assert (
-        cli.main(
-            ["init", "--client", "all", "--repo", str(tmp_path), "--absolute-path", "--json"]
-        )
-        == 0
-    )
-    assert json.loads(capsys.readouterr().out)["updated_files"] == []
-
-    # 3. Switching back to default replaces without duplicating, and None emits PATH warning
-    monkeypatch.setattr("blastradius.cli.shutil.which", lambda _name: None)
-    assert cli.main(["init", "--client", "all", "--repo", str(tmp_path), "--json"]) == 0
-    cap_port = capsys.readouterr()
-    assert "pipx ensurepath" in cap_port.err
-    assert ".mcp.json" in json.loads(cap_port.out)["updated_files"]
+        assert data["mcpServers"]["blastradius"] == {"args": ["serve"], "command": launcher}
     mcp_after = json.loads((tmp_path / ".mcp.json").read_text(encoding="utf-8"))
     assert sorted(mcp_after["mcpServers"].keys()) == ["blastradius", "other"]
-    assert mcp_after["mcpServers"]["blastradius"]["command"] == "blastradius"
+    assert _read_hook_commands(tmp_path / ".claude" / "settings.json") == [
+        "python3 .blastradius/hooks/pre_edit_guard.py"
+    ]
+
+    # 2. --absolute-path pins the hook interpreter, warns, and does not touch MCP configs.
+    absolute_args = [
+        "init",
+        "--client",
+        "all",
+        "--repo",
+        str(tmp_path),
+        "--absolute-path",
+        "--yes",
+        "--json",
+    ]
+    assert cli.main(absolute_args) == 0
+    cap_abs1 = capsys.readouterr()
+    assert "machine-specific absolute interpreter path" in cap_abs1.err
+    assert _read_hook_commands(tmp_path / ".claude" / "settings.json") == [
+        f'"{sys.executable}" .blastradius/hooks/pre_edit_guard.py'
+    ]
+    assert {
+        item["path"] for item in json.loads(cap_abs1.out)["files"]
+    } == {".claude/settings.json", ".blastradius/install-manifest.json"}
+
+    assert cli.main(absolute_args) == 0
+    assert json.loads(capsys.readouterr().out)["files"] == []
+
+    # 3. Switching back is duplicate-free and reports the portable warning again.
     assert (
-        json.loads((tmp_path / ".cursor" / "mcp.json").read_text(encoding="utf-8"))["mcpServers"][
-            "blastradius"
-        ]["command"]
-        == "blastradius"
+        cli.main(["init", "--client", "all", "--repo", str(tmp_path), "--yes", "--json"]) == 0
     )
+    cap_port = capsys.readouterr()
+    assert "no Python interpreter (python3/python) found on PATH" in cap_port.err
+    assert {
+        item["path"] for item in json.loads(cap_port.out)["files"]
+    } == {".claude/settings.json", ".blastradius/install-manifest.json"}
+    assert _read_hook_commands(tmp_path / ".claude" / "settings.json") == [
+        "python3 .blastradius/hooks/pre_edit_guard.py"
+    ]
 
     # 4. Serve path writes zero bytes to stdout regardless of init mode
     with patch("blastradius.server.main") as mocked_serve:
@@ -486,76 +505,87 @@ def test_cli_init_portable_hook_interpreter_selection(
 
     def _run_init(*extra: str) -> tuple[dict[str, object], str]:
         assert (
-            cli.main(["init", "--client", "claude", "--repo", str(tmp_path), *extra, "--json"])
+            cli.main(
+                [
+                    "init",
+                    "--client",
+                    "claude",
+                    "--repo",
+                    str(tmp_path),
+                    *extra,
+                    "--yes",
+                    "--json",
+                ]
+            )
             == 0
         )
         cap = capsys.readouterr()
         return json.loads(cap.out), cap.err
 
     # 1. POSIX with python3 and python -> selects portable "python3"
-    monkeypatch.setattr("blastradius.cli.sys.platform", "linux")
+    monkeypatch.setattr("blastradius.setup.config_files.sys.platform", "linux")
     monkeypatch.setattr(
-        "blastradius.cli.shutil.which",
+        "blastradius.setup.config_files.shutil.which",
         lambda name: {"python3": "/usr/bin/python3", "python": "/usr/bin/python"}.get(name),
     )
     out1, _ = _run_init()
-    assert ".claude/settings.json" in out1["updated_files"]  # type: ignore[operator]
+    assert ".claude/settings.json" in {item["path"] for item in out1["files"]}  # type: ignore[index,union-attr]
     assert _read_hook_commands(settings_path) == ["python3 .blastradius/hooks/pre_edit_guard.py"]
 
     # Idempotent second run
     out1_b, _ = _run_init()
-    assert out1_b["updated_files"] == []
+    assert out1_b["files"] == []
 
     # 2. POSIX with only python -> replaces existing hook cleanly with "python" (no duplicates)
     monkeypatch.setattr(
-        "blastradius.cli.shutil.which",
+        "blastradius.setup.config_files.shutil.which",
         lambda name: {"python": "/usr/bin/python"}.get(name),
     )
     out2, _ = _run_init()
-    assert ".claude/settings.json" in out2["updated_files"]  # type: ignore[operator]
+    assert ".claude/settings.json" in {item["path"] for item in out2["files"]}  # type: ignore[index,union-attr]
     assert _read_hook_commands(settings_path) == ["python .blastradius/hooks/pre_edit_guard.py"]
 
     # 3. Windows with python and py -> selects portable "python"
-    monkeypatch.setattr("blastradius.cli.sys.platform", "win32")
+    monkeypatch.setattr("blastradius.setup.config_files.sys.platform", "win32")
     monkeypatch.setattr(
-        "blastradius.cli.shutil.which",
+        "blastradius.setup.config_files.shutil.which",
         lambda name: {
             "python": r"C:\Tools\Python312\python.exe",
             "py": r"C:\Windows\py.exe",
         }.get(name),
     )
     out3, _ = _run_init()
-    assert out3["updated_files"] == []  # already "python .blastradius/hooks/pre_edit_guard.py"
+    assert out3["files"] == []  # already "python .blastradius/hooks/pre_edit_guard.py"
 
     # 4. Windows with only py -> updates cleanly to "py" without duplicating
     monkeypatch.setattr(
-        "blastradius.cli.shutil.which",
+        "blastradius.setup.config_files.shutil.which",
         lambda name: {"py": r"C:\Windows\py.exe"}.get(name),
     )
     out4, _ = _run_init()
-    assert ".claude/settings.json" in out4["updated_files"]  # type: ignore[operator]
+    assert ".claude/settings.json" in {item["path"] for item in out4["files"]}  # type: ignore[index,union-attr]
     assert _read_hook_commands(settings_path) == ["py .blastradius/hooks/pre_edit_guard.py"]
 
     # 5. None found -> portable default ("python3" POSIX, "python" Windows) + stderr warning
-    monkeypatch.setattr("blastradius.cli.shutil.which", lambda _name: None)
-    monkeypatch.setattr("blastradius.cli.sys.platform", "darwin")
+    monkeypatch.setattr("blastradius.setup.config_files.shutil.which", lambda _name: None)
+    monkeypatch.setattr("blastradius.setup.config_files.sys.platform", "darwin")
     out5_posix, err5_posix = _run_init()
     assert "no Python interpreter (python3/python) found on PATH" in err5_posix
-    assert ".claude/settings.json" in out5_posix["updated_files"]  # type: ignore[operator]
+    assert ".claude/settings.json" in {item["path"] for item in out5_posix["files"]}  # type: ignore[index,union-attr]
     assert _read_hook_commands(settings_path) == ["python3 .blastradius/hooks/pre_edit_guard.py"]
 
-    monkeypatch.setattr("blastradius.cli.sys.platform", "win32")
+    monkeypatch.setattr("blastradius.setup.config_files.sys.platform", "win32")
     out5_win, err5_win = _run_init()
     assert "no Python interpreter (python/py) found on PATH" in err5_win
-    assert ".claude/settings.json" in out5_win["updated_files"]  # type: ignore[operator]
+    assert ".claude/settings.json" in {item["path"] for item in out5_win["files"]}  # type: ignore[index,union-attr]
     assert _read_hook_commands(settings_path) == ["python .blastradius/hooks/pre_edit_guard.py"]
     out5_win_b, _ = _run_init()
-    assert out5_win_b["updated_files"] == []
+    assert out5_win_b["files"] == []
 
     # 6. --absolute-path is the only path writing an absolute interpreter (quotes spaces cleanly)
-    monkeypatch.setattr("blastradius.cli.sys.platform", "linux")
+    monkeypatch.setattr("blastradius.setup.config_files.sys.platform", "linux")
     monkeypatch.setattr(
-        "blastradius.cli.shutil.which",
+        "blastradius.setup.config_files.shutil.which",
         lambda name: {
             "python3": "/opt/python312/bin/python3",
             "blastradius": "/opt/bin/blastradius",
@@ -563,26 +593,16 @@ def test_cli_init_portable_hook_interpreter_selection(
     )
     out6, err6 = _run_init("--absolute-path")
     assert "absolute interpreter path" in err6
-    assert ".claude/settings.json" in out6["updated_files"]  # type: ignore[operator]
+    assert ".claude/settings.json" in {item["path"] for item in out6["files"]}  # type: ignore[index,union-attr]
     assert _read_hook_commands(settings_path) == [
-        "/opt/python312/bin/python3 .blastradius/hooks/pre_edit_guard.py"
+        f'"{sys.executable}" .blastradius/hooks/pre_edit_guard.py'
     ]
     out6_b, _ = _run_init("--absolute-path")
-    assert out6_b["updated_files"] == []
+    assert out6_b["files"] == []
 
-    monkeypatch.setattr("blastradius.cli.sys.platform", "win32")
-    monkeypatch.setattr(
-        "blastradius.cli.shutil.which",
-        lambda name: {
-            "python": r"C:\Program Files\Python312\python.exe",
-            "blastradius": r"C:\Program Files\blastradius\blastradius.exe",
-        }.get(name),
-    )
+    monkeypatch.setattr("blastradius.setup.config_files.sys.platform", "win32")
     out7, _ = _run_init("--absolute-path")
-    assert ".claude/settings.json" in out7["updated_files"]  # type: ignore[operator]
-    assert _read_hook_commands(settings_path) == [
-        '"C:\\Program Files\\Python312\\python.exe" .blastradius/hooks/pre_edit_guard.py'
-    ]
+    assert out7["files"] == []
 
     # Unrelated user hook was preserved throughout all transitions
     raw_entries = json.loads(settings_path.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]

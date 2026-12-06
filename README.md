@@ -36,25 +36,16 @@ Graphify builds a repository-wide graph aimed at architecture navigation and exp
 
 ## Quickstart
 
-### 1. Run the MCP server
-
-Run directly from PyPI with `uvx`:
+### 1. Install
 
 ```bash
-uvx blastradius-skill
+pip install blastradius-skill==1.2.0
 ```
 
-Or install from PyPI into an environment with `pip`:
+Or run the MCP server directly from PyPI without a permanent install:
 
 ```bash
-pip install blastradius-skill
-```
-
-Or install from GitHub source:
-
-```bash
-uvx --from git+https://github.com/amitkumar-ak-55/blast-radius.git blastradius-skill
-pip install git+https://github.com/amitkumar-ak-55/blast-radius.git
+uvx --from blastradius-skill==1.2.0 blastradius-skill serve
 ```
 
 For local development from a clone:
@@ -65,27 +56,54 @@ cd blast-radius
 pip install -e .
 ```
 
-### 2. One-command onboarding & MCP client setup
+### 2. Consent-based onboarding
 
-Initialize `.mcp.json`, Claude Code hooks/`CLAUDE.md`, or Cursor rules idempotently:
+From the repository you want to configure:
 
 ```bash
-# Configure Claude Code and Cursor in the target repository (writes portable command: "blastradius")
+# Interactive: detects clients, prints the exact file plan, then asks [y/N]
 blastradius init --client all --repo .
 
-# Optional local-only override when launching without PATH (do not commit generated MCP configs)
-blastradius init --client all --repo . --absolute-path
+# Non-interactive: all three flags are required before anything is written
+blastradius init --client all --repo . --yes
 
-# Inspect environment dependencies, external typecheckers, and cache state
-blastradius doctor --repo .
-
-# Run the MCP stdio server (same as `blastradius` with no arguments)
-blastradius serve
+# Preview the same plan without writing anything
+blastradius init --dry-run --client all --repo . --json
 ```
 
-By default, `blastradius init` writes the portable `"command": "blastradius"` into `.mcp.json` and `.cursor/mcp.json` so configs stay shareable across machines and CI. If `blastradius` is not currently on `PATH`, `init` still writes the portable config and prints a `stderr` reminder to run `pipx ensurepath` (and restart your shell) or pass `--absolute-path` for a local machine-specific path. For `.claude/settings.json`, `init` selects a portable Python interpreter name (`python3` then `python` on POSIX; `python` then `py` on Windows; falling back to `python3`/`python` with a `stderr` warning if none is on `PATH`), and only writes an absolute interpreter path when `--absolute-path` is passed.
+`init` never writes without an explicit `y`, an explicit `--yes`, or an explicit
+`--client ... --repo ... --yes` combination. It installs a private launcher under
+`.blastradius/bin/`, so the client configs do not depend on `blastradius` being on
+`PATH`. The `.blastradius/` directory ignores itself with `*`.
 
-The `pre_edit_guard.py` hook installed by `init` is stdlib-only and always fails open (`exit 0`) once Python launches it. Note that if the configured interpreter name cannot be found on `PATH` (`exit 127` / Windows `9009`), that failure occurs before the script starts and cannot be caught inside `pre_edit_guard.py` (Claude Code reports non-`2` exits as non-blocking hook errors so edits still proceed). End-to-end latency per hook trigger is dominated by Python interpreter startup rather than the guard evaluation itself.
+| Client | MCP config | Instruction file | Skill directory |
+| :--- | :--- | :--- | :--- |
+| Claude Code | `.mcp.json` | `CLAUDE.md` (+ `.claude/settings.json` hook) | `.claude/skills/blastradius/` |
+| Cursor | `.cursor/mcp.json` | `.cursor/rules/blastradius.mdc` | `.cursor/skills/blastradius/` |
+| Codex CLI | `.codex/config.toml` | `AGENTS.md` | `.agents/skills/blastradius/` |
+| Gemini CLI | `.gemini/settings.json` | `GEMINI.md` | `.gemini/skills/blastradius/` |
+
+The Claude hook uses a portable Python interpreter by default; `--absolute-path`
+pins the interpreter that runs `.blastradius/hooks/pre_edit_guard.py`. The MCP
+command always points at the repo-local launcher so no global executable is
+required. Generated MCP configs contain this machine's absolute launcher path;
+rerun `blastradius init` after moving the repository. The hook is stdlib-only and
+fails open once Python launches it.
+
+```bash
+# Validate packaged resources, configs, launcher, manifest, and the 5-tool MCP handshake
+blastradius doctor --repo .
+
+# Preview owned removals, then remove only manifest-owned files and fragments
+blastradius uninstall --repo . --dry-run
+blastradius uninstall --repo . --yes
+
+# Also delete the .blastradius cache (manifest removal leaves it by default)
+blastradius uninstall --repo . --yes --remove-cache
+
+# Run the MCP stdio server (bare `blastradius` behaves the same when streams are redirected)
+blastradius serve
+```
 
 Or use `.mcp.json` (included in this repository):
 
@@ -96,8 +114,8 @@ Or use `.mcp.json` (included in this repository):
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/amitkumar-ak-55/blast-radius.git",
-        "blastradius",
+        "blastradius-skill==1.2.0",
+        "blastradius-skill",
         "serve"
       ]
     }
@@ -108,12 +126,14 @@ Or use `.mcp.json` (included in this repository):
 Or register via Claude Code CLI:
 
 ```bash
-claude mcp add blastradius -- uvx --from git+https://github.com/amitkumar-ak-55/blast-radius.git blastradius serve
+claude mcp add blastradius -- uvx --from blastradius-skill==1.2.0 blastradius-skill serve
 ```
 
 ### 3. Install the agent skill
 
-Copy `SKILL.md` and `references/` into your client's skill directory:
+`blastradius init` copies the packaged `SKILL.md` and `references/` into each
+selected client's skill directory. The repository root also keeps synchronized
+copies for GitHub readers and manual installs:
 
 ```bash
 # Project-local cross-agent layout
@@ -132,6 +152,7 @@ cp -r references .claude/skills/blastradius/
 ```bash
 python scripts/install_check.py
 python scripts/install_check.py --stdio
+python scripts/check_wheel_resources.py
 ```
 
 ## MCP Tools (5 Consolidated Tools)

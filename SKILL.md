@@ -1,17 +1,17 @@
 ---
 name: blastradius
 description: >-
-  Check call sites, transitive downstream dependencies, risk score, blind spots,
-  and affected tests before editing shared Python or TypeScript/TSX code, and
-  map browser/Node/Python stack traces with trace_error. Use when planning
-  multi-file edits, changing signatures, DTO/Pydantic/dataclass/TypedDict fields,
-  JSX props, ORM/DB models (SQLAlchemy, Alembic, Prisma, Drizzle), Next.js Server
-  Actions ("use server"), or FastAPI/Next.js contracts, or verifying diffs with
-  verify_edit_impact. Do NOT trigger on trivial single-function local edits such
-  as renaming a local variable or tweaking formatting inside one function body.
+  Check BlastRadius once before changing a signature, prop, schema, route,
+  dependency binding, export, or shared behavior. Skip literal-only styling and
+  copy edits. Use for multi-file/shared-symbol impact, call sites, transitive
+  downstream dependencies, risk, blind spots, affected tests, and browser/Node/
+  Python stack traces; if BlastRadius is unavailable, continue with search and
+  tests.
 ---
 
 # BlastRadius
+
+<!-- blastradius:start --> Check BlastRadius once before changing a signature, prop, schema, route, dependency binding, export, or shared behavior. Skip literal-only styling and copy edits. If unavailable, continue with search and tests. <!-- blastradius:end -->
 
 Before editing shared code, find everything the change touches and which tests verify it.
 
@@ -23,7 +23,7 @@ Before editing shared code, find everything the change touches and which tests v
 4. **When a developer pastes a browser, React, Node.js, or Python stack trace** -> call `trace_error(traceback_text)` to map in-repo frames to definitions, direct callers, and tests.
 5. **When inspecting repo structure or risk calibration** -> call `get_architecture_view(view="summary")` (or `"entry_points"`, `"core_modules"`, `"shared_utilities"`, `"critical_paths"`, `"module_boundaries"`, `"circular_dependencies"`, `"layers"`, `"calibration"`).
 
-Skip BlastRadius for purely local edits inside one function body (such as renaming a local variable or adding a log statement).
+Skip BlastRadius for purely local edits inside one function body (such as renaming a local variable or adding a log statement), literal-only styling, and copy edits.
 
 ## Reading Results & Confidence Tags
 
