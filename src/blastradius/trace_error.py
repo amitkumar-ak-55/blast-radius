@@ -218,28 +218,37 @@ def trace_error_result(
 
         def_qns = find_definitions_at_lines(rel_file, frame.line, graph, repo_root=repo_root)
         enclosing_fn: str | None = None
-        enclosing_qn: str | None = def_qns[0] if def_qns else None
-        if enclosing_qn:
-            data = graph.get_node_data(enclosing_qn)
+        enclosing_qn: str | None = (
+            graph.display_name(def_qns[0]) if def_qns else None
+        )
+        if def_qns:
+            data = graph.get_node_data(def_qns[0])
             if data and data.get("kind") != "module":
-                enclosing_fn = enclosing_qn.rsplit(".", 1)[-1]
+                enclosing_fn = str(data.get("display_name", def_qns[0])).rsplit(".", 1)[-1]
 
         frame_callers: list[dict[str, Any]] = []
         for def_qn in def_qns:
             if def_qn not in seen_source_defs:
                 seen_source_defs.add(def_qn)
                 all_source_defs.append(def_qn)
+            display = graph.display_name(def_qn)
+            node_data = graph.get_node_data(def_qn) or {}
+            definition_label = (
+                f"{node_data.get('file', '')}::{display}"
+                if graph.is_ambiguous_display(display)
+                else display
+            )
             for c in graph.get_callers(def_qn):
                 c_dict = {
                     "confidence": c.confidence,
-                    "definition": def_qn,
+                    "definition": definition_label,
                     "enclosing_function": c.enclosing_function,
                     "file": c.file,
                     "line": c.line,
                     "snippet": c.snippet,
                 }
                 frame_callers.append(c_dict)
-                ckey = (def_qn, c.file, c.enclosing_function, c.line)
+                ckey = (definition_label, c.file, c.enclosing_function, c.line)
                 if ckey not in seen_caller_keys:
                     seen_caller_keys.add(ckey)
                     all_callers.append(c_dict)
@@ -276,10 +285,10 @@ def trace_error_result(
     )
 
     affected_objs: list[AffectedInfo] = []
-    seen_aff: set[tuple[str, str | None, int]] = set()
+    seen_aff: set[tuple[Any, ...]] = set()
     for def_qn in all_source_defs:
         for dep in graph.get_reverse_dependencies(def_qn):
-            akey = (dep.file, dep.function, dep.line)
+            akey = (dep.key or dep.qualified_name, dep.file, dep.function, dep.line)
             if akey not in seen_aff:
                 seen_aff.add(akey)
                 affected_objs.append(dep)

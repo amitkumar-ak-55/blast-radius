@@ -158,7 +158,7 @@ def _compute_entry_points(graph: BlastGraph, scope: str = "repo") -> list[dict[s
                 "inbound_calls": inbound_non_test,
                 "kind": kind,
                 "line": attrs.get("line_start", 1),
-                "name": node,
+                "name": graph.display_name(node),
                 "reason": reason,
             })
 
@@ -180,7 +180,7 @@ def _compute_core_modules(graph: BlastGraph, scope: str = "repo") -> list[dict[s
             "dependents": dependents,
             "file": attrs["file"],
             "inbound_modules": in_deg,
-            "module": mod,
+            "module": graph.display_name(mod),
             "outbound_modules": out_deg,
         })
     results.sort(key=lambda r: (-r["inbound_modules"], -r["outbound_modules"], r["file"]))
@@ -206,7 +206,7 @@ def _compute_shared_utilities(graph: BlastGraph, scope: str = "repo") -> list[di
                 "file": file_path,
                 "kind": kind,
                 "line": attrs.get("line_start", 1),
-                "name": node,
+                "name": graph.display_name(node),
             })
 
     results.sort(
@@ -241,14 +241,25 @@ def _compute_critical_paths(
             sym_graph.add_edge(src, dst)
 
     entries = [
-        e["name"]
+        node
         for e in _compute_entry_points(graph, scope=scope)
-        if e["name"] in sym_graph
+        for node in graph._display_index.get(e["name"], [])
+        if node in sym_graph
     ]
     shared = _compute_shared_utilities(graph, scope=scope)
-    sinks = [u["name"] for u in shared if u["name"] in sym_graph and u["caller_count"] >= 2]
+    sinks = [
+        node
+        for u in shared
+        for node in graph._display_index.get(u["name"], [])
+        if node in sym_graph and u["caller_count"] >= 2
+    ]
     if not sinks:
-        sinks = [u["name"] for u in shared[:10] if u["name"] in sym_graph]
+        sinks = [
+            node
+            for u in shared[:10]
+            for node in graph._display_index.get(u["name"], [])
+            if node in sym_graph
+        ]
 
     paths: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
@@ -263,11 +274,12 @@ def _compute_critical_paths(
             if len(path) < 2:
                 continue
             seen.add((entry, sink))
+            display_path = [graph.display_name(node) for node in path]
             paths.append({
-                "entry": entry,
+                "entry": graph.display_name(entry),
                 "hops": len(path) - 1,
-                "path": path,
-                "target": sink,
+                "path": display_path,
+                "target": graph.display_name(sink),
             })
             if len(paths) >= max_paths * 2:
                 break
@@ -324,7 +336,7 @@ def _compute_circular_dependencies(graph: BlastGraph, scope: str = "repo") -> li
         if len(scc) <= 1:
             continue
         files = sorted(mod_graph.nodes[m]["file"] for m in scc)
-        modules = sorted(scc)
+        modules = sorted(graph.display_name(m) for m in scc)
         cycles.append({
             "files": files,
             "modules": modules,
