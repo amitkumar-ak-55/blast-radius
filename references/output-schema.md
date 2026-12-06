@@ -4,7 +4,7 @@ All 5 consolidated MCP tools return deterministic JSON with sorted keys, sorted 
 
 ## Common fields
 
-- `truncated` (`bool`): `true` if results were capped by `cap` (default 50) or `max_tokens` (default 3500).
+- `truncated` (`bool`): `true` if results were capped by `cap` (default 50) or `max_tokens` (default 3500). `max_tokens` is applied to the final serialized response after server enrichment, using `ceil(len(json) / 3.8)`.
 - `warnings` (`list[str]`, optional): Present when files were skipped (syntax error, non-UTF-8, binary, >1 MB, symlink escape), LKG cache was preserved, or cache fell back to in-memory mode.
 - `error` (`string`, optional): Present when `repo_root` resolution, path containment (`filepath`, `repo_path`, `scope`), or input validation fails. Empty tool schema fields and `truncated: false` are still preserved.
 
@@ -20,6 +20,20 @@ Replaces `get_blast_radius`, `assess_change_risk`, and `get_hidden_contracts`. A
       "file": "routes.py",
       "function": "handle_register",
       "line": 18,
+      "sites": [
+        {
+          "confidence": "direct",
+          "depth": 1,
+          "edge_type": "call",
+          "line": 20
+        },
+        {
+          "confidence": "direct",
+          "depth": 1,
+          "edge_type": "call",
+          "line": 24
+        }
+      ],
       "snippet": "    user = create_user(name, email, password)"
     }
   ],
@@ -69,6 +83,7 @@ Replaces `get_blast_radius`, `assess_change_risk`, and `get_hidden_contracts`. A
     }
   ],
   "mutation_kind": "breaking_change",
+  "omitted_direct_sites": 0,
   "risk_factors": [],
   "risk_level": "medium",
   "risk_score": 36,
@@ -89,6 +104,12 @@ Replaces `get_blast_radius`, `assess_change_risk`, and `get_hidden_contracts`. A
 ```
 
 Note: `edit_scope` and `migration_advisory` are included only when applicable (single targeted symbol inside a larger file `> symbol_loc + 20`, and breaking changes affecting `> 15` files respectively). `stale_files` lists any files currently holding a syntax error whose previous valid facts were preserved via LKG cache. `co_change_files` lists advisory code files (`>= 3` commits and `>= 0.55` time-decayed confidence, excluding bulk commits >25 files) not already linked in `affected`. `test_files[].source` is `"static_graph"`, `"runtime_coverage"`, or `"static_graph+runtime_coverage"`.
+
+`affected[].line` keeps its established meaning: the start line of the affected declaration in its own file. Exact Layer-1 reference sites are reported separately in `affected[].sites`. Each site contains `confidence`, `depth`, `edge_type`, and `line`, plus `file` when the site is not in `affected[].file`. Sites are deduplicated by `(file, line)` and sorted by confidence (`direct`, then `via-import`, then `name-match-only`), then file, then line. A Layer-1 caller can therefore show two sites on lines 3 and 4 while `affected[].line` still points at the declaration on line 2.
+
+`omitted_direct_sites` (`int`) counts statically confirmed Layer-1 sites (`direct` or `via-import`) that were dropped by `cap` or `max_tokens`. `name-match-only` candidates are advisory and are not counted as omitted direct sites. `layer_2_modules` only aggregates overflow at depth `>= 2`; omitted Layer-1 entries and their sites are never mixed into it.
+
+Final token budgeting is strict: `max_tokens` is checked against the response after all server enrichment. Trimming removes optional arrays and risk factors first, then snippets, then site lists (folding their confirmed counts into `omitted_direct_sites`), then affected entries from the end. When even that cannot fit, the response collapses to a bounded minimum envelope containing `affected: []`, `change_type`, `mutation_kind`, `layer_2_modules: []`, `omitted_direct_sites`, `risk_level`, `risk_score`, `risk_status`, `total_affected`, `total_contracts`, and `truncated: true`. Budgets smaller than the minimum envelope still receive that envelope as a documented floor; for example, `max_tokens=150` always returns a valid bounded response.
 
 On validation or analysis failure, `error` is set and risk is explicitly unavailable: `"risk_status": "unavailable"`, `"risk_level": null`, and `"risk_score": null`. A failed query is never reported as `"risk_level": "low"` with `"risk_score": 0`.
 
@@ -149,6 +170,8 @@ Replaces `get_symbol_callers` and `get_type_definition`. Accepts `symbol`, `scop
 ```
 
 Definitions include `pydantic_fields` / `from_attributes` for Pydantic `BaseModel` subclasses, `structured_fields` / `structured_kind` for `@dataclass` / `TypedDict` / `NamedTuple` types, `jsx_props` / `jsx_props_type` for typed React components, and `body` when `include_body=true`.
+
+When two or more declarations share a display name (for example `pkg.py` and `pkg/__init__.py` both declaring `pkg.work`, or a `.d.ts` declaration beside its `.ts` implementation), `ambiguous` is `true` and `definitions` lists every declaration with its own `file`. Caller groups then use the lossless file-qualified key `file::qualified_name`, such as `pkg.py::pkg.work` and `pkg/__init__.py::pkg.work`. Unique symbols keep their established bare qualified names, such as `auth.create_user`. `scope` continues to filter caller files only; it does not select one definition.
 
 ## `verify_edit_impact`
 

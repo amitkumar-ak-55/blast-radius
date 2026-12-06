@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import networkx as nx
 
+from blastradius.call_sites import (
+    CallSiteRecord,
+    merge_call_sites,
+)
+from blastradius.identity import DeclarationIndex, synthetic_decl_key
 from blastradius.indexer import module_path_for_file
 
 if TYPE_CHECKING:
@@ -70,6 +76,7 @@ class CallerInfo:
     confidence: str
     snippet: str = ""
     target: str = ""
+    target_key: str = ""
 
 
 @dataclass
@@ -87,6 +94,18 @@ class AffectedInfo:
     callsite_file: str = ""
     callsite_line: int = 0
     is_mock: bool = False
+    key: str = ""
+    sites: list[CallSiteRecord] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        """Restore call-site records from snapshots serialized as dictionaries."""
+        normalized: list[CallSiteRecord] = []
+        for site in self.sites:
+            if isinstance(site, CallSiteRecord):
+                normalized.append(site)
+            elif isinstance(site, dict):
+                normalized.append(CallSiteRecord(**site))
+        self.sites = normalized
 
 
 @dataclass
@@ -105,6 +124,7 @@ class NodeInfo:
     parameter_annotations: dict[str, str]
     return_annotation: str
     base_classes: list[str]
+    key: str = ""
 
 
 @dataclass
@@ -171,6 +191,11 @@ def _display_name_in_file(qname: str, posix_file: str, kind: str) -> str | None:
     return qname.rsplit(".", 1)[-1]
 
 
+def _clone_affected(items: Iterable[AffectedInfo]) -> list[AffectedInfo]:
+    """Return independent copies so traversal caches cannot be mutated by callers."""
+    return [replace(item, sites=list(item.sites)) for item in items]
+
+
 class BlastGraph:
     """Wraps a NetworkX MultiDiGraph built from resolved edges and file facts."""
 
@@ -181,6 +206,7 @@ class BlastGraph:
     ) -> None:
         self._graph: nx.MultiDiGraph = nx.MultiDiGraph()
         self._file_facts = file_facts
+        self._identity = DeclarationIndex(file_facts)
         self._reexport_aliases = resolution.reexport_aliases
         self._pydantic_models: dict[str, PydanticModelInfo] = dict(resolution.pydantic_models)
         self._structured_types: dict[str, StructuredTypeInfo] = dict(resolution.structured_types)
@@ -192,13 +218,22 @@ class BlastGraph:
             self._db_tables_by_name.setdefault(rec.table_name, []).append(rec)
         self._bare_name_index: dict[str, list[str]] = {}
         self._file_to_symbols: dict[str, list[str]] = {}
-        self.identity_collisions: dict[str, list[str]] = {}
+        self._display_index: dict[str, list[str]] = {}
+        self._key_to_node: dict[str, str] = {}
+        self._node_to_key: dict[str, str] = {}
+        self._callers_cache: dict[str, tuple[CallerInfo, ...]] = {}
+        self._prediction_cache: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+        self._reverse_cache: dict[
+            tuple[str, int, frozenset[str] | None], tuple[AffectedInfo, ...]
+        ] = {}
+        self._high_fan_in_cache: dict[int, list[str]] = {}
+        self.identity_collisions: dict[str, list[str]] = dict(self._identity.collisions)
         self.warnings: list[str] = list(resolution.warnings)
 
         self._populate_nodes(file_facts, resolution.jsx_prop_slots)
         self.warnings.extend(
             f"ambiguous graph identity {qn}: declared in {', '.join(files)}; "
-            f"keeping {files[0]}"
+            f"all declarations retained"
             for qn, files in sorted(self.identity_collisions.items())
         )
         self._populate_edges(resolution.edges)
@@ -211,17 +246,37 @@ class BlastGraph:
             resolution.extra_client_endpoints,
         )
 
-    def _add_identity_node(self, qn: str, **attrs: Any) -> None:
-        """Add a node once and record when distinct files claim the same identity."""
-        if qn in self._graph:
-            kept_file = str(self._graph.nodes[qn].get("file", ""))
-            new_file = str(attrs.get("file", ""))
-            if kept_file != new_file:
-                files = self.identity_collisions.setdefault(qn, [kept_file])
-                if new_file not in files:
-                    files.append(new_file)
-            return
-        self._graph.add_node(qn, **attrs)
+    def _declaration_counts(
+        self,
+        jsx_prop_slots: dict[str, str] | None,
+    ) -> dict[str, int]:
+        """Count every canonical key sharing a display name, including synthetic hubs."""
+        counts: dict[str, int] = {
+            qname: len(keys) for qname, keys in self._identity.by_qname.items()
+        }
+        for slot_qn in (jsx_prop_slots or {}):
+            counts[slot_qn] = counts.get(slot_qn, 0) + 1
+        for table_name in self._db_tables_by_name:
+            table_node = f"TABLE:{table_name}"
+            counts[table_node] = counts.get(table_node, 0) + 1
+        return counts
+
+    def _node_id_for(self, qname: str, key: str) -> str:
+        """Use the canonical key only when a display name is not unique."""
+        return key if self._decl_counts.get(qname, 0) > 1 else qname
+
+    def _add_declaration_node(self, qname: str, key: str, **attrs: Any) -> str:
+        """Add one canonical declaration node and index its display name."""
+        node_id = self._node_id_for(qname, key)
+        if node_id in self._graph:
+            return node_id
+        attrs["display_name"] = qname
+        attrs["key"] = key
+        self._graph.add_node(node_id, **attrs)
+        self._key_to_node[key] = node_id
+        self._node_to_key[node_id] = key
+        self._display_index.setdefault(qname, []).append(node_id)
+        return node_id
 
     def _populate_nodes(
         self,
@@ -229,9 +284,12 @@ class BlastGraph:
         jsx_prop_slots: dict[str, str] | None = None,
     ) -> None:
         """Add module nodes, definition nodes, and JSX prop slot nodes."""
-        for slot_qn, slot_file in (jsx_prop_slots or {}).items():
-            self._add_identity_node(
+        self._decl_counts = self._declaration_counts(jsx_prop_slots)
+        for slot_qn, slot_file in sorted((jsx_prop_slots or {}).items()):
+            slot_key = synthetic_decl_key(slot_qn, slot_file)
+            self._add_declaration_node(
                 slot_qn,
+                slot_key,
                 file=slot_file,
                 line_start=0,
                 line_end=0,
@@ -245,8 +303,10 @@ class BlastGraph:
             )
         for table_name in sorted(self._db_tables_by_name):
             table_node = f"TABLE:{table_name}"
-            self._add_identity_node(
+            table_key = synthetic_decl_key(table_node)
+            self._add_declaration_node(
                 table_node,
+                table_key,
                 file="",
                 line_start=0,
                 line_end=0,
@@ -260,8 +320,10 @@ class BlastGraph:
             )
         for posix_file, facts in sorted(file_facts.items()):
             mod_qn = module_path_for_file(posix_file)
-            self._add_identity_node(
+            mod_key = self._identity.module_keys[posix_file]
+            self._add_declaration_node(
                 mod_qn,
+                mod_key,
                 file=posix_file,
                 line_start=1,
                 line_end=max(1, facts.line_count),
@@ -274,10 +336,10 @@ class BlastGraph:
                 base_classes=[],
             )
 
-            for defn in facts.definitions:
-                qn = defn.qualified_name
-                self._add_identity_node(
-                    qn,
+            for defn, decl_key in self._identity.keys_for_file(posix_file):
+                self._add_declaration_node(
+                    defn.qualified_name,
+                    decl_key,
                     file=defn.file,
                     line_start=defn.line_start,
                     line_end=defn.line_end,
@@ -289,15 +351,49 @@ class BlastGraph:
                     return_annotation=defn.return_annotation,
                     base_classes=defn.base_classes,
                 )
-                self._bare_name_index.setdefault(defn.name, []).append(qn)
-                self._file_to_symbols.setdefault(defn.file, []).append(qn)
+                self._bare_name_index.setdefault(defn.name, []).append(
+                    self._key_to_node[decl_key]
+                )
+                self._file_to_symbols.setdefault(defn.file, []).append(
+                    self._key_to_node[decl_key]
+                )
+
+    def _node_for_edge(self, key: str, name: str, file: str) -> str | None:
+        """Resolve an edge endpoint to a node, preferring its canonical key."""
+        if key and key in self._key_to_node:
+            return self._key_to_node[key]
+        if name in self._graph:
+            return name
+        candidates = self._display_index.get(name, [])
+        for node in candidates:
+            if self._graph.nodes.get(node, {}).get("file") == file:
+                return node
+        if candidates:
+            return candidates[0]
+        return None
+
+    def _node_for_name_in_file(self, name: str, file: str) -> str | None:
+        """Resolve a dotted name to the declaration node declared in ``file``."""
+        nodes = self._resolve_symbol_nodes(name)
+        for node in nodes:
+            if self._graph.nodes.get(node, {}).get("file") == file:
+                return node
+        return nodes[0] if nodes else None
 
     def _populate_edges(self, edges: list[ResolvedEdge]) -> None:
         """Add all resolved edges to the MultiDiGraph."""
         for edge in edges:
+            source = self._node_for_edge(
+                edge.source_key, edge.source_name, edge.source_file
+            )
+            target = self._node_for_edge(
+                edge.target_key, edge.target_name, edge.target_file
+            )
+            if source is None or target is None:
+                continue
             self._graph.add_edge(
-                edge.source_name,
-                edge.target_name,
+                source,
+                target,
                 edge_type=edge.edge_type,
                 confidence=edge.confidence,
                 source_line=edge.source_line,
@@ -305,6 +401,8 @@ class BlastGraph:
                 target_file=edge.target_file,
                 snippet=edge.snippet,
                 is_mock=getattr(edge, "is_mock", False),
+                source_key=edge.source_key,
+                target_key=edge.target_key,
             )
 
     def _iter_incoming_edges(self, symbol: str) -> list[tuple[str, dict[str, Any]]]:
@@ -316,12 +414,28 @@ class BlastGraph:
                 results.append((pred, attrs))
         return results
 
-    def get_callers(self, symbol: str) -> list[CallerInfo]:
-        """Return all callers/references of a definition symbol."""
-        if symbol not in self._graph:
+    def _resolve_symbol_nodes(self, symbol: str) -> list[str]:
+        """Resolve a node id, dotted display name, or bare name to canonical node ids."""
+        if symbol in self._graph:
+            return [symbol]
+        nodes = self._display_index.get(symbol)
+        if nodes:
+            return sorted(nodes)
+        nodes = self._bare_name_index.get(symbol)
+        if nodes:
+            return sorted(set(nodes))
+        return []
+
+    def get_callers_for_node(self, node_id: str) -> list[CallerInfo]:
+        """Return all callers/references of one canonical graph node."""
+        cached = self._callers_cache.get(node_id)
+        if cached is not None:
+            return list(cached)
+        if node_id not in self._graph:
             return []
 
-        node_kind = self._graph.nodes[symbol].get("kind", "")
+        node_kind = self._graph.nodes[node_id].get("kind", "")
+        target_name = self.display_name(node_id)
         allowed_types = (
             {"call", "type_ref", "inheritance", "pydantic_field", "jsx_prop"}
             if node_kind in ("class", "interface", "type")
@@ -329,14 +443,16 @@ class BlastGraph:
         )
 
         raw_callers: list[tuple[str, CallerInfo]] = []
-        for pred, attrs in self._iter_incoming_edges(symbol):
+        for pred, attrs in self._iter_incoming_edges(node_id):
             etype = attrs.get("edge_type", "")
             if etype not in allowed_types:
                 continue
             pred_data = self._graph.nodes.get(pred, {})
             pred_kind = pred_data.get("kind", "")
             pred_file = attrs.get("source_file", pred_data.get("file", ""))
-            display_fn = _display_name_in_file(pred, pred_file, pred_kind)
+            display_fn = _display_name_in_file(
+                self.display_name(pred), pred_file, pred_kind
+            )
             raw_callers.append(
                 (
                     etype,
@@ -346,7 +462,8 @@ class BlastGraph:
                         enclosing_function=display_fn,
                         confidence=attrs.get("confidence", "name-match-only"),
                         snippet=attrs.get("snippet", ""),
-                        target=symbol,
+                        target=target_name,
+                        target_key=self._node_to_key.get(node_id, ""),
                     ),
                 )
             )
@@ -380,7 +497,40 @@ class BlastGraph:
                 c.target,
             )
         )
-        return deduped
+        self._callers_cache[node_id] = tuple(deduped)
+        return list(deduped)
+
+    def get_callers(self, symbol: str) -> list[CallerInfo]:
+        """Return all callers/references of a definition symbol or dotted name."""
+        nodes = self._resolve_symbol_nodes(symbol)
+        if len(nodes) == 1:
+            return self.get_callers_for_node(nodes[0])
+        merged: list[CallerInfo] = []
+        seen: set[tuple[str, str | None, int, str, str]] = set()
+        for node in nodes:
+            for caller in self.get_callers_for_node(node):
+                key = (
+                    caller.file,
+                    caller.enclosing_function,
+                    caller.line,
+                    caller.target,
+                    caller.target_key,
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged.append(caller)
+        merged.sort(
+            key=lambda c: (
+                CONFIDENCE_ORDER.get(c.confidence, 99),
+                c.file,
+                c.line,
+                c.enclosing_function or "",
+                c.target,
+                c.target_key,
+            )
+        )
+        return merged
 
     def get_reverse_dependencies(
         self,
@@ -389,8 +539,50 @@ class BlastGraph:
         allowed_edge_types: frozenset[str] | None = None,
     ) -> list[AffectedInfo]:
         """Run Pareto-label reverse traversal over call/import/DI/contract edges."""
-        if symbol not in self._graph:
+        nodes = self._resolve_symbol_nodes(symbol)
+        if not nodes:
             return []
+        if len(nodes) == 1:
+            return self._reverse_for_node(nodes[0], max_depth, allowed_edge_types)
+
+        merged: dict[str, AffectedInfo] = {}
+        for node in nodes:
+            for dep in self._reverse_for_node(node, max_depth, allowed_edge_types):
+                key = dep.key or f"{dep.file}::{dep.qualified_name}"
+                previous = merged.get(key)
+                if previous is None:
+                    merged[key] = dep
+                    continue
+                if CONFIDENCE_ORDER.get(dep.confidence, 99) < CONFIDENCE_ORDER.get(
+                    previous.confidence, 99
+                ):
+                    dep.sites = merge_call_sites(previous.sites, dep.sites)
+                    merged[key] = dep
+                else:
+                    previous.sites = merge_call_sites(previous.sites, dep.sites)
+        result = list(merged.values())
+        result.sort(
+            key=lambda a: (
+                CONFIDENCE_ORDER.get(a.confidence, 99),
+                a.file,
+                a.line,
+                a.function or "",
+                a.qualified_name,
+            )
+        )
+        return result
+
+    def _reverse_for_node(
+        self,
+        symbol: str,
+        max_depth: int = 10,
+        allowed_edge_types: frozenset[str] | None = None,
+    ) -> list[AffectedInfo]:
+        """Run reverse traversal for one canonical graph node."""
+        cache_key = (symbol, max_depth, allowed_edge_types)
+        cached = self._reverse_cache.get(cache_key)
+        if cached is not None:
+            return _clone_affected(cached)
 
         active_edge_types = (
             allowed_edge_types if allowed_edge_types is not None else _TRAVERSAL_EDGE_TYPES
@@ -399,6 +591,7 @@ class BlastGraph:
         labels: dict[str, list[tuple[int, int, int]]] = {symbol: [(0, 0, 0)]}
         min_depth: dict[str, int] = {}
         best_record: dict[str, TraversalRecord] = {}
+        site_records: dict[str, list[CallSiteRecord]] = {}
         mock_nodes: set[str] = set()
         queue: deque[tuple[str, int, str, int]] = deque([(symbol, 0, "direct", 0)])
 
@@ -448,6 +641,16 @@ class BlastGraph:
                 callsite_line = int(attrs.get("source_line") or pred_data.get("line_start", 0))
                 if bool(attrs.get("is_mock", False)):
                     mock_nodes.add(pred)
+
+                site_records.setdefault(pred, []).append(
+                    CallSiteRecord(
+                        confidence=eff_conf,
+                        depth=next_depth,
+                        edge_type=etype,
+                        file=callsite_file,
+                        line=callsite_line,
+                    )
+                )
 
                 prev_min = min_depth.get(pred)
                 min_depth[pred] = next_depth if prev_min is None else min(prev_min, next_depth)
@@ -521,13 +724,20 @@ class BlastGraph:
             # Suppress redundant pure-import module entries when file defs are listed.
             if kind == "module" and file_path in affected_by_file_has_defs:
                 continue
-            display_fn = _display_name_in_file(node, file_path, kind)
+            display_fn = _display_name_in_file(
+                self.display_name(node), file_path, kind
+            )
             mdepth = max(1, min_depth.get(node, rec.depth))
+            sites = [
+                site
+                for site in merge_call_sites(site_records.get(node, []))
+                if site.depth == mdepth
+            ]
             result.append(
                 AffectedInfo(
                     file=file_path,
                     function=display_fn,
-                    qualified_name=node,
+                    qualified_name=self.display_name(node),
                     line=node_data.get("line_start", 0),
                     depth=mdepth,
                     confidence=rec.confidence,
@@ -536,6 +746,8 @@ class BlastGraph:
                     callsite_file=rec.callsite_file,
                     callsite_line=rec.callsite_line,
                     is_mock=(node in mock_nodes),
+                    key=self._node_to_key.get(node, ""),
+                    sites=sites,
                 )
             )
 
@@ -548,46 +760,46 @@ class BlastGraph:
                 a.qualified_name,
             )
         )
-        return result
+        self._reverse_cache[cache_key] = tuple(result)
+        return _clone_affected(result)
 
     def find_definitions(self, name: str) -> list[NodeInfo]:
         """Look up definition nodes by qualified name, re-export alias, suffix, or bare name."""
         candidates: list[str] = []
 
         canonical = self._reexport_aliases.get(name, name)
-        if canonical in self._graph and self._graph.nodes[canonical].get("kind") != "module":
-            candidates.append(canonical)
-        elif "." in name:
+        candidates.extend(self._resolve_symbol_nodes(canonical))
+        if not candidates and "." in name:
             # Handle re-exported Class.method (e.g. models.User.save -> models.user.User.save)
             parts = name.split(".")
             for i in range(len(parts) - 1, 0, -1):
                 prefix = ".".join(parts[:i])
                 if prefix in self._reexport_aliases:
                     remapped = f"{self._reexport_aliases[prefix]}.{'.'.join(parts[i:])}"
-                    if remapped in self._graph:
-                        candidates.append(remapped)
+                    candidates.extend(self._resolve_symbol_nodes(remapped))
 
             if not candidates:
                 suffix = f".{name}"
-                for qn, data in self._graph.nodes(data=True):
-                    if data.get("kind") != "module" and qn.endswith(suffix):
-                        candidates.append(qn)
-        else:
+                for display, node_ids in sorted(self._display_index.items()):
+                    if display.endswith(suffix):
+                        candidates.extend(node_ids)
+        elif not candidates:
             candidates.extend(self._bare_name_index.get(name, []))
 
         result: list[NodeInfo] = []
         seen: set[str] = set()
-        for qn in candidates:
-            if qn in seen or qn not in self._graph:
+        for node_id in candidates:
+            if node_id in seen or node_id not in self._graph:
                 continue
-            seen.add(qn)
-            data = self._graph.nodes[qn]
+            seen.add(node_id)
+            data = self._graph.nodes[node_id]
             if data.get("kind") == "module":
                 continue
+            display = self.display_name(node_id)
             result.append(
                 NodeInfo(
-                    name=qn,
-                    short_name=qn.rsplit(".", 1)[-1],
+                    name=display,
+                    short_name=display.rsplit(".", 1)[-1],
                     file=data.get("file", ""),
                     line_start=data.get("line_start", 0),
                     line_end=data.get("line_end", 0),
@@ -598,10 +810,11 @@ class BlastGraph:
                     parameter_annotations=dict(data.get("parameter_annotations", {})),
                     return_annotation=data.get("return_annotation", ""),
                     base_classes=list(data.get("base_classes", [])),
+                    key=self._node_to_key.get(node_id, ""),
                 )
             )
 
-        result.sort(key=lambda n: (n.file, n.line_start, n.name))
+        result.sort(key=lambda n: (n.file, n.line_start, n.name, n.key))
         return result
 
     def find_test_files(
@@ -611,8 +824,15 @@ class BlastGraph:
     ) -> list[TestFileInfo]:
         """Find test files connected via graph edges to source or affected symbols."""
         source_set = set(source_symbols)
-        affected_map = {a.qualified_name: a.confidence for a in affected_entries}
-        target_set = source_set | set(affected_map.keys())
+        affected_map: dict[str, str] = {}
+        for entry in affected_entries:
+            node = self.node_for_key(entry.key) if entry.key else None
+            if node is None:
+                nodes = self._resolve_symbol_nodes(entry.qualified_name or "")
+                node = nodes[0] if nodes else ""
+            if node:
+                affected_map[node] = entry.confidence
+        target_set = source_set | set(affected_map)
 
         file_refs: dict[str, set[str]] = {}
         file_conf: dict[str, str] = {}
@@ -621,7 +841,7 @@ class BlastGraph:
             if target not in self._graph:
                 continue
             is_source = target in source_set
-            target_short = target.rsplit(".", 1)[-1]
+            target_short = self.display_name(target).rsplit(".", 1)[-1]
 
             for pred, attrs in self._iter_incoming_edges(target):
                 pred_data = self._graph.nodes.get(pred, {})
@@ -647,7 +867,9 @@ class BlastGraph:
                 if a.file not in file_refs:
                     file_refs[a.file] = set()
                 if source_symbols and not file_refs[a.file]:
-                    file_refs[a.file].add(source_symbols[0].rsplit(".", 1)[-1])
+                    file_refs[a.file].add(
+                        self.display_name(source_symbols[0]).rsplit(".", 1)[-1]
+                    )
                 prev = file_conf.get(a.file)
                 file_conf[a.file] = _best_confidence(prev, a.confidence) if prev else a.confidence
 
@@ -769,11 +991,18 @@ class BlastGraph:
                         and cli_ep.method != "ANY"
                     ):
                         continue
-                    if cli_ep.symbol in self._graph and srv_ep.symbol in self._graph:
+                    if (
+                        cli_ep.symbol in self._display_index
+                        and srv_ep.symbol in self._display_index
+                    ):
+                        cli_node = self._node_for_name_in_file(cli_ep.symbol, cli_ep.file)
+                        srv_node = self._node_for_name_in_file(srv_ep.symbol, srv_ep.file)
+                        if cli_node is None or srv_node is None:
+                            continue
                         edge_conf = "via-import" if (cli_param or srv_param) else "direct"
                         self._graph.add_edge(
-                            cli_ep.symbol,
-                            srv_ep.symbol,
+                            cli_node,
+                            srv_node,
                             edge_type="api_contract",
                             confidence=edge_conf,
                             source_line=cli_ep.line,
@@ -781,6 +1010,8 @@ class BlastGraph:
                             target_file=srv_ep.file,
                             snippet="",
                             is_mock=False,
+                            source_key=self._node_to_key.get(cli_node, ""),
+                            target_key=self._node_to_key.get(srv_node, ""),
                         )
 
     def get_hidden_contracts(
@@ -934,19 +1165,65 @@ class BlastGraph:
         return filtered
 
     def file_symbols(self, posix_file: str) -> list[str]:
-        """Return qualified names of all non-module definitions in posix_file."""
+        """Return canonical node ids of all non-module definitions in posix_file."""
         return list(self._file_to_symbols.get(posix_file, []))
+
+    def display_name(self, symbol: str) -> str:
+        """Return the dotted display name for a canonical node id or dotted name."""
+        if symbol in self._graph:
+            return str(self._graph.nodes[symbol].get("display_name", symbol))
+        return symbol
+
+    def key_for_symbol(self, symbol: str) -> str:
+        """Return the canonical declaration key for a node id or dotted name."""
+        if symbol in self._node_to_key:
+            return self._node_to_key[symbol]
+        nodes = self._resolve_symbol_nodes(symbol)
+        if nodes:
+            return self._node_to_key.get(nodes[0], "")
+        return ""
+
+    def node_for_key(self, key: str) -> str | None:
+        """Return the graph node id for a canonical declaration key."""
+        return self._key_to_node.get(key)
+
+    def is_ambiguous_display(self, name: str) -> bool:
+        """Return True when more than one canonical declaration shares a display name."""
+        return len(self._display_index.get(name, [])) > 1
 
     def get_node_data(self, symbol: str) -> dict[str, Any] | None:
         """Return raw node attributes, or None if not found."""
         if symbol in self._graph:
             return dict(self._graph.nodes[symbol])
+        nodes = self._resolve_symbol_nodes(symbol)
+        if nodes:
+            return dict(self._graph.nodes[nodes[0]])
         return None
 
     def has_module(self, posix_file: str) -> bool:
         """Return True if a module node exists for posix_file."""
+        return self.module_node(posix_file) is not None
+
+    def module_node(self, posix_file: str) -> str | None:
+        """Return the canonical node id for a file's module declaration."""
         mod_qn = module_path_for_file(posix_file)
-        return mod_qn in self._graph
+        for node in self._display_index.get(mod_qn, []):
+            if self._graph.nodes.get(node, {}).get("kind") == "module":
+                return node
+        return None
+
+    def high_fan_in_files(self, threshold: int = 5) -> list[str]:
+        """Return sorted files containing a symbol with at least ``threshold`` callers."""
+        cached = self._high_fan_in_cache.get(threshold)
+        if cached is not None:
+            return list(cached)
+        files = sorted(
+            file_path
+            for file_path, symbols in self._file_to_symbols.items()
+            if any(len(self.get_callers_for_node(symbol)) >= threshold for symbol in symbols)
+        )
+        self._high_fan_in_cache[threshold] = files
+        return list(files)
 
     @property
     def node_count(self) -> int:

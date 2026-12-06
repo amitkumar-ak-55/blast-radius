@@ -57,6 +57,7 @@ from blastradius.indexer import (
     posix_rel,
 )
 from blastradius.resolver import iter_ts_config_files, resolve_references
+from blastradius.response_budget import enforce_response_budget
 from blastradius.risk import (
     assess_change_risk_result,
     get_hidden_contracts_result,
@@ -524,15 +525,12 @@ def run_get_blast_radius(
                         repo_root,
                         mem_facts,
                         symbols,
-                        [s.qualified_name for s in sites],
+                        [s.key or s.qualified_name for s in sites],
                         static_tests,
+                        graph=graph,
                     )
                 ]
-            high_fan_in = sorted(
-                f
-                for f, syms in graph._file_to_symbols.items()
-                if any(len(graph.get_callers(qn)) >= 5 for qn in syms)
-            )
+            high_fan_in = graph.high_fan_in_files()
             if not record_pre_edit_snapshot(
                 repo_root,
                 rel_filepath,
@@ -541,7 +539,7 @@ def run_get_blast_radius(
                 modified_lines=parsed_lines,
                 change_type=change_type,
                 mutation_kind=mutation_kind,
-                target_symbols=symbols,
+                target_symbols=[graph.display_name(s) for s in symbols],
                 predicted_sites=[asdict(s) for s in sites],
                 predicted_tests=tests,
                 risk_factors=risk_res["factors"],
@@ -551,7 +549,7 @@ def run_get_blast_radius(
             ):
                 warnings.append("could not persist pre-edit baseline")
     except (ValueError, OSError) as exc:
-        return canonicalize_dict({
+        error_payload: dict[str, Any] = {
             "affected": [],
             "blind_spots": [],
             "boundary_violations": [],
@@ -562,6 +560,7 @@ def run_get_blast_radius(
             "error": str(exc),
             "layer_2_modules": [],
             "mutation_kind": mutation_kind,
+            "omitted_direct_sites": 0,
             "risk_factors": [],
             "risk_level": None,
             "risk_score": None,
@@ -572,10 +571,14 @@ def run_get_blast_radius(
             "total_affected": 0,
             "total_contracts": 0,
             "truncated": False,
-        })
+        }
+        if max_tokens >= 1:
+            error_payload = enforce_response_budget(error_payload, max_tokens)
+        return canonicalize_dict(error_payload)
     if warnings:
         result["warnings"] = warnings
-    return canonicalize_dict(result)
+    result["omitted_direct_sites"] = int(result.get("omitted_direct_sites", 0))
+    return canonicalize_dict(enforce_response_budget(result, max_tokens))
 
 
 def run_get_symbol_context(
