@@ -163,13 +163,14 @@ def _emit(text: str, *, json_output: bool, payload: dict[str, Any] | None = None
 
 
 def apply_plan(plan: InstallPlan) -> tuple[list[str], bool, list[str]]:
-    """Apply a fully previewed plan and record its ownership manifest."""
+    """Persist ownership manifest first, then apply changes and verify MCP handshake."""
+    manifest = build_manifest(plan, __version__, plan.changes)
+    manifest_written = write_manifest(plan.repo_root, manifest)
     updated = apply_changes(plan.repo_root, plan.changes)
+    if manifest_written:
+        updated.append(MANIFEST_REL)
     ensure_launcher_permissions(plan.repo_root)
     handshake = verify_launcher(plan.repo_root)
-    manifest = build_manifest(plan, __version__, plan.changes)
-    if write_manifest(plan.repo_root, manifest):
-        updated.append(MANIFEST_REL)
     warnings = list(plan.warnings)
     if not handshake.ok:
         warnings.append(f"launcher verification failed: {handshake.error}")
@@ -215,25 +216,33 @@ def run_install(
             return 1
     updated, verified, warnings = apply_plan(plan)
     changed = set(updated)
+    status = "applied" if verified else "failed_handshake"
     payload.update(
         {
             "applied": True,
             "dry_run": False,
             "files": [item for item in payload["files"] if item["path"] in changed],
             "launcher_verified": verified,
-            "status": "applied",
+            "status": status,
             "warnings": warnings,
         }
     )
-    human = (
-        f"BlastRadius installed in {repo_root} for {', '.join(selected)}.\n"
-        f"Launcher: {' '.join((*plan.launcher_command, 'serve'))}\n"
-        f"Files changed: {len(updated)}"
-    )
+    if verified:
+        human = (
+            f"BlastRadius installed in {repo_root} for {', '.join(selected)}.\n"
+            f"Launcher: {' '.join((*plan.launcher_command, 'serve'))}\n"
+            f"Files changed: {len(updated)}"
+        )
+    else:
+        human = (
+            f"BlastRadius wrote configs in {repo_root}, but the MCP launcher handshake "
+            f"failed.\nRun `blastradius doctor --repo {repo_root}` or "
+            f"`blastradius uninstall --repo {repo_root}` to clean up."
+        )
     for warning in warnings:
         print(f"warning: {warning}", file=sys.stderr)
     _emit(human, json_output=json_output, payload=payload)
-    return 0
+    return 0 if verified else 1
 
 
 def installed_status(repo_root: Path) -> dict[str, Any]:
@@ -296,6 +305,14 @@ def run_wizard(
     updated, verified, warnings = apply_plan(plan)
     for warning in warnings:
         print(f"warning: {warning}", file=sys.stderr)
+    if not verified:
+        print(
+            f"error: MCP launcher handshake failed in {repo_root}; "
+            f"run `blastradius doctor --repo {repo_root}` or "
+            f"`blastradius uninstall --repo {repo_root}`.",
+            file=sys.stderr,
+        )
+        return 1
     print(
         f"BlastRadius installed in {repo_root} for {', '.join(selected)} "
         f"({len(updated)} files, launcher verified: {verified})."

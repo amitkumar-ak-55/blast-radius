@@ -186,26 +186,42 @@ def _classify_ast_diff(
     if post is None:
         return "symbol_deleted"
 
-    all_pre_defs = {d.qualified_name: d for d in pre.definitions if d.kind != "module"}
-    all_post_defs = {d.qualified_name: d for d in post.definitions if d.kind != "module"}
+    all_pre_defs: dict[tuple[str, int], Any] = {}
+    pre_ord: dict[str, int] = {}
+    for d in pre.definitions:
+        if d.kind == "module":
+            continue
+        idx = pre_ord.get(d.qualified_name, 0)
+        pre_ord[d.qualified_name] = idx + 1
+        all_pre_defs[(d.qualified_name, idx)] = d
+
+    all_post_defs: dict[tuple[str, int], Any] = {}
+    post_ord: dict[str, int] = {}
+    for d in post.definitions:
+        if d.kind == "module":
+            continue
+        idx = post_ord.get(d.qualified_name, 0)
+        post_ord[d.qualified_name] = idx + 1
+        all_post_defs[(d.qualified_name, idx)] = d
 
     if target_lines:
-        targeted_qns = {
-            qn
-            for qn, d in all_pre_defs.items()
+        targeted_keys = {
+            key
+            for key, d in all_pre_defs.items()
             if any(d.line_start <= ln <= d.line_end for ln in target_lines)
         }
         pre_defs = (
-            {qn: d for qn, d in all_pre_defs.items() if qn in targeted_qns}
-            if targeted_qns
+            {key: d for key, d in all_pre_defs.items() if key in targeted_keys}
+            if targeted_keys
             else all_pre_defs
         )
     else:
         pre_defs = all_pre_defs
+    targeted_qns = {qn for qn, _ord in pre_defs}
     post_defs = all_post_defs
 
-    for qn in pre_defs:
-        if qn not in post_defs:
+    for key in pre_defs:
+        if key not in post_defs:
             return "symbol_deleted"
 
     # Dataclass / TypedDict / NamedTuple schema checks
@@ -217,7 +233,7 @@ def _classify_ast_diff(
         tuple(post.structured_types), module_path_for_file(post.file)
     )
     pre_st = (
-        {s: m for s, m in all_pre_st.items() if s in pre_defs}
+        {s: m for s, m in all_pre_st.items() if s in targeted_qns}
         if target_lines
         else all_pre_st
     )
@@ -267,7 +283,7 @@ def _classify_ast_diff(
         m.model_symbol: m
         for m in pre.pydantic_models
         if m.model_symbol not in all_pre_st
-        and (not target_lines or m.model_symbol in pre_defs)
+        and (not target_lines or m.model_symbol in targeted_qns)
     }
     post_pm = {m.model_symbol: m for m in post.pydantic_models}
     for sym, m_pre in pre_pm.items():
@@ -330,7 +346,7 @@ def reconcile_change_types(
     results: list[AstChangeClassification] = []
     needs_full_escalation = False
 
-    for t_file, _t_lines in targets:
+    for t_file, t_lines in targets:
         snap = load_pre_edit_snapshot(repo_root, t_file)
         if snap is not None:
             pre_facts: FileFacts | None = snap["facts"]
@@ -348,7 +364,7 @@ def reconcile_change_types(
 
         disk_file = repo_root / t_file
         post_facts = parse_file(disk_file, repo_root) if disk_file.is_file() else None
-        actual = _classify_ast_diff(pre_facts, post_facts)
+        actual = _classify_ast_diff(pre_facts, post_facts, target_lines=t_lines or None)
         mismatch = bool(
             (q_change == "internal_body" or q_mut == "additive_compatible")
             and actual in _BREAKING_AST_CHANGES

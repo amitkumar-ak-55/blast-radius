@@ -7,20 +7,24 @@ import json
 import math
 from typing import Any
 
-_OPTIONAL_FIELDS: tuple[str, ...] = (
-    "warnings",
+_NON_SAFETY_OPTIONAL_FIELDS: tuple[str, ...] = (
     "co_change_files",
-    "contracts",
+    "calibrated",
     "risk_factors",
+    "contracts",
+    "source_definitions",
+    "edit_scope",
+)
+_DEFERRED_OPTIONAL_FIELDS: tuple[str, ...] = (
+    "migration_advisory",
+    "layer_2_modules",
+    "test_files",
+)
+_SAFETY_OPTIONAL_FIELDS: tuple[str, ...] = (
+    "warnings",
     "blind_spots",
     "boundary_violations",
     "stale_files",
-    "source_definitions",
-    "edit_scope",
-    "test_files",
-    "layer_2_modules",
-    "calibrated",
-    "migration_advisory",
 )
 
 
@@ -101,12 +105,6 @@ def enforce_response_budget(
         return result
 
     result["truncated"] = True
-    for key in _OPTIONAL_FIELDS:
-        if key in result:
-            result.pop(key)
-            if _fits(result, max_tokens):
-                return result
-
     affected = result.get("affected")
     if isinstance(affected, list):
         for entry in affected:
@@ -115,6 +113,13 @@ def enforce_response_budget(
         if _fits(result, max_tokens):
             return result
 
+    for key in _NON_SAFETY_OPTIONAL_FIELDS:
+        if key in result:
+            result.pop(key)
+            if _fits(result, max_tokens):
+                return result
+
+    if isinstance(affected, list):
         omitted = int(result.get("omitted_direct_sites", 0))
         had_sites: set[int] = set()
         for entry in affected:
@@ -140,5 +145,17 @@ def enforce_response_budget(
             result["omitted_direct_sites"] = omitted
         if _fits(result, max_tokens):
             return result
+
+    for key in _DEFERRED_OPTIONAL_FIELDS:
+        if key in result:
+            result.pop(key)
+            if _fits(result, max_tokens):
+                return result
+
+    for key in _SAFETY_OPTIONAL_FIELDS:
+        if key in result:
+            result.pop(key)
+            if _fits(result, max_tokens):
+                return result
 
     return _minimum_envelope(payload)

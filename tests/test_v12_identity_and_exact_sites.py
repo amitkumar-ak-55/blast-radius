@@ -174,8 +174,9 @@ def test_sites_dropped_from_kept_entries_are_counted_as_omitted(tmp_path: Path) 
     packed_sites = sum(len(item.get("sites", [])) for item in result["affected"])
     assert estimate_tokens(result) <= 400
     assert len(result["affected"]) == 12
-    assert packed_sites == 0
-    assert result["omitted_direct_sites"] == 24
+    assert any("sites" not in item for item in result["affected"])
+    assert result["omitted_direct_sites"] > 0
+    assert packed_sites + result["omitted_direct_sites"] == 24
     assert result["truncated"] is True
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from blastradius.extractors.fastapi_helpers import (
@@ -37,6 +37,7 @@ class FastApiResolution:
     edges: tuple[ResolvedEdge, ...]
     resolved_routes: dict[tuple[str, int, str], list[ContractEndpoint]]
     pydantic_models: dict[str, PydanticModelInfo]
+    pydantic_models_by_file: dict[tuple[str, str], PydanticModelInfo] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
 
 
@@ -44,42 +45,44 @@ def _identify_pydantic_models(
     file_facts: dict[str, FileFacts],
     class_bases: dict[str, list[str]],
     resolve_symbol: SymbolResolver,
-) -> dict[str, PydanticModelInfo]:
+) -> tuple[dict[str, PydanticModelInfo], dict[tuple[str, str], PydanticModelInfo]]:
     """Identify all classes transitively inheriting from Pydantic BaseModel/BaseSettings."""
-    raw_models: dict[str, PydanticModelInfo] = {}
-    class_files: dict[str, str] = {}
+    raw_by_file: dict[tuple[str, str], PydanticModelInfo] = {}
+    bases_by_file: dict[tuple[str, str], list[str]] = {}
     for posix_file, facts in sorted(file_facts.items()):
+        for defn in facts.definitions:
+            if defn.kind == "class":
+                bases_by_file[(posix_file, defn.qualified_name)] = defn.base_classes
         for pm in facts.pydantic_models:
-            raw_models[pm.model_symbol] = pm
-            class_files[pm.model_symbol] = posix_file
+            raw_by_file[(posix_file, pm.model_symbol)] = pm
 
-    confirmed: set[str] = set()
-    for qn, bases in class_bases.items():
+    confirmed: set[tuple[str, str]] = set()
+    for (posix_file, qn), bases in bases_by_file.items():
         if any(b in _PYDANTIC_BASES or b.split("[", 1)[0] in _PYDANTIC_BASES for b in bases):
-            confirmed.add(qn)
+            confirmed.add((posix_file, qn))
 
     for _ in range(6):
         added = False
-        for qn, bases in class_bases.items():
-            if qn in confirmed:
+        for (cfile, qn), bases in bases_by_file.items():
+            if (cfile, qn) in confirmed:
                 continue
-            cfile = class_files.get(qn, "")
             for base in bases:
                 base_name = base.split("[", 1)[0].strip()
                 if base_name in _PYDANTIC_BASES:
-                    confirmed.add(qn)
+                    confirmed.add((cfile, qn))
                     added = True
                     break
-                if cfile:
-                    resolved = resolve_symbol(base_name, cfile)
-                    if resolved is not None and resolved[0] in confirmed:
-                        confirmed.add(qn)
-                        added = True
-                        break
+                resolved = resolve_symbol(base_name, cfile)
+                if resolved is not None and (resolved[1], resolved[0]) in confirmed:
+                    confirmed.add((cfile, qn))
+                    added = True
+                    break
         if not added:
             break
 
-    return {qn: raw_models[qn] for qn in confirmed if qn in raw_models}
+    by_file = {k: raw_by_file[k] for k in sorted(confirmed) if k in raw_by_file}
+    by_symbol: dict[str, PydanticModelInfo] = {sym: pm for (_f, sym), pm in by_file.items()}
+    return by_symbol, by_file
 
 
 def resolve_fastapi_pydantic(
@@ -315,13 +318,14 @@ def resolve_fastapi_pydantic(
                             )
                         )
 
-    pydantic_models = _identify_pydantic_models(file_facts, class_bases, resolve_symbol)
-    model_files = {qn: qn for qn in pydantic_models}
+    pydantic_models, pydantic_models_by_file = _identify_pydantic_models(
+        file_facts, class_bases, resolve_symbol
+    )
     for posix_file, facts in sorted(file_facts.items()):
         mod_prefix = module_path_for_file(posix_file)
         for acc in facts.attr_accesses:
             target = resolve_symbol(acc.receiver_type, posix_file)
-            if target is None or target[0] not in model_files:
+            if target is None or (target[1], target[0]) not in pydantic_models_by_file:
                 continue
             caller_qn = (
                 f"{mod_prefix}.{acc.enclosing_function}"
@@ -345,5 +349,6 @@ def resolve_fastapi_pydantic(
         edges=tuple(edges),
         resolved_routes=resolved_routes,
         pydantic_models=pydantic_models,
+        pydantic_models_by_file=pydantic_models_by_file,
         warnings=tuple(dict.fromkeys(mount_warnings)),
     )

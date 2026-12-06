@@ -8,7 +8,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from blastradius.setup.config_files import remove_marker, toml_remove_table
+from blastradius.setup.config_files import (
+    remove_claude_hook,
+    remove_json_key,
+    remove_marker,
+    toml_remove_table,
+)
+from blastradius.setup.jsonc import parse_jsonc
 from blastradius.setup.manifest import (
     MANIFEST_REL,
     InstallManifest,
@@ -36,52 +42,11 @@ def _cache_present(repo_root: Path) -> bool:
     return any((repo_root / Path(rel)).exists() for rel in (*_CACHE_FILES, *_CACHE_DIRS))
 
 
-def _json_remove_path(data: dict[str, Any], dotted: str) -> bool:
-    parts = dotted.split(".")
-    node: Any = data
-    for part in parts[:-1]:
-        if not isinstance(node, dict) or part not in node:
-            return False
-        node = node[part]
-    if not isinstance(node, dict) or parts[-1] not in node:
-        return False
-    del node[parts[-1]]
-    return True
-
-
-def _remove_claude_hook(raw: str) -> str:
-    data = json.loads(raw)
-    hooks = data.get("hooks")
-    if not isinstance(hooks, dict):
-        return raw
-    pre_tool = hooks.get("PreToolUse")
-    if not isinstance(pre_tool, list):
-        return raw
-    kept = [
-        item
-        for item in pre_tool
-        if not (
-            isinstance(item, dict)
-            and any(
-                isinstance(hook, dict) and "pre_edit_guard.py" in str(hook.get("command", ""))
-                for hook in item.get("hooks", [])
-                if isinstance(item.get("hooks"), list)
-            )
-        )
-    ]
-    if len(kept) == len(pre_tool):
-        return raw
-    hooks["PreToolUse"] = kept
-    return json.dumps(data, indent=2, sort_keys=True) + "\n"
-
-
 def _json_is_empty_text(text: str) -> bool:
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
+        data = parse_jsonc(text, "config")
+    except ValueError:
         return False
-    if not isinstance(data, dict):
-        return not data
     return all(
         value in ({}, [], "", None)
         or (isinstance(value, dict) and _json_is_empty_text(json.dumps(value)))
@@ -90,14 +55,16 @@ def _json_is_empty_text(text: str) -> bool:
 
 
 def remove_owned_entry(repo_root: Path, entry: ManifestEntry) -> str:
-    """Remove one owned file or fragment, preserving user modifications."""
+    """Remove one owned file or fragment, preserving user modifications and pre-existing files."""
     path = safe_path(repo_root, entry.path)
     if not path.is_file():
         return "missing"
     if entry.operation == "whole_file":
+        if entry.kind != "created":
+            return "kept (pre-existing)"
         if sha256_file(path) == entry.sha256:
             path.unlink()
-            return "removed" if entry.kind == "created" else "removed owned update"
+            return "removed"
         return "kept (modified)"
     if (
         entry.operation == "marker_block"
@@ -115,11 +82,9 @@ def remove_owned_entry(repo_root: Path, entry: ManifestEntry) -> str:
     elif entry.operation == "toml_table":
         updated = toml_remove_table(raw)
     elif entry.operation == "claude_hook":
-        updated = _remove_claude_hook(raw)
+        updated = remove_claude_hook(raw)
     elif entry.operation == "json_key":
-        data = json.loads(raw)
-        _json_remove_path(data, entry.anchor)
-        updated = json.dumps(data, indent=2, sort_keys=True) + "\n"
+        updated = remove_json_key(raw, entry.path, entry.anchor)
     else:
         return "kept (unknown operation)"
     if updated == raw:
@@ -140,12 +105,14 @@ def _entry_action(
     if entry.path == ".blastradius/.gitignore" and keep_gitignore:
         return "keep (cache retained)"
     if entry.operation == "whole_file":
+        if entry.kind != "created":
+            return "keep (pre-existing)"
         return "keep (modified)" if sha256_file(path) != entry.sha256 else "remove"
     if not owned_fragment_present(repo_root, entry):
         return "missing owned entry"
-    if sha256_file(path) != entry.sha256:
+    if entry.kind != "created" or sha256_file(path) != entry.sha256:
         return "remove owned entry (keep file)"
-    return "remove" if entry.kind == "created" else "remove owned entry"
+    return "remove"
 
 
 def _preview(

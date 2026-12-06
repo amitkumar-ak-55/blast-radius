@@ -14,7 +14,7 @@ BlastRadius answers one question: *if this code changes, what else must change a
 
 ## Known Limitations
 
-BlastRadius lists everything statically visible in the repo. It cannot see dynamic calls, string-based lookups, or reflection.
+BlastRadius lists supported constructs in files it successfully indexed. It cannot see dynamic calls, string-based lookups, or reflection.
 
 Specifically, static AST analysis cannot resolve:
 
