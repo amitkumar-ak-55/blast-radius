@@ -15,10 +15,11 @@ from blastradius.coverage_parsers import (
     parse_python_sqlite_coverage,
     parse_v8_report,
 )
-from blastradius.graph import CONFIDENCE_ORDER, TestFileInfo, is_test_file
+from blastradius.graph import CONFIDENCE_ORDER, BlastGraph, TestFileInfo, is_test_file
+from blastradius.identity import DeclarationIndex
 from blastradius.indexer import FileFacts
 
-_COV_MAP_VERSION = 1
+_COV_MAP_VERSION = 2
 _COV_MAP_CACHE_FILE = "coverage_map.json"
 
 
@@ -120,9 +121,12 @@ def load_or_build_coverage_map(
     known_test_files = {f for f in file_facts if is_test_file(f)}
     src_mtimes: dict[str, float] = {}
     valid_symbols: dict[str, set[str]] = {}
+    identity = DeclarationIndex(file_facts)
     for posix_file, facts in file_facts.items():
         valid_symbols[posix_file] = {
-            d.qualified_name for d in facts.definitions if d.kind != "module"
+            identity.key_for(posix_file, d.qualified_name) or d.qualified_name
+            for d in facts.definitions
+            if d.kind != "module"
         }
         try:
             src_mtimes[posix_file] = (repo_root / posix_file).stat().st_mtime
@@ -142,11 +146,10 @@ def load_or_build_coverage_map(
             continue
 
     if not current_sources:
-        if cached is not None:
-            try:
-                cache_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        try:
+            cache_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         return {}
 
     if cached is not None and cached.get("sources") == current_sources:
@@ -179,7 +182,8 @@ def load_or_build_coverage_map(
                 )
         for src_file, sym_dict in parsed.items():
             for qname, tset in sym_dict.items():
-                merged[src_file][qname].update(tset)
+                symbol_key = identity.key_for(src_file, qname) or qname
+                merged[src_file][symbol_key].update(tset)
 
     out_files: dict[str, dict[str, Any]] = {}
     clean_map: dict[str, dict[str, list[str]]] = {}
@@ -220,14 +224,22 @@ def merge_runtime_coverage_tests(
     source_symbols: list[str],
     affected_symbols: list[str],
     existing_tests: list[TestFileInfo],
+    graph: BlastGraph | None = None,
 ) -> list[TestFileInfo]:
     """Merge runtime coverage test files into ``test_files`` tagged with ``runtime_coverage``."""
     cov_map = load_or_build_coverage_map(repo_root, file_facts)
     if not cov_map:
         return existing_tests
 
-    target_set = set(source_symbols)
-    affected_set = set(affected_symbols)
+    def _canonical(symbol: str) -> str:
+        if graph is not None:
+            key = graph.key_for_symbol(symbol)
+            if key:
+                return key
+        return symbol
+
+    target_set = {_canonical(symbol) for symbol in source_symbols}
+    affected_set = {_canonical(symbol) for symbol in affected_symbols}
     by_test: dict[str, tuple[str, set[str]]] = {}
 
     for sym_dict in cov_map.values():
@@ -235,7 +247,9 @@ def merge_runtime_coverage_tests(
             if qname not in target_set and qname not in affected_set:
                 continue
             conf = "direct" if qname in target_set else "via-import"
-            short = qname.rsplit(".", 1)[-1]
+            node_id = graph.node_for_key(qname) if graph is not None else None
+            display = graph.display_name(node_id or qname) if graph is not None else qname
+            short = display.rsplit(".", 1)[-1]
             for tf in test_paths:
                 prev = by_test.get(tf)
                 if prev is None:

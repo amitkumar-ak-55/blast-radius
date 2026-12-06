@@ -53,6 +53,7 @@ def _matching_contracts_for_change(
         data = graph.get_node_data(qn)
         if data and data.get("kind") != "module":
             line_ranges.append((int(data.get("line_start", 0)), int(data.get("line_end", 0))))
+    source_displays = {graph.display_name(qn) for qn in source_defs}
 
     if not line_ranges:
         return all_file_contracts
@@ -66,7 +67,7 @@ def _matching_contracts_for_change(
             ln = int(site["line"])
             if (
                 any(start <= ln <= end for start, end in line_ranges)
-                or site["symbol"] in source_defs
+                or site["symbol"] in source_displays
             ):
                 touches_def = True
                 break

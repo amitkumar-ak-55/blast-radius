@@ -15,6 +15,7 @@ from blastradius.extractors.db_resolver import DbContractRecord, resolve_db_cont
 from blastradius.extractors.fastapi_resolver import resolve_fastapi_pydantic
 from blastradius.extractors.nextjs_resolver import BoundaryViolation, resolve_nextjs_react
 from blastradius.extractors.structured_types_inheritance import resolve_structured_inheritance
+from blastradius.identity import DeclarationIndex
 from blastradius.indexer import TS_EXTENSIONS, language_for_file, module_path_for_file
 
 _BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins))
@@ -74,6 +75,8 @@ class ResolvedEdge:
     confidence: str  # "direct" | "via-import" | "name-match-only"
     snippet: str = ""
     is_mock: bool = False
+    source_key: str = ""
+    target_key: str = ""
 
 
 @dataclass
@@ -1517,6 +1520,13 @@ def resolve_references(
                     confidence=resolved[2],
                 )
             )
+
+    identity = DeclarationIndex(file_facts)
+    for edge in edges:
+        if not edge.source_key:
+            edge.source_key = identity.key_for(edge.source_file, edge.source_name) or ""
+        if not edge.target_key:
+            edge.target_key = identity.key_for(edge.target_file, edge.target_name) or ""
 
     return ResolutionResult(
         edges=edges,

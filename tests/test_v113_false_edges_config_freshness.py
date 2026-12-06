@@ -258,7 +258,7 @@ def test_fastapi_router_mounted_under_two_prefixes_retains_both(tmp_path: Path) 
 
 
 def test_graph_identity_collision_is_recorded_and_warned() -> None:
-    """Distinct files claiming one qualified name keep the first node and warn."""
+    """Distinct files claiming one qualified name keep both declarations and warn."""
     first = FileFacts(
         file="a.py",
         definitions=[
@@ -294,8 +294,49 @@ def test_graph_identity_collision_is_recorded_and_warned() -> None:
     graph = BlastGraph(ResolutionResult(edges=[], reexport_aliases={}), facts)
 
     assert graph.identity_collisions == {"shared.Thing": ["a.py", "b.py"]}
-    assert graph._graph.nodes["shared.Thing"]["file"] == "a.py"
+    definitions = graph.find_definitions("shared.Thing")
+    assert [(d.file, d.name) for d in definitions] == [
+        ("a.py", "shared.Thing"),
+        ("b.py", "shared.Thing"),
+    ]
+    assert len({d.key for d in definitions}) == 2
     assert any("ambiguous graph identity shared.Thing" in warning for warning in graph.warnings)
+
+
+def test_graph_identity_collision_is_insertion_order_independent() -> None:
+    """Collision definitions and node identities do not depend on insertion order."""
+
+    def _facts(file: str) -> FileFacts:
+        return FileFacts(
+            file=file,
+            definitions=[
+                Definition(
+                    name="Thing",
+                    qualified_name="shared.Thing",
+                    file=file,
+                    line_start=1,
+                    line_end=2,
+                    kind="class",
+                    signature="class Thing",
+                    docstring="",
+                )
+            ],
+        )
+
+    forward = BlastGraph(
+        ResolutionResult(edges=[], reexport_aliases={}),
+        {"a.py": _facts("a.py"), "b.py": _facts("b.py")},
+    )
+    reverse = BlastGraph(
+        ResolutionResult(edges=[], reexport_aliases={}),
+        {"b.py": _facts("b.py"), "a.py": _facts("a.py")},
+    )
+
+    def _summary(graph: BlastGraph) -> list[tuple[str, str]]:
+        return [(d.file, d.key) for d in graph.find_definitions("shared.Thing")]
+
+    assert _summary(forward) == _summary(reverse)
+    assert forward.identity_collisions == reverse.identity_collisions
 
 
 def test_cache_v10_round_trip_preserves_shadowing_facts() -> None:

@@ -7,6 +7,12 @@ import math
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from blastradius.call_sites import (
+    CallSiteRecord,
+    confirmed_site_count,
+    merge_call_sites,
+    site_to_dict,
+)
 from blastradius.graph import CONFIDENCE_ORDER, AffectedInfo, BlastGraph
 from blastradius.indexer import module_path_for_file
 
@@ -158,9 +164,10 @@ def find_definitions_at_lines(
                     seen.add(sym)
                     matched.append(sym)
 
-    if not matched and graph.has_module(posix_file):
-        mod_qn = module_path_for_file(posix_file)
-        matched.append(mod_qn)
+    if not matched:
+        module_node = graph.module_node(posix_file)
+        if module_node is not None:
+            matched.append(module_node)
 
     return matched
 
@@ -226,16 +233,17 @@ def _collect_lexical_rename_hits(
     graph: BlastGraph,
     posix_file: str,
     source_defs: list[str],
-    merged: dict[tuple[str, str | None, int], Any],
+    merged: dict[tuple[Any, ...], Any],
 ) -> None:
     """Add scoped string-ref and mock matches for rename/delete queries."""
-    short_names = {qn.rsplit(".", 1)[-1] for qn in source_defs}
+    source_displays = {graph.display_name(qn) for qn in source_defs}
+    short_names = {qn.rsplit(".", 1)[-1] for qn in source_displays}
     file_stem = posix_file.rsplit(".", 1)[0]
     for fpath, facts in sorted(graph._file_facts.items()):
         mod_prefix = module_path_for_file(fpath)
         for sval, sln, enclosing in facts.string_refs:
             tail = sval.rsplit(".", 1)[-1]
-            if sval in source_defs or tail in short_names:
+            if sval in source_displays or tail in short_names:
                 key = (fpath, enclosing or None, sln)
                 if key not in merged:
                     qn = f"{mod_prefix}.{enclosing}" if enclosing else mod_prefix
@@ -250,6 +258,15 @@ def _collect_lexical_rename_hits(
                         edge_type="string_ref",
                         callsite_file=fpath,
                         callsite_line=sln,
+                        sites=[
+                            CallSiteRecord(
+                                confidence="name-match-only",
+                                depth=1,
+                                edge_type="string_ref",
+                                file=fpath,
+                                line=sln,
+                            )
+                        ],
                     )
         for mock in facts.mock_refs:
             if mock.target_module.lstrip("./") in (file_stem, posix_file) or any(
@@ -275,6 +292,15 @@ def _collect_lexical_rename_hits(
                         callsite_file=fpath,
                         callsite_line=mock.line,
                         is_mock=True,
+                        sites=[
+                            CallSiteRecord(
+                                confidence="via-import",
+                                depth=1,
+                                edge_type="call",
+                                file=fpath,
+                                line=mock.line,
+                            )
+                        ],
                     )
 
 
@@ -299,6 +325,12 @@ def _compute_blast_radius_full(
         )
 
     posix_file = normalize_rel_filepath(file_path, repo_root)
+    parsed_lines = tuple(parse_modified_lines(modified_lines))
+    cache_key = (posix_file, parsed_lines, change_type, mutation_kind)
+    cached = graph._prediction_cache.get(cache_key)
+    if cached is not None:
+        return cached  # type: ignore[return-value]
+
     source_defs = find_definitions_at_lines(posix_file, modified_lines, graph, repo_root)
     max_depth = _max_depth_for_change(change_type, mutation_kind)
 
@@ -306,9 +338,10 @@ def _compute_blast_radius_full(
     for qn in source_defs:
         data = graph.get_node_data(qn)
         if data:
+            display = graph.display_name(qn)
             source_definitions.append({
-                "name": qn.rsplit(".", 1)[-1],
-                "qualified_name": qn,
+                "name": display.rsplit(".", 1)[-1],
+                "qualified_name": display,
                 "file": data.get("file", ""),
                 "line_start": data.get("line_start", 0),
                 "line_end": data.get("line_end", 0),
@@ -320,33 +353,41 @@ def _compute_blast_radius_full(
         for qn in source_defs
         if (graph.get_node_data(qn) or {}).get("kind") != "module"
     ]
+    non_mod_displays = [graph.display_name(qn) for qn in non_mod_defs]
     is_additive_schema_target = bool(
         change_type == "schema_or_dto"
         and mutation_kind == "additive_compatible"
-        and non_mod_defs
+        and non_mod_displays
         and all(
             (
                 qn in graph._structured_types
                 and graph._structured_types[qn].kind in ("dataclass", "typed_dict")
             )
             or qn in graph._pydantic_models
-            for qn in non_mod_defs
+            for qn in non_mod_displays
         )
     )
     eff_depth = 1 if is_additive_schema_target else max_depth
     eff_edge_types = _ADDITIVE_SCHEMA_EDGE_TYPES if is_additive_schema_target else None
 
-    merged: dict[tuple[str, str | None, int], Any] = {}
+    merged: dict[tuple[Any, ...], Any] = {}
     for qn in source_defs:
         for dep in graph.get_reverse_dependencies(
             qn, max_depth=eff_depth, allowed_edge_types=eff_edge_types
         ):
-            key = (dep.file, dep.function, dep.line)
+            key = (dep.key or dep.qualified_name, dep.file, dep.function, dep.line)
             existing = merged.get(key)
-            if existing is None or CONFIDENCE_ORDER.get(dep.confidence, 99) < CONFIDENCE_ORDER.get(
+            if existing is None:
+                merged[key] = dep
+                continue
+            combined_sites = merge_call_sites(existing.sites, dep.sites)
+            if CONFIDENCE_ORDER.get(dep.confidence, 99) < CONFIDENCE_ORDER.get(
                 existing.confidence, 99
             ):
+                dep.sites = combined_sites
                 merged[key] = dep
+            else:
+                existing.sites = combined_sites
 
     if change_type in ("rename", "delete"):
         _collect_lexical_rename_hits(graph, posix_file, source_defs, merged)
@@ -368,7 +409,9 @@ def _compute_blast_radius_full(
             for dep in graph.get_reverse_dependencies(qn, max_depth=max(max_depth, 6))
         ]
     test_files = graph.find_test_files(source_defs, test_discovery_affected)
-    return posix_file, source_defs, source_definitions, affected_objs, test_files
+    result = (posix_file, source_defs, source_definitions, affected_objs, test_files)
+    graph._prediction_cache[cache_key] = result
+    return result
 
 
 def _build_edit_scope(
@@ -395,7 +438,7 @@ def _build_edit_scope(
         "editable_line_span": [start, end],
         "file": posix_file,
         "file_total_lines": file_total_lines,
-        "target_symbol": qn,
+        "target_symbol": graph.display_name(qn),
     }
 
 
@@ -408,7 +451,7 @@ def _collect_scoped_blind_spots(
     """Collect explicit blind spots in target file and Layer 1 affected files."""
     layer1_files = {a.file for a in affected_objs if getattr(a, "depth", 1) == 1}
     scoped_files = {posix_file} | layer1_files
-    src_set = set(source_defs)
+    src_set = {graph.display_name(qn) for qn in source_defs}
     mod_qn = module_path_for_file(posix_file)
 
     spots: list[Any] = []
@@ -469,6 +512,7 @@ def _affected_entry(
     a: Any,
     *,
     snippet: str = "",
+    include_sites: bool = False,
 ) -> dict[str, Any]:
     item: dict[str, Any] = {
         "confidence": a.confidence,
@@ -478,7 +522,19 @@ def _affected_entry(
     }
     if snippet:
         item["snippet"] = snippet
+    if include_sites:
+        sites = [
+            site_to_dict(site, a.file)
+            for site in getattr(a, "sites", [])
+        ]
+        if sites:
+            item["sites"] = sites
     return item
+
+
+def _confirmed_site_count(entry: Any) -> int:
+    """Count confirmed exact call sites carried by one affected entry."""
+    return confirmed_site_count(getattr(entry, "sites", []))
 
 
 def _pack_two_tier_affected(
@@ -487,8 +543,8 @@ def _pack_two_tier_affected(
     max_tokens: int,
     base_payload: dict[str, Any],
     repo_root: Path | None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
-    """Pack Layer 1 direct sites with compact snippets + Layer 2 directory groups under budget."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, int]:
+    """Pack Layer 1 exact sites first, then Layer 2 directory groups under budget."""
     line_cache: dict[str, list[str]] = {}
     base_tokens = _estimate_tokens(base_payload)
 
@@ -497,55 +553,68 @@ def _pack_two_tier_affected(
         f = getattr(a, "callsite_file", "") or a.file
         return _compact_ast_snippet(repo_root, f, ln, line_cache)
 
-    # Fast path when everything fits under cap and max_tokens cleanly
-    if len(affected_objs) <= cap:
-        bare_list = [_affected_entry(a) for a in affected_objs]
-        if _estimate_tokens({**base_payload, "affected": bare_list}) <= max_tokens:
-            # Attach compact 5-line snippets on Layer 1 items while staying under max_tokens
-            enriched: list[dict[str, Any]] = []
-            for a in affected_objs:
-                snip = _snippet_for(a) if getattr(a, "depth", 1) == 1 else ""
-                enriched.append(_affected_entry(a, snippet=snip))
-            if _estimate_tokens({**base_payload, "affected": enriched}) <= max_tokens:
-                return enriched, [], False
-            return bare_list, [], False
-
-    # 2-tier hub packing: prioritize Layer 1 (depth == 1) before Layer 2 (depth >= 2)
     layer1 = [a for a in affected_objs if getattr(a, "depth", 1) == 1]
     layer2 = [a for a in affected_objs if getattr(a, "depth", 1) >= 2]
-    prioritized = [*layer1, *layer2]
+
+    # Fast path when everything fits under cap and max_tokens cleanly.
+    if len(affected_objs) <= cap:
+        enriched = [
+            _affected_entry(
+                a,
+                snippet=_snippet_for(a) if getattr(a, "depth", 1) == 1 else "",
+                include_sites=getattr(a, "depth", 1) == 1,
+            )
+            for a in affected_objs
+        ]
+        if _estimate_tokens({**base_payload, "affected": enriched}) <= max_tokens:
+            return enriched, [], False, 0
+        bare_list = [_affected_entry(a) for a in affected_objs]
+        if _estimate_tokens({**base_payload, "affected": bare_list}) <= max_tokens:
+            omitted = sum(_confirmed_site_count(a) for a in layer1)
+            return bare_list, [], True, omitted
 
     packed: list[dict[str, Any]] = []
-    packed_ids: set[int] = set()
     used_tokens = base_tokens
+    omitted_direct_sites = 0
 
-    for a in prioritized:
+    for a in layer1:
         if len(packed) >= cap:
-            break
-        snip = _snippet_for(a) if getattr(a, "depth", 1) == 1 else ""
-        with_snip = _affected_entry(a, snippet=snip)
-        cost_snip = _estimate_tokens(with_snip) + 1
-        bare = _affected_entry(a)
-        cost_bare = _estimate_tokens(bare) + 1
+            omitted_direct_sites += _confirmed_site_count(a)
+            continue
+        snippet = _snippet_for(a)
+        candidates = [
+            _affected_entry(a, snippet=snippet, include_sites=True),
+            _affected_entry(a, include_sites=True),
+            _affected_entry(a),
+        ]
+        chosen: dict[str, Any] | None = None
+        for candidate in candidates:
+            cost = _estimate_tokens(candidate) + 1
+            if used_tokens + cost <= max_tokens:
+                chosen = candidate
+                used_tokens += cost
+                break
+        if chosen is None:
+            omitted_direct_sites += _confirmed_site_count(a)
+            continue
+        if "sites" not in chosen:
+            omitted_direct_sites += _confirmed_site_count(a)
+        packed.append(chosen)
 
-        if used_tokens + cost_snip <= max_tokens:
-            packed.append(with_snip)
-            packed_ids.add(id(a))
-            used_tokens += cost_snip
-        elif getattr(a, "depth", 1) == 1 and used_tokens + cost_bare <= max_tokens:
-            packed.append(bare)
-            packed_ids.add(id(a))
-            used_tokens += cost_bare
-        elif len(packed) == 0:
-            packed.append(bare)
-            packed_ids.add(id(a))
-            used_tokens += cost_bare
-            break
+    overflow: list[Any] = []
+    for a in layer2:
+        if len(packed) >= cap:
+            overflow.append(a)
+            continue
+        bare_entry = _affected_entry(a)
+        cost = _estimate_tokens(bare_entry) + 1
+        if used_tokens + cost <= max_tokens:
+            packed.append(bare_entry)
+            used_tokens += cost
         else:
-            break
+            overflow.append(a)
 
-    overflow = [a for a in prioritized if id(a) not in packed_ids]
-    # Re-sort packed cleanly for deterministic output
+    # Re-sort packed cleanly for deterministic output.
     packed.sort(
         key=lambda d: (
             CONFIDENCE_ORDER.get(d["confidence"], 99),
@@ -576,7 +645,12 @@ def _pack_two_tier_affected(
         else:
             break
 
-    return packed, layer_2_modules, bool(overflow)
+    truncated = bool(
+        omitted_direct_sites
+        or overflow
+        or len(packed) < len(affected_objs)
+    )
+    return packed, layer_2_modules, truncated, omitted_direct_sites
 
 
 def compute_blast_radius(
@@ -614,8 +688,9 @@ def compute_blast_radius(
             repo_root,
             file_facts,
             source_defs,
-            [a.qualified_name for a in affected_objs if a.qualified_name],
+            [a.key or a.qualified_name for a in affected_objs if a.key or a.qualified_name],
             test_files,
+            graph=graph,
         )
 
     total_affected = len(affected_objs)
@@ -661,18 +736,21 @@ def compute_blast_radius(
     if migration_advisory is not None:
         base_payload["migration_advisory"] = migration_advisory
 
-    packed_affected, layer_2_modules, aff_truncated = _pack_two_tier_affected(
-        affected_objs,
-        cap=cap,
-        max_tokens=max_tokens,
-        base_payload=base_payload,
-        repo_root=repo_root,
+    packed_affected, layer_2_modules, aff_truncated, omitted_direct_sites = (
+        _pack_two_tier_affected(
+            affected_objs,
+            cap=cap,
+            max_tokens=max_tokens,
+            base_payload=base_payload,
+            repo_root=repo_root,
+        )
     )
 
     result: dict[str, Any] = {
         **base_payload,
         "affected": packed_affected,
         "layer_2_modules": layer_2_modules,
+        "omitted_direct_sites": omitted_direct_sites,
         "truncated": aff_truncated or (total_test_files > cap),
     }
     return canonicalize_dict(result)
@@ -701,6 +779,8 @@ def get_symbol_callers_result(
     norm_scope = normalize_scope(scope, repo_root)
 
     definitions = graph.find_definitions(symbol_name)
+    ambiguous = len(definitions) > 1
+    use_file_labels = len({defn.name for defn in definitions}) < len(definitions)
 
     def_dicts = [
         {
@@ -716,16 +796,22 @@ def get_symbol_callers_result(
     seen_sites: set[tuple[str, str, str | None, int]] = set()
 
     for defn in definitions:
-        for caller in graph.get_callers(defn.name):
+        label = f"{defn.file}::{defn.name}" if use_file_labels else defn.name
+        callers = (
+            graph.get_callers_for_node(graph.node_for_key(defn.key) or defn.key)
+            if defn.key
+            else graph.get_callers(defn.name)
+        )
+        for caller in callers:
             if not _scope_matches(caller.file, norm_scope):
                 continue
-            site_key = (defn.name, caller.file, caller.enclosing_function, caller.line)
+            site_key = (label, caller.file, caller.enclosing_function, caller.line)
             if site_key in seen_sites:
                 continue
             seen_sites.add(site_key)
             all_callers.append({
                 "confidence": caller.confidence,
-                "definition": defn.name,
+                "definition": label,
                 "enclosing_function": caller.enclosing_function,
                 "file": caller.file,
                 "line": caller.line,
@@ -752,7 +838,7 @@ def get_symbol_callers_result(
         grouped.setdefault(c["definition"], []).append(c)
 
     result: dict[str, Any] = {
-        "ambiguous": len(definitions) > 1,
+        "ambiguous": ambiguous,
         "callers": capped,
         "definitions": def_dicts,
         "grouped_callers": dict(sorted(grouped.items())),
@@ -858,7 +944,8 @@ def get_symbol_context_result(
             if cp.props_type:
                 entry["jsx_props_type"] = cp.props_type
         if include_body and repo_root is not None:
-            node_data = graph.get_node_data(qn)
+            node_id = graph._node_for_name_in_file(qn, str(entry["file"]))
+            node_data = graph.get_node_data(node_id) if node_id else None
             if node_data:
                 lines = _read_lines_contained(repo_root, entry["file"], line_cache)
                 ls = max(1, int(node_data.get("line_start", 1)))
