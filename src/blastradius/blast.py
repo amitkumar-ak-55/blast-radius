@@ -353,19 +353,20 @@ def _compute_blast_radius_full(
         for qn in source_defs
         if (graph.get_node_data(qn) or {}).get("kind") != "module"
     ]
-    non_mod_displays = [graph.display_name(qn) for qn in non_mod_defs]
+
+    def _is_additive_schema_node(node_id: str) -> bool:
+        key = graph.key_for_symbol(node_id)
+        disp = graph.display_name(node_id)
+        st = graph._structured_types_by_key.get(key) or graph._structured_types.get(disp)
+        if st is not None and st.kind in ("dataclass", "typed_dict"):
+            return True
+        return key in graph._pydantic_models_by_key or disp in graph._pydantic_models
+
     is_additive_schema_target = bool(
         change_type == "schema_or_dto"
         and mutation_kind == "additive_compatible"
-        and non_mod_displays
-        and all(
-            (
-                qn in graph._structured_types
-                and graph._structured_types[qn].kind in ("dataclass", "typed_dict")
-            )
-            or qn in graph._pydantic_models
-            for qn in non_mod_displays
-        )
+        and non_mod_defs
+        and all(_is_additive_schema_node(qn) for qn in non_mod_defs)
     )
     eff_depth = 1 if is_additive_schema_target else max_depth
     eff_edge_types = _ADDITIVE_SCHEMA_EDGE_TYPES if is_additive_schema_target else None
@@ -556,7 +557,7 @@ def _pack_two_tier_affected(
     layer1 = [a for a in affected_objs if getattr(a, "depth", 1) == 1]
     layer2 = [a for a in affected_objs if getattr(a, "depth", 1) >= 2]
 
-    # Fast path when everything fits under cap and max_tokens cleanly.
+    # Fast path only when the fully enriched result (with Layer-1 sites + snippets) fits.
     if len(affected_objs) <= cap:
         enriched = [
             _affected_entry(
@@ -568,38 +569,52 @@ def _pack_two_tier_affected(
         ]
         if _estimate_tokens({**base_payload, "affected": enriched}) <= max_tokens:
             return enriched, [], False, 0
-        bare_list = [_affected_entry(a) for a in affected_objs]
-        if _estimate_tokens({**base_payload, "affected": bare_list}) <= max_tokens:
-            omitted = sum(_confirmed_site_count(a) for a in layer1)
-            return bare_list, [], True, omitted
 
-    packed: list[dict[str, Any]] = []
+    # Monotonic Layer-1 packing:
+    # 1. Preserve Layer-1 breadth (bare entries up to cap),
+    # 2. Upgrade kept Layer-1 entries with exact `sites` from remaining budget,
+    # 3. Upgrade with AST snippets only from leftover budget.
+    packed_layer1: list[tuple[Any, dict[str, Any]]] = []
     used_tokens = base_tokens
     omitted_direct_sites = 0
 
     for a in layer1:
-        if len(packed) >= cap:
+        if len(packed_layer1) >= cap:
             omitted_direct_sites += _confirmed_site_count(a)
             continue
-        snippet = _snippet_for(a)
-        candidates = [
-            _affected_entry(a, snippet=snippet, include_sites=True),
-            _affected_entry(a, include_sites=True),
-            _affected_entry(a),
-        ]
-        chosen: dict[str, Any] | None = None
-        for candidate in candidates:
-            cost = _estimate_tokens(candidate) + 1
-            if used_tokens + cost <= max_tokens:
-                chosen = candidate
-                used_tokens += cost
-                break
-        if chosen is None:
+        bare_entry = _affected_entry(a)
+        bare_cost = _estimate_tokens(bare_entry) + 1
+        if used_tokens + bare_cost <= max_tokens:
+            packed_layer1.append((a, bare_entry))
+            used_tokens += bare_cost
+        else:
             omitted_direct_sites += _confirmed_site_count(a)
+
+    for idx, (a, entry) in enumerate(packed_layer1):
+        site_count = _confirmed_site_count(a)
+        if site_count == 0:
             continue
-        if "sites" not in chosen:
-            omitted_direct_sites += _confirmed_site_count(a)
-        packed.append(chosen)
+        sites_entry = _affected_entry(a, include_sites=True)
+        delta = (_estimate_tokens(sites_entry) + 1) - (_estimate_tokens(entry) + 1)
+        if used_tokens + delta <= max_tokens:
+            packed_layer1[idx] = (a, sites_entry)
+            used_tokens += delta
+        else:
+            omitted_direct_sites += site_count
+
+    packed: list[dict[str, Any]] = []
+    for a, entry in packed_layer1:
+        if "sites" in entry or _confirmed_site_count(a) == 0:
+            snippet = _snippet_for(a)
+            if snippet:
+                with_snip = _affected_entry(
+                    a, snippet=snippet, include_sites=("sites" in entry)
+                )
+                delta = (_estimate_tokens(with_snip) + 1) - (_estimate_tokens(entry) + 1)
+                if used_tokens + delta <= max_tokens:
+                    entry = with_snip
+                    used_tokens += delta
+        packed.append(entry)
 
     overflow: list[Any] = []
     for a in layer2:
@@ -904,15 +919,21 @@ def get_symbol_context_result(
     callers_res = get_symbol_callers_result(
         symbol, graph, scope=scope, cap=cap, repo_root=repo_root
     )
+    all_defs = graph.find_definitions(symbol)
     typedef_res = get_type_definition_result(symbol, graph, cap=cap)
     line_cache: dict[str, list[str]] = {}
 
     enriched_defs: list[dict[str, Any]] = []
-    for d in typedef_res["definitions"]:
+    for idx, d in enumerate(typedef_res["definitions"]):
         entry = dict(d)
         qn = str(entry["qualified_name"])
-        if qn in graph._pydantic_models:
-            pm = graph._pydantic_models[qn]
+        dkey = all_defs[idx].key if idx < len(all_defs) else ""
+        pm = (
+            graph._pydantic_models_by_key.get(dkey)
+            if dkey
+            else None
+        ) or (graph._pydantic_models.get(qn) if not graph.is_ambiguous_display(qn) else None)
+        if pm is not None:
             entry["pydantic_fields"] = [
                 {
                     "alias": f.alias,
@@ -924,8 +945,12 @@ def get_symbol_context_result(
                 for f in pm.fields
             ]
             entry["from_attributes"] = pm.from_attributes
-        if qn in graph._structured_types:
-            st = graph._structured_types[qn]
+        st = (
+            graph._structured_types_by_key.get(dkey)
+            if dkey
+            else None
+        ) or (graph._structured_types.get(qn) if not graph.is_ambiguous_display(qn) else None)
+        if st is not None:
             entry["structured_kind"] = st.kind
             entry["structured_fields"] = [
                 {
@@ -938,13 +963,20 @@ def get_symbol_context_result(
                 }
                 for f in st.fields
             ]
-        if qn in graph._component_props:
-            cp = graph._component_props[qn]
+        cp = (
+            graph._component_props_by_key.get(dkey)
+            if dkey
+            else None
+        ) or (graph._component_props.get(qn) if not graph.is_ambiguous_display(qn) else None)
+        if cp is not None:
             entry["jsx_props"] = list(cp.prop_names)
             if cp.props_type:
                 entry["jsx_props_type"] = cp.props_type
         if include_body and repo_root is not None:
-            node_id = graph._node_for_name_in_file(qn, str(entry["file"]))
+            node_id = (
+                (graph.node_for_key(dkey) if dkey else None)
+                or graph._node_for_name_in_file(qn, str(entry["file"]))
+            )
             node_data = graph.get_node_data(node_id) if node_id else None
             if node_data:
                 lines = _read_lines_contained(repo_root, entry["file"], line_cache)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import posixpath
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from blastradius.extractors.models import ComponentPropSpec, NextRewrite
@@ -44,6 +44,7 @@ class NextJsResolution:
     component_props: dict[str, ComponentPropSpec]
     extra_client_endpoints: tuple[ContractEndpoint, ...]
     boundary_violations: tuple[BoundaryViolation, ...]
+    component_props_by_file: dict[tuple[str, str], ComponentPropSpec] = field(default_factory=dict)
 
 
 def resolve_nextjs_react(
@@ -58,12 +59,14 @@ def resolve_nextjs_react(
     edges: list[ResolvedEdge] = []
     jsx_prop_slots: dict[str, str] = {}
     component_props: dict[str, ComponentPropSpec] = {}
+    component_props_by_file: dict[tuple[str, str], ComponentPropSpec] = {}
     extra_client_endpoints: list[ContractEndpoint] = []
     all_rewrites: list[NextRewrite] = []
 
-    for _f, facts in sorted(file_facts.items()):
+    for posix_file, facts in sorted(file_facts.items()):
         for spec in facts.component_props:
             component_props[spec.component_symbol] = spec
+            component_props_by_file[(posix_file, spec.component_symbol)] = spec
         all_rewrites.extend(facts.next_rewrites)
 
     # 1. JSX prop edges -> Component#propName (typed) or Component (untyped)
@@ -80,7 +83,7 @@ def resolve_nextjs_react(
                 if prop.enclosing_function
                 else mod_prefix
             )
-            if comp_qn in component_props:
+            if (comp_file, comp_qn) in component_props_by_file or comp_qn in component_props:
                 slot_qn = f"{comp_qn}#{prop.prop_name}"
                 jsx_prop_slots[slot_qn] = comp_file
                 edges.append(
@@ -186,13 +189,13 @@ def resolve_nextjs_react(
         if middleware_file is not None:
             _emit_app_router_links(posix_file, middleware_file)
 
-    # 3. 'use client' -> server-only boundary check over TS import graph
+    # 3. 'use client' -> server-only boundary check over TS import + re-export graph
     ts_import_graph: dict[str, list[str]] = {}
     for posix_file, facts in sorted(file_facts.items()):
         if facts.language != "typescript":
             continue
         targets: list[str] = []
-        for imp in facts.imports:
+        for imp in (*facts.imports, *facts.reexports):
             tgt = resolve_ts_file(posix_file, imp.module)
             if tgt is not None and tgt not in targets:
                 targets.append(tgt)
@@ -381,4 +384,5 @@ def resolve_nextjs_react(
         component_props=component_props,
         extra_client_endpoints=tuple(extra_client_endpoints),
         boundary_violations=tuple(violations),
+        component_props_by_file=component_props_by_file,
     )

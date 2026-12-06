@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from blastradius.setup.config_files import TOML_TABLE
+from blastradius.setup.config_files import TOML_TABLE, is_owned_claude_hook
+from blastradius.setup.jsonc import parse_jsonc
 from blastradius.setup.plan import (
     FileChange,
     InstallPlan,
@@ -245,11 +246,24 @@ def owned_fragment_present(repo_root: Path, entry: ManifestEntry) -> bool:
     if entry.operation == "toml_table":
         return TOML_TABLE in text
     if entry.operation == "claude_hook":
-        return "pre_edit_guard.py" in text
+        try:
+            data = parse_jsonc(text, entry.path)
+        except ValueError:
+            return False
+        hooks = data.get("hooks")
+        pre_tool = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
+        if not isinstance(pre_tool, list):
+            return False
+        return any(
+            isinstance(item, dict)
+            and isinstance(item.get("hooks"), list)
+            and any(is_owned_claude_hook(h) for h in item["hooks"])
+            for item in pre_tool
+        )
     if entry.operation == "json_key":
         try:
-            return _json_has_path(json.loads(text), entry.anchor)
-        except json.JSONDecodeError:
+            return _json_has_path(parse_jsonc(text, entry.path), entry.anchor)
+        except ValueError:
             return False
     return False
 

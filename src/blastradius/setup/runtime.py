@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -12,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
+import blastradius
 from blastradius.setup.plan import FileChange, make_change
 
 RUNTIME_DIR = ".blastradius/runtime"
@@ -38,15 +40,110 @@ class HandshakeResult:
     error: str = ""
 
 
+_TRANSIENT_MARKERS: tuple[str, ...] = (
+    "/uv/cache/",
+    "/uv/archive-v",
+    "/.cache/uv/",
+    "/cache/uv/",
+    "/uvx/",
+    "/pipx/.cache/",
+)
+
+
+def is_transient_cache_path(raw_path: str | Path) -> bool:
+    """Return True if raw_path points inside an ephemeral uv/uvx/pipx cache."""
+    norm = str(raw_path).replace("\\", "/").lower()
+    if any(marker in norm for marker in _TRANSIENT_MARKERS):
+        return True
+    parts = [part for part in norm.split("/") if part]
+    return "uv" in parts and ("cache" in parts or "archive-v0" in parts)
+
+
 def _search_paths() -> list[str]:
     paths: list[str] = []
     for raw in sys.path:
         if not raw:
             continue
         candidate = Path(raw).resolve()
-        if candidate.is_dir() and str(candidate) not in paths:
-            paths.append(str(candidate))
+        if candidate.is_dir() and not is_transient_cache_path(candidate):
+            text = str(candidate)
+            if text not in paths:
+                paths.append(text)
     return paths
+
+
+def _probe_durable_python(cand: str) -> list[str] | None:
+    """Verify whether a durable Python interpreter already has blastradius installed."""
+    if is_transient_cache_path(cand):
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                cand,
+                "-c",
+                "import json, sys, blastradius; print(json.dumps([p for p in sys.path if p]))",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        paths = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(paths, list):
+        return None
+    clean = [
+        str(Path(p).resolve())
+        for p in paths
+        if isinstance(p, str) and not is_transient_cache_path(p)
+    ]
+    return clean
+
+
+def resolve_durable_runtime() -> tuple[str, list[str]]:
+    """Return a non-transient Python executable and sys.path, refusing ephemeral uvx caches."""
+    pkg_dir = Path(blastradius.__file__).resolve()
+    exe_transient = is_transient_cache_path(sys.executable)
+    pkg_transient = is_transient_cache_path(pkg_dir)
+    if not exe_transient and not pkg_transient:
+        return sys.executable, _search_paths()
+
+    seen: set[str] = set()
+    candidates: list[str] = []
+    for exe_name in ("blastradius", "python3", "python", "py"):
+        hit = shutil.which(exe_name)
+        if not hit:
+            continue
+        if exe_name == "blastradius":
+            py_dir = Path(hit).resolve().parent
+            for py_name in ("python.exe", "python3", "python"):
+                py_cand = py_dir / py_name
+                if py_cand.is_file():
+                    hit = str(py_cand)
+                    break
+        resolved = str(Path(hit).resolve())
+        if resolved not in seen and not is_transient_cache_path(resolved):
+            seen.add(resolved)
+            candidates.append(resolved)
+
+    for cand in candidates:
+        durable_paths = _probe_durable_python(cand)
+        if durable_paths is not None:
+            return cand, durable_paths
+
+    bad = sys.executable if exe_transient else str(pkg_dir)
+    raise ValueError(
+        f"refusing to persist transient uv/uvx cache path ({bad}) into .blastradius/runtime/; "
+        "install persistently with 'uv tool install blastradius-skill' or "
+        "'pip install blastradius-skill' (or configure .mcp.json with uvx serve directly) "
+        "before running 'blastradius init'"
+    )
 
 
 def _launcher_script_text(search_paths: list[str]) -> str:
@@ -100,14 +197,20 @@ def _windows_wrapper(python: str, launcher: Path) -> str:
     )
 
 
-def _runtime_json_text(repo_root: Path, package_version: str) -> str:
+def _runtime_json_text(
+    repo_root: Path,
+    package_version: str,
+    *,
+    python_exe: str,
+    search_paths: list[str],
+) -> str:
     payload = {
         "args": ["serve"],
         "command": launcher_command(repo_root)[0],
         "package_version": package_version,
-        "python": sys.executable,
+        "python": python_exe,
         "schema": 1,
-        "search_paths": _search_paths(),
+        "search_paths": search_paths,
     }
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
@@ -124,14 +227,16 @@ def launcher_command(repo_root: Path) -> tuple[str, ...]:
 
 def runtime_changes(repo_root: Path, package_version: str) -> tuple[FileChange, ...]:
     """Return the launcher/runtime files owned by BlastRadius onboarding."""
+    python, search_paths = resolve_durable_runtime()
     launcher = (repo_root / Path(LAUNCHER_SCRIPT)).resolve()
-    python = sys.executable
     texts = {
         RUNTIME_JSON: (
-            _runtime_json_text(repo_root, package_version),
+            _runtime_json_text(
+                repo_root, package_version, python_exe=python, search_paths=search_paths
+            ),
             "private runtime descriptor",
         ),
-        LAUNCHER_SCRIPT: (_launcher_script_text(_search_paths()), "private runtime launcher"),
+        LAUNCHER_SCRIPT: (_launcher_script_text(search_paths), "private runtime launcher"),
     }
     if os.name == "nt":
         texts[WINDOWS_LAUNCHER] = (_windows_wrapper(python, launcher), "Windows launcher wrapper")

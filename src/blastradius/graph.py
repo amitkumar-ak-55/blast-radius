@@ -211,6 +211,15 @@ class BlastGraph:
         self._pydantic_models: dict[str, PydanticModelInfo] = dict(resolution.pydantic_models)
         self._structured_types: dict[str, StructuredTypeInfo] = dict(resolution.structured_types)
         self._component_props: dict[str, ComponentPropSpec] = dict(resolution.component_props)
+        self._pydantic_models_by_key: dict[str, PydanticModelInfo] = dict(
+            getattr(resolution, "pydantic_models_by_key", {})
+        )
+        self._structured_types_by_key: dict[str, StructuredTypeInfo] = dict(
+            getattr(resolution, "structured_types_by_key", {})
+        )
+        self._component_props_by_key: dict[str, ComponentPropSpec] = dict(
+            getattr(resolution, "component_props_by_key", {})
+        )
         self._boundary_violations: tuple[BoundaryViolation, ...] = resolution.boundary_violations
         self._db_contracts: tuple[DbContractRecord, ...] = tuple(resolution.db_contracts)
         self._db_tables_by_name: dict[str, list[DbContractRecord]] = {}
@@ -262,8 +271,9 @@ class BlastGraph:
         return counts
 
     def _node_id_for(self, qname: str, key: str) -> str:
-        """Use the canonical key only when a display name is not unique."""
-        return key if self._decl_counts.get(qname, 0) > 1 else qname
+        """Always store nodes under their collision-safe canonical declaration key."""
+        del qname
+        return key
 
     def _add_declaration_node(self, qname: str, key: str, **attrs: Any) -> str:
         """Add one canonical declaration node and index its display name."""
@@ -359,17 +369,23 @@ class BlastGraph:
                 )
 
     def _node_for_edge(self, key: str, name: str, file: str) -> str | None:
-        """Resolve an edge endpoint to a node, preferring its canonical key."""
+        """Resolve an edge endpoint to a canonical node, enforcing file isolation."""
         if key and key in self._key_to_node:
             return self._key_to_node[key]
-        if name in self._graph:
-            return name
         candidates = self._display_index.get(name, [])
-        for node in candidates:
-            if self._graph.nodes.get(node, {}).get("file") == file:
-                return node
+        if file:
+            for node in candidates:
+                if self._graph.nodes.get(node, {}).get("file") == file:
+                    return node
+            # Synthetic DB table hubs have file="" while DB edges carry source/ref file.
+            for node in candidates:
+                if self._graph.nodes.get(node, {}).get("kind") == "db_table_slot":
+                    return node
+            return None
         if candidates:
             return candidates[0]
+        if name in self._graph:
+            return name
         return None
 
     def _node_for_name_in_file(self, name: str, file: str) -> str | None:
@@ -600,7 +616,7 @@ class BlastGraph:
             for pred, attrs in self._iter_incoming_edges(current):
                 etype = attrs.get("edge_type", "")
                 is_closure_inject = (
-                    etype == "depends_inject" and ".<locals>." in current
+                    etype == "depends_inject" and ".<locals>." in self.display_name(current)
                 )
                 is_transparent = etype in _TRANSPARENT_EDGE_TYPES or is_closure_inject
                 if not is_transparent and etype not in active_edge_types:
@@ -823,13 +839,27 @@ class BlastGraph:
         affected_entries: list[AffectedInfo],
     ) -> list[TestFileInfo]:
         """Find test files connected via graph edges to source or affected symbols."""
-        source_set = set(source_symbols)
+        source_set: set[str] = set()
+        for sym in source_symbols:
+            if sym in self._graph:
+                source_set.add(sym)
+            elif (by_key := self.node_for_key(sym)) is not None:
+                source_set.add(by_key)
+            else:
+                source_set.update(self._resolve_symbol_nodes(sym))
         affected_map: dict[str, str] = {}
         for entry in affected_entries:
             node = self.node_for_key(entry.key) if entry.key else None
             if node is None:
                 nodes = self._resolve_symbol_nodes(entry.qualified_name or "")
-                node = nodes[0] if nodes else ""
+                node = next(
+                    (
+                        cand
+                        for cand in nodes
+                        if self._graph.nodes.get(cand, {}).get("file") == entry.file
+                    ),
+                    nodes[0] if nodes else "",
+                )
             if node:
                 affected_map[node] = entry.confidence
         target_set = source_set | set(affected_map)
@@ -1206,9 +1236,13 @@ class BlastGraph:
 
     def module_node(self, posix_file: str) -> str | None:
         """Return the canonical node id for a file's module declaration."""
+        mod_key = self._identity.module_keys.get(posix_file)
+        if mod_key and mod_key in self._key_to_node:
+            return self._key_to_node[mod_key]
         mod_qn = module_path_for_file(posix_file)
         for node in self._display_index.get(mod_qn, []):
-            if self._graph.nodes.get(node, {}).get("kind") == "module":
+            data = self._graph.nodes.get(node, {})
+            if data.get("kind") == "module" and data.get("file") == posix_file:
                 return node
         return None
 

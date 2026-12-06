@@ -101,6 +101,7 @@ _graph_cache: dict[
     str, tuple[BlastGraph, dict[str, FileFacts], dict[str, str], dict[str, str]]
 ] = {}
 _stale_files_cache: dict[str, list[dict[str, str]]] = {}
+_disk_entries_cache: dict[str, dict[str, Any]] = {}
 
 
 def _configure_logging() -> None:
@@ -257,6 +258,13 @@ def _collect_config_hashes(repo_root: Path) -> dict[str, str]:
     return hashes
 
 
+def _stale_error_message(facts: FileFacts, posix_path: str) -> str:
+    """Return a concise diagnostic message for a parse_error_stale FileFacts."""
+    return facts.parse_error or (
+        facts.warnings[0] if facts.warnings else f"syntax error in {posix_path}"
+    )
+
+
 def _prior_valid_facts(
     posix_path: str,
     base_facts: dict[str, FileFacts],
@@ -315,9 +323,7 @@ def ensure_graph_state(
             return graph, warnings, list(_stale_files_cache.get(root_key, []))
         base_facts = dict(mem_facts)
         prior_hashes = dict(mem_hashes)
-        disk_entries: dict[str, Any] = {
-            p: build_cache_entry(mem_hashes[p], f) for p, f in mem_facts.items() if p in mem_hashes
-        }
+        disk_entries = _disk_entries_cache.get(root_key, {})
     else:
         disk_entries = load_cache(repo_root)
         prior_hashes = {
@@ -338,11 +344,17 @@ def ensure_graph_state(
         if posix_path in changed:
             continue
         if posix_path in base_facts:
-            file_facts[posix_path] = base_facts[posix_path]
+            facts = base_facts[posix_path]
+            file_facts[posix_path] = facts
             effective_hashes[posix_path] = prior_hashes.get(posix_path, file_hash)
-            new_cache_entries[posix_path] = disk_entries.get(
-                posix_path, build_cache_entry(effective_hashes[posix_path], base_facts[posix_path])
-            )
+            if facts.parse_status == "parse_error_stale":
+                stale_files.append(
+                    {"error": _stale_error_message(facts, posix_path), "file": posix_path}
+                )
+            cached_entry = disk_entries.get(posix_path)
+            if cached_entry is None:
+                cached_entry = build_cache_entry(effective_hashes[posix_path], facts)
+            new_cache_entries[posix_path] = cached_entry
             continue
         entry = disk_entries.get(posix_path)
         if isinstance(entry, dict) and "facts" in entry:
@@ -350,6 +362,10 @@ def ensure_graph_state(
                 facts = deserialize_file_facts(entry["facts"])
                 file_facts[posix_path] = facts
                 effective_hashes[posix_path] = prior_hashes.get(posix_path, file_hash)
+                if facts.parse_status == "parse_error_stale":
+                    stale_files.append(
+                        {"error": _stale_error_message(facts, posix_path), "file": posix_path}
+                    )
                 new_cache_entries[posix_path] = entry
                 continue
             except (KeyError, TypeError, ValueError) as exc:
@@ -371,9 +387,7 @@ def ensure_graph_state(
                 prior_facts, prior_hash = _prior_valid_facts(
                     posix_path, base_facts, disk_entries, prior_hashes
                 )
-                err_msg = facts.parse_error or (
-                    facts.warnings[0] if facts.warnings else f"syntax error in {posix_path}"
-                )
+                err_msg = _stale_error_message(facts, posix_path)
                 if prior_facts is not None and prior_hash is not None:
                     file_facts[posix_path] = prior_facts
                     effective_hashes[posix_path] = prior_hash
@@ -404,6 +418,7 @@ def ensure_graph_state(
         current_config_hashes,
     )
     _stale_files_cache[root_key] = list(stale_files)
+    _disk_entries_cache[root_key] = new_cache_entries
     return graph, warnings, stale_files
 
 

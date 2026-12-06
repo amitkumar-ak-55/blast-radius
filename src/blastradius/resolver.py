@@ -95,6 +95,9 @@ class ResolutionResult:
     boundary_violations: tuple[BoundaryViolation, ...] = ()
     db_contracts: tuple[DbContractRecord, ...] = field(default_factory=tuple)
     structured_types: dict[str, StructuredTypeInfo] = field(default_factory=dict)
+    pydantic_models_by_key: dict[str, PydanticModelInfo] = field(default_factory=dict)
+    component_props_by_key: dict[str, ComponentPropSpec] = field(default_factory=dict)
+    structured_types_by_key: dict[str, StructuredTypeInfo] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -140,9 +143,13 @@ def _pick_qualified_entry(
     entries: list[tuple[str, str]],
     source_file: str | None,
     file_facts: dict[str, FileFacts] | None,
+    *,
+    exact_file: str | None = None,
 ) -> tuple[str, str] | None:
-    """Pick the first qualified entry that is compatible with the source language."""
+    """Pick the first qualified entry compatible with source_file and optional exact_file."""
     for entry in entries:
+        if exact_file is not None and entry[1] != exact_file:
+            continue
         if (
             source_file is None
             or file_facts is None
@@ -179,7 +186,9 @@ def _build_indexes(
             and posix_file.startswith("src/")
         )
         if strip_src and mod_path.startswith("src."):
-            module_index.setdefault(mod_path[4:], posix_file)
+            short_mod = mod_path[4:]
+            if posix_file.endswith("/__init__.py") or short_mod not in module_index:
+                module_index[short_mod] = posix_file
 
         for defn in facts.definitions:
             entry = (defn.qualified_name, defn.file)
@@ -654,17 +663,15 @@ def _resolve_python_file_imports(
                 continue
 
             candidate_qn = f"{resolved_module}.{imported_name}"
+            target_file = module_index.get(resolved_module)
             resolved_entry = _pick_qualified_entry(
                 qualified_index.get(candidate_qn, []),
                 posix_file,
                 file_facts,
+                exact_file=target_file,
             )
-            if resolved_entry is None:
-                target_file = module_index.get(resolved_module)
-                if (
-                    target_file is not None
-                    and _same_language(posix_file, target_file, file_facts)
-                ):
+            if resolved_entry is None and target_file is not None:
+                if _same_language(posix_file, target_file, file_facts):
                     resolved_entry = import_map.get(target_file, {}).get(imported_name)
             if resolved_entry is None:
                 module_file = module_index.get(candidate_qn)
@@ -819,6 +826,7 @@ def _resolve_symbol_ref(
             qualified_index.get(f"{module_prefix}.{name}", []),
             source_file,
             file_facts,
+            exact_file=source_file,
         )
         if local_entry is not None:
             return (local_entry[0], local_entry[1], "direct")
@@ -874,6 +882,7 @@ def _resolve_symbol_ref(
         qualified_index.get(f"{module_prefix}.{name}", []),
         source_file,
         file_facts,
+        exact_file=source_file,
     )
     if local_entry is not None:
         return (local_entry[0], local_entry[1], "direct")
@@ -1460,15 +1469,20 @@ def resolve_references(
     )
     edges.extend(db_res.edges)
 
-    structured_types: dict[str, StructuredTypeInfo] = {}
-    type_files: dict[str, str] = {}
+    identity = DeclarationIndex(file_facts)
+    structured_by_key_raw: dict[str, StructuredTypeInfo] = {}
+    key_files: dict[str, str] = {}
     for posix_file, facts in sorted(file_facts.items()):
         for st in facts.structured_types:
-            structured_types[st.type_symbol] = st
-            type_files[st.type_symbol] = posix_file
+            s_key = (
+                identity.key_for(posix_file, st.type_symbol)
+                or f"{posix_file}::{st.type_symbol}"
+            )
+            structured_by_key_raw[s_key] = st
+            key_files[s_key] = posix_file
 
-    def _resolve_structured_base(symbol: str, base_expr: str) -> str | None:
-        source_file = type_files.get(symbol)
+    def _resolve_structured_base(symbol_key: str, base_expr: str) -> str | None:
+        source_file = key_files.get(symbol_key)
         if source_file is None:
             return None
         resolved = _resolve_symbol_ref(
@@ -1481,11 +1495,16 @@ def resolve_references(
             source_file=source_file,
             file_facts=file_facts,
         )
-        return resolved[0] if resolved is not None else None
+        if resolved is None:
+            return None
+        return identity.key_for(resolved[1], resolved[0]) or resolved[0]
 
-    structured_types = resolve_structured_inheritance(
-        structured_types, _resolve_structured_base
+    structured_types_by_key = resolve_structured_inheritance(
+        structured_by_key_raw, _resolve_structured_base
     )
+    structured_types: dict[str, StructuredTypeInfo] = {
+        st.type_symbol: st for st in structured_types_by_key.values()
+    }
     for posix_file, facts in sorted(file_facts.items()):
         mod_prefix = module_path_for_file(posix_file)
         file_imports = import_map.get(posix_file, {})
@@ -1502,7 +1521,10 @@ def resolve_references(
                 source_file=posix_file,
                 file_facts=file_facts,
             )
-            if resolved is None or resolved[0] not in structured_types:
+            if resolved is None:
+                continue
+            tgt_key = identity.key_for(resolved[1], resolved[0]) or resolved[0]
+            if tgt_key not in structured_types_by_key and resolved[0] not in structured_types:
                 continue
             src_qn = (
                 f"{mod_prefix}.{usage.enclosing_function}"
@@ -1516,12 +1538,21 @@ def resolve_references(
                     source_line=usage.line,
                     target_file=resolved[1],
                     target_name=resolved[0],
+                    target_key=tgt_key if tgt_key in structured_types_by_key else "",
                     edge_type="structured_use",
                     confidence=resolved[2],
                 )
             )
 
-    identity = DeclarationIndex(file_facts)
+    pydantic_models_by_key = {
+        (identity.key_for(f, sym) or f"{f}::{sym}"): pm
+        for (f, sym), pm in fp_res.pydantic_models_by_file.items()
+    }
+    component_props_by_key = {
+        (identity.key_for(f, sym) or f"{f}::{sym}"): spec
+        for (f, sym), spec in nj_res.component_props_by_file.items()
+    }
+
     for edge in edges:
         if not edge.source_key:
             edge.source_key = identity.key_for(edge.source_file, edge.source_name) or ""
@@ -1539,5 +1570,8 @@ def resolve_references(
         boundary_violations=nj_res.boundary_violations,
         db_contracts=db_res.records,
         structured_types=structured_types,
+        pydantic_models_by_key=pydantic_models_by_key,
+        component_props_by_key=component_props_by_key,
+        structured_types_by_key=structured_types_by_key,
         warnings=resolution_warnings,
     )

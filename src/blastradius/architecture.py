@@ -240,25 +240,31 @@ def _compute_critical_paths(
         if attrs.get("edge_type") in _SYMBOL_EDGE_TYPES and src in sym_graph and dst in sym_graph:
             sym_graph.add_edge(src, dst)
 
+    def _match_node(item: dict[str, Any]) -> str | None:
+        for node in graph._display_index.get(item["name"], []):
+            if node not in sym_graph:
+                continue
+            attrs = sym_graph.nodes[node]
+            if attrs.get("file") == item["file"] and attrs.get("line") == item["line"]:
+                return node
+        return None
+
     entries = [
         node
         for e in _compute_entry_points(graph, scope=scope)
-        for node in graph._display_index.get(e["name"], [])
-        if node in sym_graph
+        if (node := _match_node(e)) is not None
     ]
     shared = _compute_shared_utilities(graph, scope=scope)
     sinks = [
         node
         for u in shared
-        for node in graph._display_index.get(u["name"], [])
-        if node in sym_graph and u["caller_count"] >= 2
+        if u["caller_count"] >= 2 and (node := _match_node(u)) is not None
     ]
     if not sinks:
         sinks = [
             node
             for u in shared[:10]
-            for node in graph._display_index.get(u["name"], [])
-            if node in sym_graph
+            if (node := _match_node(u)) is not None
         ]
 
     paths: list[dict[str, Any]] = []
