@@ -626,6 +626,16 @@ def test_toml_fallback_is_scoped_to_blastradius_table() -> None:
     assert entry == {"args": ["serve"], "command": "right"}
     assert _toml_entry_fallback('[other]\ncommand = "wrong"\n') is None
 
+    windows = (
+        "[mcp_servers.blastradius]\n"
+        'command = "C:\\\\Users\\\\me\\\\blastradius.cmd"\n'
+        'args = ["serve"]\n'
+    )
+    assert _toml_entry_fallback(windows) == {
+        "args": ["serve"],
+        "command": "C:\\Users\\me\\blastradius.cmd",
+    }
+
 
 def test_remove_marker_preserves_unrelated_whitespace() -> None:
     """Removal touches only the owned block and its separating blank lines."""

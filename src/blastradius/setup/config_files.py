@@ -192,6 +192,15 @@ def claude_settings(raw: str | None, command: str) -> str:
     return json.dumps(data, indent=2, sort_keys=True) + "\n"
 
 
+def _toml_basic_string(value: str) -> str:
+    """Decode a TOML basic string; BlastRadius writes generated values with JSON quoting."""
+    try:
+        decoded = json.loads(f'"{value}"')
+    except json.JSONDecodeError:
+        return value
+    return decoded if isinstance(decoded, str) else value
+
+
 def _toml_entry_fallback(raw: str) -> dict[str, Any] | None:
     lines = raw.splitlines()
     bounds = _section_bounds(lines, TOML_TABLE)
@@ -205,9 +214,10 @@ def _toml_entry_fallback(raw: str) -> dict[str, Any] | None:
         args = json.loads(args_match.group(1)) if args_match else []
     except json.JSONDecodeError:
         args = []
+    command = _toml_basic_string(command_match.group(1)) if command_match else ""
     return {
         "args": args if isinstance(args, list) else [],
-        "command": command_match.group(1) if command_match else "",
+        "command": command,
     }
 
 
