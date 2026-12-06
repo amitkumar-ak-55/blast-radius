@@ -8,6 +8,8 @@
 > - **Cache Schema:** `_CACHE_VERSION = 9` in `src/blastradius/cache.py`
 >
 > **v1.1.2 patch:** `.jsx` raw-ampersand recovery in `ts_parser.py` (`144/144` `.js`/`.jsx` files parse with `0` warnings; `135 passed`) and committed `benchmarks/results/real_projects_ab_eval.json`.
+>
+> **v1.2.0 release (`release/v1.2.0`):** Collision-safe symbol identity & exact call-site output, 1-command consent onboarding (`uvx blastradius-skill` / `blastradius init` / `doctor` / `uninstall`) with packaged `SKILL.md` & `references/`, Phase 0 OpenCode `2.4.5` `codemode: false` native tool exposure proof (`17` native vs. `12` wrapped tools), and `n = 2` paired weak-agent A/B validation (`codex` `gpt-5.6-luna`, `low` effort) in `benchmarks/results/real_projects_ab_eval.json` (`2 / 2` pass across all 6 arms, `0` out-of-scope lines, `2 / 2` Task 3 skip rate).
 
 ---
 
