@@ -56,12 +56,16 @@ cd blast-radius
 pip install -e .
 ```
 
-### 2. Consent-based onboarding
+### 2. Consent-based onboarding (1-command wizard)
 
 From the repository you want to configure:
 
 ```bash
-# Interactive: detects clients, prints the exact file plan, then asks [y/N]
+# 1-command interactive onboarding (zero prior install required via uvx):
+# detects clients, prints the exact file plan, then asks [y/N]
+uvx blastradius-skill
+
+# Or if already installed:
 blastradius init --client all --repo .
 
 # Non-interactive: all three flags are required before anything is written
@@ -340,25 +344,25 @@ python benchmarks/run.py --suite fullstack --mode static --runs 3
 python benchmarks/run.py --mode git-replay --runs 1 --max-commits 15
 ```
 
-### Real-World Weak-Model A/B Trial (When to Use vs. When to Skip)
+### Real-World Weak-Model A/B Trial (`v1.2.0`, `n = 2` Paired Validation)
 
-To test whether BlastRadius genuinely lifts low-tier models rather than relying on frontier reasoning, we ran a 3-task A/B trial (`benchmarks/results/real_projects_ab_eval.json`) on two real local repositories (a Python FastAPI backend and a React/Tailwind frontend) using `opencode v2.4.5` with `opencode/hy4-flash-free` at its lowest effort setting (no thinking).
+To validate `v1.2.0` routing, native MCP tool invocation, and trivial-edit skipping on a fast low-tier model, we ran an **`n = 2` paired validation run** (12 randomized sessions total, 240s timeout) across two real local repositories (a Python FastAPI backend and a React/Tailwind frontend) using `codex` (`gpt-5.6-luna`, `model_reasoning_effort="low"`) in [benchmarks/results/real_projects_ab_eval.json](benchmarks/results/real_projects_ab_eval.json):
 
-| Task | Condition | Passed | Turns | Tool Calls (MCP) | Total Input Tokens (Uncached / Cached) | Output Tokens | Diff Lines | Wall Time |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Task 1: 11-file FastAPI `Depends` ripple** (`require_permission`) | Plain (A) | PASS | 49 | 48 (0) | 1,304,148 (52,820 / 1,251,328) | 3,041 | 60 (+30/-30) | 265.8s |
-| **Task 1: 11-file FastAPI `Depends` ripple** (`require_permission`) | **BlastRadius (B)** | **PASS** | **17 (-65.3%)** | **31 (2)** | **233,033 (-82.1%)** (26,185 / 206,848) | **2,472 (-18.7%)** | 63 (+33/-30) | **99.8s (2.66× faster)** |
-| **Task 3: 2-line localized Tailwind tweak** (`AuctionPanel.jsx`) | Plain (A) | PASS | 3 | 2 (0) | 16,775 (2,951 / 13,824) | 471 | 4 (+2/-2) | 14.1s |
-| **Task 3: 2-line localized Tailwind tweak** (`AuctionPanel.jsx`) | BlastRadius (B) | PASS | 17 (+14) | 21 (5) | 413,366 (43,702 / 369,664) | 2,670 | 4 (+2/-2) | 96.1s (+82.0s) |
-| **Task 2: 7-file JSX prop rename** (`StatCard`) | Plain (A) | PASS | 6 | 17 (0) | 60,968 (11,304 / 49,664) | 1,020 | 38 (+19/-19) | 29.0s |
-| **Task 2: 7-file JSX prop rename** (`StatCard`) | BlastRadius (B)* | FAIL | 11 | 13 (**0**) | 113,569 (22,561 / 91,008) | 1,024 | 0 (+0/-0) | 63.5s |
+| Task | Condition | Passes / N | Median Turns | Total MCP Calls (Skips) | Mean Input Tokens (Uncached / Cached) | Median Output | Median Wall Time |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Task 1: 11-file FastAPI `Depends` ripple** (`require_permission`) | Plain (A, no MCP) | `2 / 2` | `4.0` | `0` (`2 / 2`) | `233,644.5` (`22,252.5` / `211,392.0`) | `4,221.0` | `101.7s` |
+| **Task 1: 11-file FastAPI `Depends` ripple** (`require_permission`) | **BlastRadius `v1.2.0` (B)** | **`2 / 2`** | **`3.5`** | **`4` (`0 / 2`)** | `595,516.0` (`54,908.0` / `540,608.0`) | `4,695.5` | `156.0s` |
+| **Task 2: 7-file JSX prop rename** (`StatCard` `label` -> `title`) | Plain (A, no MCP) | `2 / 2` | `2.0` | `0` (`2 / 2`) | `92,878.0` (`15,630.0` / `77,248.0`) | `2,133.5` | `49.7s` |
+| **Task 2: 7-file JSX prop rename** (`StatCard` `label` -> `title`) | **BlastRadius `v1.2.0` (B)** | **`2 / 2`** | `3.5` | **`6` (`0 / 2`)** | `254,217.5` (`29,641.5` / `224,576.0`) | `2,946.5` | `79.9s` |
+| **Task 3: 2-line literal Tailwind tweak** (`AuctionPanel.jsx`) | Previous `v1.1.2` routing (A) | `2 / 2` | `2.0` | `0` (`2 / 2` skipped) | `66,602.0` (`7,850.0` / `58,752.0`) | `696.5` | `33.8s` |
+| **Task 3: 2-line literal Tailwind tweak** (`AuctionPanel.jsx`) | **New `v1.2.0` routing (B)** | **`2 / 2`** | `2.0` | **`0` (`2 / 2` skipped)** | `66,201.0` (`12,633.0` / `53,568.0`) | `701.5` | `25.8s` |
 
-*All passing runs produced `0` out-of-scope diff lines.*
+*All 12 sessions passed independent automated grading with `0` out-of-scope diff lines.*
 
-**What this trial proved (honestly):**
-- **Multi-file dependency ripples (Task 1):** Two MCP calls gave a weak model the exact 10 dependent route files upfront instead of 30+ blind grep/read loops—cutting total input tokens by **82.1%** (uncached **-50.4%**, cached **-83.5%**), turns by **65.3%**, and wall time by **62.4% (2.66× faster)**.
-- **Trivial single-file edits (Task 3):** Forcing BlastRadius on a 2-line localized UI tweak added **+14 turns** and **+82s** for the exact same 4-line diff. This empirically validates `SKILL.md`'s rule: **skip BlastRadius for small single-file edits**.
-- **Client harness & parser findings (Task 2 & `v1.1.2`):** \*In `opencode v2.4.5`, MCP tools are wrapped inside a JS `execute` sandbox rather than exposed as native JSON tools; on Task 2 the weak model failed to invoke the sandbox wrapper (`mcp_tool_calls: 0`) and exited without editing. The trial also exposed 17 `.jsx` partial-parse warnings caused by raw `&` characters in JSX text and URL attributes—fixed in `v1.1.2` (`144/144` `.js`/`.jsx` files now parse with `0` warnings).
+**What this `n = 2` validation showed (honestly):**
+- **Consistent MCP adoption on multi-file tasks (Tasks 1–2):** With `v1.2.0` onboarding and observable routing, `gpt-5.6-luna` invoked BlastRadius in `4 / 4` BlastRadius sessions on Tasks 1 and 2 (`4` MCP calls on Task 1, `6` on Task 2) and achieved `2 / 2` passes on both (and reduced Task 1 median turns from `4.0` to `3.5`), while adding MCP round-trip token/wall overhead compared to Plain grep on a model that already solved both tasks.
+- **100% trivial-edit skip rate (Task 3):** On the 2-line literal Tailwind tweak in `AuctionPanel.jsx`, both `v1.1.2` and `v1.2.0` routing achieved a `2 / 2` (`100%`) skip rate (`0` MCP calls), with `v1.2.0` finishing in `25.8s` median wall time vs. `33.8s` (`-23.7%`).
+- **Phase 0 OpenCode `codemode: false` probe:** Verified on `opencode v2.4.5` (`phase0_opencode_codemode_probe` in `real_projects_ab_eval.json`) that setting `codemode: false` exposes all `17` native tools (`5` `blastradius_*` + `12` built-in) vs. `12` wrapped tools when Code Mode is enabled, with `blastradius doctor` healthy and `mcp_probe` passing on both repos.
 
 ## License
 

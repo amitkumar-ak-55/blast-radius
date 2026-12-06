@@ -1,214 +1,1219 @@
 {
-  "runner": "opencode",
-  "model": "opencode/hy4-flash-free",
-  "effort": "lowest (thinking omitted)",
-  "results": [
-    {
-      "task_id": "task_1",
-      "repo_label": "python_backend_app",
-      "condition": "blastradius",
-      "runner": "opencode",
-      "model": "opencode/hy4-flash-free",
-      "effort": "lowest (thinking omitted)",
-      "passed": true,
-      "target_edited": true,
-      "turns": 17,
-      "total_tool_calls": 31,
-      "mcp_tool_calls": 2,
-      "mcp_tool_names": [
-        "blastradius.get_blast_radius",
-        "blastradius.verify_edit_impact"
-      ],
-      "input_tokens": 26185,
-      "cached_input_tokens": 206848,
-      "output_tokens": 2472,
-      "cost_usd": 0.0,
-      "changed_files": [
-        "api/routes_assets.py",
-        "api/routes_audit.py",
-        "api/routes_knowledge.py",
-        "api/routes_ops_map.py",
-        "api/routes_reports.py",
-        "api/routes_scans.py",
-        "api/routes_schedules.py",
-        "api/routes_threat_intel.py",
-        "api/routes_users.py",
-        "api/routes_vulnerabilities.py",
-        "auth/security.py"
-      ],
-      "lines_added": 33,
-      "lines_deleted": 30,
-      "total_diff_lines": 63,
-      "out_of_scope_lines": 0,
-      "diff_containment_warnings": [],
-      "wall_time_s": 99.83,
-      "verification_output_tail": "pytest(0): .......                                                                  [100%]\n7 passed in 1.51s\nimport_main(0): routes: 22\nast_errors: []",
-      "errors": []
+  "generated_on": "2026-12-06",
+  "schema_version": 2,
+  "summary": {
+    "task1": {
+      "A": "2 / 2",
+      "B": "2 / 2"
     },
-    {
-      "task_id": "task_1",
-      "repo_label": "python_backend_app",
-      "condition": "plain",
-      "runner": "opencode",
-      "model": "opencode/hy4-flash-free",
-      "effort": "lowest (thinking omitted)",
-      "passed": true,
-      "target_edited": true,
-      "turns": 49,
-      "total_tool_calls": 48,
-      "mcp_tool_calls": 0,
-      "mcp_tool_names": [],
-      "input_tokens": 52820,
-      "cached_input_tokens": 1251328,
-      "output_tokens": 3041,
-      "cost_usd": 0.0,
-      "changed_files": [
-        "api/routes_assets.py",
-        "api/routes_audit.py",
-        "api/routes_knowledge.py",
-        "api/routes_ops_map.py",
-        "api/routes_reports.py",
-        "api/routes_scans.py",
-        "api/routes_schedules.py",
-        "api/routes_threat_intel.py",
-        "api/routes_users.py",
-        "api/routes_vulnerabilities.py",
-        "auth/security.py"
-      ],
-      "lines_added": 30,
-      "lines_deleted": 30,
-      "total_diff_lines": 60,
-      "out_of_scope_lines": 0,
-      "diff_containment_warnings": [],
-      "wall_time_s": 265.81,
-      "verification_output_tail": "pytest(0): .......                                                                  [100%]\n7 passed in 1.52s\nimport_main(0): routes: 22\nast_errors: []",
-      "errors": []
+    "task2": {
+      "A": "2 / 2",
+      "B": "2 / 2"
     },
-    {
-      "task_id": "task_2",
-      "repo_label": "tailwind_frontend_app",
-      "condition": "plain",
-      "runner": "opencode",
-      "model": "opencode/hy4-flash-free",
-      "effort": "lowest (thinking omitted)",
-      "passed": true,
-      "target_edited": true,
-      "turns": 6,
-      "total_tool_calls": 17,
-      "mcp_tool_calls": 0,
-      "mcp_tool_names": [],
-      "input_tokens": 11304,
-      "cached_input_tokens": 49664,
-      "output_tokens": 1020,
-      "cost_usd": 0.0,
-      "changed_files": [
-        "src/components/StatCard.jsx",
-        "src/pages/Analytics.jsx",
-        "src/pages/Dashboard.jsx",
-        "src/pages/SupplierDetail.jsx",
-        "src/pages/admin/AdminDashboard.jsx",
-        "src/pages/buyer/SpendVisibility.jsx",
-        "src/pages/supplier/SupplierDashboard.jsx"
-      ],
-      "lines_added": 19,
-      "lines_deleted": 19,
-      "total_diff_lines": 38,
-      "out_of_scope_lines": 0,
-      "diff_containment_warnings": [],
-      "wall_time_s": 28.98,
-      "verification_output_tail": "syntax_errs=[]; prop_errors=[]",
-      "errors": []
-    },
-    {
-      "task_id": "task_2",
-      "repo_label": "tailwind_frontend_app",
-      "condition": "blastradius",
-      "runner": "opencode",
-      "model": "opencode/hy4-flash-free",
-      "effort": "lowest (thinking omitted)",
-      "passed": false,
-      "target_edited": false,
-      "turns": 11,
-      "total_tool_calls": 13,
-      "mcp_tool_calls": 0,
-      "mcp_tool_names": [],
-      "input_tokens": 22561,
-      "cached_input_tokens": 91008,
-      "output_tokens": 1024,
-      "cost_usd": 0.0,
-      "changed_files": [],
-      "lines_added": 0,
-      "lines_deleted": 0,
-      "total_diff_lines": 0,
-      "out_of_scope_lines": 0,
-      "diff_containment_warnings": [],
-      "wall_time_s": 63.46,
-      "verification_output_tail": "board.jsx: <StatCard> missing title=', 'src/pages/supplier/SupplierDashboard.jsx: <StatCard> still passes label=', 'src/pages/supplier/SupplierDashboard.jsx: <StatCard> missing title=', 'src/pages/SupplierDetail.jsx: <StatCard> still passes label=', 'src/pages/SupplierDetail.jsx: <StatCard> missing title=', 'src/pages/SupplierDetail.jsx: <StatCard> still passes label=', 'src/pages/SupplierDetail.jsx: <StatCard> missing title=', 'src/pages/SupplierDetail.jsx: <StatCard> still passes label=', 'src/pages/SupplierDetail.jsx: <StatCard> missing title=', 'src/pages/SupplierDetail.jsx: <StatCard> still passes label=', 'src/pages/SupplierDetail.jsx: <StatCard> missing title=', 'src/pages/SupplierDetail.jsx: <StatCard> still passes label=', 'src/pages/SupplierDetail.jsx: <StatCard> missing title=']",
-      "errors": []
-    },
-    {
-      "task_id": "task_3",
-      "repo_label": "tailwind_frontend_app",
-      "condition": "plain",
-      "runner": "opencode",
-      "model": "opencode/hy4-flash-free",
-      "effort": "lowest (thinking omitted)",
-      "passed": true,
-      "target_edited": true,
-      "turns": 3,
-      "total_tool_calls": 2,
-      "mcp_tool_calls": 0,
-      "mcp_tool_names": [],
-      "input_tokens": 2951,
-      "cached_input_tokens": 13824,
-      "output_tokens": 471,
-      "cost_usd": 0.0,
-      "changed_files": [
-        "src/components/AuctionPanel.jsx"
-      ],
-      "lines_added": 2,
-      "lines_deleted": 2,
-      "total_diff_lines": 4,
-      "out_of_scope_lines": 0,
-      "diff_containment_warnings": [],
-      "wall_time_s": 14.11,
-      "verification_output_tail": "syntax_errs=[]; checks=[]",
-      "errors": []
-    },
-    {
-      "task_id": "task_3",
-      "repo_label": "tailwind_frontend_app",
-      "condition": "blastradius",
-      "runner": "opencode",
-      "model": "opencode/hy4-flash-free",
-      "effort": "lowest (thinking omitted)",
-      "passed": true,
-      "target_edited": true,
-      "turns": 17,
-      "total_tool_calls": 21,
-      "mcp_tool_calls": 5,
-      "mcp_tool_names": [
-        "blastradius.get_blast_radius",
-        "blastradius.get_blast_radius",
-        "blastradius.get_blast_radius",
-        "blastradius.get_blast_radius",
-        "blastradius.verify_edit_impact"
-      ],
-      "input_tokens": 43702,
-      "cached_input_tokens": 369664,
-      "output_tokens": 2670,
-      "cost_usd": 0.0,
-      "changed_files": [
-        "src/components/AuctionPanel.jsx"
-      ],
-      "lines_added": 2,
-      "lines_deleted": 2,
-      "total_diff_lines": 4,
-      "out_of_scope_lines": 0,
-      "diff_containment_warnings": [],
-      "wall_time_s": 96.13,
-      "verification_output_tail": "syntax_errs=[]; checks=[]",
-      "errors": []
+    "task3": {
+      "A": "2 / 2",
+      "B": "2 / 2"
     }
-  ]
+  },
+  "tasks": {
+    "task1": {
+      "conditions": {
+        "A": {
+          "condition": "plain",
+          "label": "Plain (no MCP)",
+          "mcp_tool_calls_total": 0,
+          "mcp_zero_skip_sessions": 2,
+          "metrics": {
+            "cached_input_tokens": {
+              "count": 2,
+              "mean": 211392.0,
+              "median": 211392.0,
+              "total": 422784.0
+            },
+            "diff_lines": {
+              "count": 2,
+              "mean": 60.0,
+              "median": 60.0,
+              "total": 120.0
+            },
+            "edit_calls": {
+              "count": 2,
+              "mean": 2.0,
+              "median": 2.0,
+              "total": 4.0
+            },
+            "mcp_tool_calls": {
+              "count": 2,
+              "mean": 0.0,
+              "median": 0.0,
+              "total": 0.0
+            },
+            "out_of_scope_lines": {
+              "count": 2,
+              "mean": 0.0,
+              "median": 0.0,
+              "total": 0.0
+            },
+            "output_tokens": {
+              "count": 2,
+              "mean": 4221.0,
+              "median": 4221.0,
+              "total": 8442.0
+            },
+            "read_search_calls": {
+              "count": 2,
+              "mean": 5.0,
+              "median": 5.0,
+              "total": 10.0
+            },
+            "shell_calls": {
+              "count": 2,
+              "mean": 1.0,
+              "median": 1.0,
+              "total": 2.0
+            },
+            "time_to_first_edit_s": {
+              "count": 2,
+              "mean": 56.66,
+              "median": 56.66,
+              "total": 113.31
+            },
+            "total_input_tokens": {
+              "count": 2,
+              "mean": 233644.5,
+              "median": 233644.5,
+              "total": 467289.0
+            },
+            "total_tool_calls": {
+              "count": 2,
+              "mean": 8.0,
+              "median": 8.0,
+              "total": 16.0
+            },
+            "turns": {
+              "count": 2,
+              "mean": 4.0,
+              "median": 4.0,
+              "total": 8.0
+            },
+            "uncached_input_tokens": {
+              "count": 2,
+              "mean": 22252.5,
+              "median": 22252.5,
+              "total": 44505.0
+            },
+            "wall_time_s": {
+              "count": 2,
+              "mean": 101.73,
+              "median": 101.73,
+              "total": 203.46
+            }
+          },
+          "passes": 2,
+          "passes_display": "2 / 2",
+          "runs": [
+            {
+              "arm": "A",
+              "cached_input_tokens": 248448,
+              "condition": "plain",
+              "condition_label": "Plain (no MCP)",
+              "diff_additions": 30,
+              "diff_deletions": 30,
+              "diff_files": 11,
+              "diff_lines": 60,
+              "diff_paths": [
+                "api/routes_assets.py",
+                "api/routes_audit.py",
+                "api/routes_knowledge.py",
+                "api/routes_ops_map.py",
+                "api/routes_reports.py",
+                "api/routes_scans.py",
+                "api/routes_schedules.py",
+                "api/routes_threat_intel.py",
+                "api/routes_users.py",
+                "api/routes_vulnerabilities.py",
+                "auth/security.py"
+              ],
+              "edit_calls": 2,
+              "exit_code": 0,
+              "failure_reason": null,
+              "mcp_tool_calls": 0,
+              "mcp_tool_names": {},
+              "model": "gpt-5.6-luna",
+              "out_of_scope_lines": 0,
+              "output_tokens": 4040,
+              "pair": 1,
+              "passed": true,
+              "primary_passed": true,
+              "read_search_calls": 5,
+              "reasoning_effort": "low",
+              "reasoning_tokens": 429,
+              "shell_calls": 2,
+              "task": 1,
+              "time_to_first_edit_s": 54.43,
+              "timed_out": false,
+              "total_input_tokens": 274474,
+              "total_tool_calls": 9,
+              "turns": 5,
+              "uncached_input_tokens": 26026,
+              "wall_time_s": 104.08
+            },
+            {
+              "arm": "A",
+              "cached_input_tokens": 174336,
+              "condition": "plain",
+              "condition_label": "Plain (no MCP)",
+              "diff_additions": 30,
+              "diff_deletions": 30,
+              "diff_files": 11,
+              "diff_lines": 60,
+              "diff_paths": [
+                "api/routes_assets.py",
+                "api/routes_audit.py",
+                "api/routes_knowledge.py",
+                "api/routes_ops_map.py",
+                "api/routes_reports.py",
+                "api/routes_scans.py",
+                "api/routes_schedules.py",
+                "api/routes_threat_intel.py",
+                "api/routes_users.py",
+                "api/routes_vulnerabilities.py",
+                "auth/security.py"
+              ],
+              "edit_calls": 2,
+              "exit_code": 0,
+              "failure_reason": null,
+              "mcp_tool_calls": 0,
+              "mcp_tool_names": {},
+              "model": "gpt-5.6-luna",
+              "out_of_scope_lines": 0,
+              "output_tokens": 4402,
+              "pair": 2,
+              "passed": true,
+              "primary_passed": true,
+              "read_search_calls": 5,
+              "reasoning_effort": "low",
+              "reasoning_tokens": 369,
+              "shell_calls": 0,
+              "task": 1,
+              "time_to_first_edit_s": 58.88,
+              "timed_out": false,
+              "total_input_tokens": 192815,
+              "total_tool_calls": 7,
+              "turns": 3,
+              "uncached_input_tokens": 18479,
+              "wall_time_s": 99.38
+            }
+          ],
+          "sessions": 2
+        },
+        "B": {
+          "condition": "blast_new_native",
+          "label": "BlastRadius v1.2.0",
+          "mcp_tool_calls_total": 4,
+          "mcp_zero_skip_sessions": 0,
+          "metrics": {
+            "cached_input_tokens": {
+              "count": 2,
+              "mean": 540608.0,
+              "median": 540608.0,
+              "total": 1081216.0
+            },
+            "diff_lines": {
+              "count": 2,
+              "mean": 60.0,
+              "median": 60.0,
+              "total": 120.0
+            },
+            "edit_calls": {
+              "count": 2,
+              "mean": 2.0,
+              "median": 2.0,
+              "total": 4.0
+            },
+            "mcp_tool_calls": {
+              "count": 2,
+              "mean": 2.0,
+              "median": 2.0,
+              "total": 4.0
+            },
+            "out_of_scope_lines": {
+              "count": 2,
+              "mean": 0.0,
+              "median": 0.0,
+              "total": 0.0
+            },
+            "output_tokens": {
+              "count": 2,
+              "mean": 4695.5,
+              "median": 4695.5,
+              "total": 9391.0
+            },
+            "read_search_calls": {
+              "count": 2,
+              "mean": 17.0,
+              "median": 17.0,
+              "total": 34.0
+            },
+            "shell_calls": {
+              "count": 2,
+              "mean": 2.0,
+              "median": 2.0,
+              "total": 4.0
+            },
+            "time_to_first_edit_s": {
+              "count": 2,
+              "mean": 70.24,
+              "median": 70.24,
+              "total": 140.48
+            },
+            "total_input_tokens": {
+              "count": 2,
+              "mean": 595516.0,
+              "median": 595516.0,
+              "total": 1191032.0
+            },
+            "total_tool_calls": {
+              "count": 2,
+              "mean": 23.0,
+              "median": 23.0,
+              "total": 46.0
+            },
+            "turns": {
+              "count": 2,
+              "mean": 3.5,
+              "median": 3.5,
+              "total": 7.0
+            },
+            "uncached_input_tokens": {
+              "count": 2,
+              "mean": 54908.0,
+              "median": 54908.0,
+              "total": 109816.0
+            },
+            "wall_time_s": {
+              "count": 2,
+              "mean": 156.01,
+              "median": 156.01,
+              "total": 312.02
+            }
+          },
+          "passes": 2,
+          "passes_display": "2 / 2",
+          "runs": [
+            {
+              "arm": "B",
+              "cached_input_tokens": 554368,
+              "condition": "blast_new_native",
+              "condition_label": "BlastRadius v1.2.0",
+              "diff_additions": 30,
+              "diff_deletions": 30,
+              "diff_files": 11,
+              "diff_lines": 60,
+              "diff_paths": [
+                "api/routes_assets.py",
+                "api/routes_audit.py",
+                "api/routes_knowledge.py",
+                "api/routes_ops_map.py",
+                "api/routes_reports.py",
+                "api/routes_scans.py",
+                "api/routes_schedules.py",
+                "api/routes_threat_intel.py",
+                "api/routes_users.py",
+                "api/routes_vulnerabilities.py",
+                "auth/security.py"
+              ],
+              "edit_calls": 2,
+              "exit_code": 0,
+              "failure_reason": "Reconnecting... 2/5 (request timed out); Reconnecting... 3/5 (request timed out); Reconnecting... 4/5 (request timed out)",
+              "mcp_tool_calls": 2,
+              "mcp_tool_names": {
+                "get_blast_radius": 1,
+                "verify_edit_impact": 1
+              },
+              "model": "gpt-5.6-luna",
+              "out_of_scope_lines": 0,
+              "output_tokens": 4429,
+              "pair": 1,
+              "passed": true,
+              "primary_passed": true,
+              "read_search_calls": 7,
+              "reasoning_effort": "low",
+              "reasoning_tokens": 880,
+              "shell_calls": 2,
+              "task": 1,
+              "time_to_first_edit_s": 67.56,
+              "timed_out": false,
+              "total_input_tokens": 622930,
+              "total_tool_calls": 13,
+              "turns": 3,
+              "uncached_input_tokens": 68562,
+              "wall_time_s": 189.64
+            },
+            {
+              "arm": "B",
+              "cached_input_tokens": 526848,
+              "condition": "blast_new_native",
+              "condition_label": "BlastRadius v1.2.0",
+              "diff_additions": 30,
+              "diff_deletions": 30,
+              "diff_files": 21,
+              "diff_lines": 60,
+              "diff_paths": [
+                "api/__pycache__/routes_assets.cpython-314.pyc",
+                "api/__pycache__/routes_audit.cpython-314.pyc",
+                "api/__pycache__/routes_knowledge.cpython-314.pyc",
+                "api/__pycache__/routes_reports.cpython-314.pyc",
+                "api/__pycache__/routes_scans.cpython-314.pyc",
+                "api/__pycache__/routes_schedules.cpython-314.pyc",
+                "api/__pycache__/routes_threat_intel.cpython-314.pyc",
+                "api/__pycache__/routes_users.cpython-314.pyc",
+                "api/__pycache__/routes_vulnerabilities.cpython-314.pyc",
+                "api/routes_assets.py",
+                "api/routes_audit.py",
+                "api/routes_knowledge.py",
+                "api/routes_ops_map.py",
+                "api/routes_reports.py",
+                "api/routes_scans.py",
+                "api/routes_schedules.py",
+                "api/routes_threat_intel.py",
+                "api/routes_users.py",
+                "api/routes_vulnerabilities.py",
+                "auth/__pycache__/security.cpython-314.pyc",
+                "auth/security.py"
+              ],
+              "edit_calls": 2,
+              "exit_code": 0,
+              "failure_reason": null,
+              "mcp_tool_calls": 2,
+              "mcp_tool_names": {
+                "get_blast_radius": 1,
+                "verify_edit_impact": 1
+              },
+              "model": "gpt-5.6-luna",
+              "out_of_scope_lines": 0,
+              "output_tokens": 4962,
+              "pair": 2,
+              "passed": true,
+              "primary_passed": true,
+              "read_search_calls": 27,
+              "reasoning_effort": "low",
+              "reasoning_tokens": 971,
+              "shell_calls": 2,
+              "task": 1,
+              "time_to_first_edit_s": 72.92,
+              "timed_out": false,
+              "total_input_tokens": 568102,
+              "total_tool_calls": 33,
+              "turns": 4,
+              "uncached_input_tokens": 41254,
+              "wall_time_s": 122.38
+            }
+          ],
+          "sessions": 2
+        }
+      },
+      "description": "11-file FastAPI `Depends` ripple (`require_permission`)",
+      "expected": {
+        "calls": 28,
+        "files": 11
+      },
+      "pair_orders": [
+        {
+          "order": [
+            "A",
+            "B"
+          ],
+          "pair": 1
+        },
+        {
+          "order": [
+            "B",
+            "A"
+          ],
+          "pair": 2
+        }
+      ],
+      "repo": "python_backend_app"
+    },
+    "task2": {
+      "conditions": {
+        "A": {
+          "condition": "plain",
+          "label": "Plain (no MCP)",
+          "mcp_tool_calls_total": 0,
+          "mcp_zero_skip_sessions": 2,
+          "metrics": {
+            "cached_input_tokens": {
+              "count": 2,
+              "mean": 77248.0,
+              "median": 77248.0,
+              "total": 154496.0
+            },
+            "diff_lines": {
+              "count": 2,
+              "mean": 38.0,
+              "median": 38.0,
+              "total": 76.0
+            },
+            "edit_calls": {
+              "count": 2,
+              "mean": 1.0,
+              "median": 1.0,
+              "total": 2.0
+            },
+            "mcp_tool_calls": {
+              "count": 2,
+              "mean": 0.0,
+              "median": 0.0,
+              "total": 0.0
+            },
+            "out_of_scope_lines": {
+              "count": 2,
+              "mean": 0.0,
+              "median": 0.0,
+              "total": 0.0
+            },
+            "output_tokens": {
+              "count": 2,
+              "mean": 2133.5,
+              "median": 2133.5,
+              "total": 4267.0
+            },
+            "read_search_calls": {
+              "count": 2,
+              "mean": 2.5,
+              "median": 2.5,
+              "total": 5.0
+            },
+            "shell_calls": {
+              "count": 2,
+              "mean": 0.0,
+              "median": 0.0,
+              "total": 0.0
+            },
+            "time_to_first_edit_s": {
+              "count": 2,
+              "mean": 41.06,
+              "median": 41.06,
+              "total": 82.12
+            },
+            "total_input_tokens": {
+              "count": 2,
+              "mean": 92878.0,
+              "median": 92878.0,
+              "total": 185756.0
+            },
+            "total_tool_calls": {
+              "count": 2,
+              "mean": 3.5,
+              "median": 3.5,
+              "total": 7.0
+            },
+            "turns": {
+              "count": 2,
+              "mean": 2.0,
+              "median": 2.0,
+              "total": 4.0
+            },
+            "uncached_input_tokens": {
+              "count": 2,
+              "mean": 15630.0,
+              "median": 15630.0,
+              "total": 31260.0
+            },
+            "wall_time_s": {
+              "count": 2,
+              "mean": 49.74,
+              "median": 49.74,
+              "total": 99.48
+            }
+          },
+          "passes": 2,
+          "passes_display": "2 / 2",
+          "runs": [
+            {
+              "arm": "A",
+              "cached_input_tokens": 89728,
+              "condition": "plain",
+              "condition_label": "Plain (no MCP)",
+              "diff_additions": 19,
+              "diff_deletions": 19,
+              "diff_files": 7,
+              "diff_lines": 38,
+              "diff_paths": [
+                "src/components/StatCard.jsx",
+                "src/pages/Analytics.jsx",
+                "src/pages/Dashboard.jsx",
+                "src/pages/SupplierDetail.jsx",
+                "src/pages/admin/AdminDashboard.jsx",
+                "src/pages/buyer/SpendVisibility.jsx",
+                "src/pages/supplier/SupplierDashboard.jsx"
+              ],
+              "edit_calls": 1,
+              "exit_code": 0,
+              "failure_reason": null,
+              "mcp_tool_calls": 0,
+              "mcp_tool_names": {},
+              "model": "gpt-5.6-luna",
+              "out_of_scope_lines": 0,
+              "output_tokens": 2197,
+              "pair": 1,
+              "passed": true,
+              "primary_passed": true,
+              "read_search_calls": 3,
+              "reasoning_effort": "low",
+              "reasoning_tokens": 58,
+              "shell_calls": 0,
+              "task": 2,
+              "time_to_first_edit_s": 41.05,
+              "timed_out": false,
+              "total_input_tokens": 106767,
+              "total_tool_calls": 4,
+              "turns": 2,
+              "uncached_input_tokens": 17039,
+              "wall_time_s": 51.49
+            },
+            {
+              "arm": "A",
+              "cached_input_tokens": 64768,
+              "condition": "plain",
+              "condition_label": "Plain (no MCP)",
+              "diff_additions": 19,
+              "diff_deletions": 19,
+              "diff_files": 7,
+              "diff_lines": 38,
+              "diff_paths": [
+                "src/components/StatCard.jsx",
+                "src/pages/Analytics.jsx",
+                "src/pages/Dashboard.jsx",
+                "src/pages/SupplierDetail.jsx",
+                "src/pages/admin/AdminDashboard.jsx",
+                "src/pages/buyer/SpendVisibility.jsx",
+                "src/pages/supplier/SupplierDashboard.jsx"
+              ],
+              "edit_calls": 1,
+              "exit_code": 0,
+              "failure_reason": null,
+              "mcp_tool_calls": 0,
+              "mcp_tool_names": {},
+              "model": "gpt-5.6-luna",
+              "out_of_scope_lines": 0,
+              "output_tokens": 2070,
+              "pair": 2,
+              "passed": true,
+              "primary_passed": true,
+              "read_search_calls": 2,
+              "reasoning_effort": "low",
+              "reasoning_tokens": 53,
+              "shell_calls": 0,
+              "task": 2,
+              "time_to_first_edit_s": 41.07,
+              "timed_out": false,
+              "total_input_tokens": 78989,
+              "total_tool_calls": 3,
+              "turns": 2,
+              "uncached_input_tokens": 14221,
+              "wall_time_s": 47.99
+            }
+          ],
+          "sessions": 2
+        },
+        "B": {
+          "condition": "blast_new_native",
+          "label": "BlastRadius v1.2.0",
+          "mcp_tool_calls_total": 6,
+          "mcp_zero_skip_sessions": 0,
+          "metrics": {
+            "cached_input_tokens": {
+              "count": 2,
+              "mean": 224576.0,
+              "median": 224576.0,
+              "total": 449152.0
+            },
+            "diff_lines": {
+              "count": 2,
+              "mean": 38.0,
+              "median": 38.0,
+              "total": 76.0
+            },
+            "edit_calls": {
+              "count": 2,
+              "mean": 1.0,
+              "median": 1.0,
+              "total": 2.0
+            },
+            "mcp_tool_calls": {
+              "count": 2,
+              "mean": 3.0,
+              "median": 3.0,
+              "total": 6.0
+            },
+            "out_of_scope_lines": {
+              "count": 2,
+              "mean": 0.0,
+              "median": 0.0,
+              "total": 0.0
+            },
+            "output_tokens": {
+              "count": 2,
+              "mean": 2946.5,
+              "median": 2946.5,
+              "total": 5893.0
+            },
+            "read_search_calls": {
+              "count": 2,
+              "mean": 3.0,
+              "median": 3.0,
+              "total": 6.0
+            },
+            "shell_calls": {
+              "count": 2,
+              "mean": 2.5,
+              "median": 2.5,
+              "total": 5.0
+            },
+            "time_to_first_edit_s": {
+              "count": 2,
+              "mean": 60.83,
+              "median": 60.83,
+              "total": 121.65
+            },
+            "total_input_tokens": {
+              "count": 2,
+              "mean": 254217.5,
+              "median": 254217.5,
+              "total": 508435.0
+            },
+            "total_tool_calls": {
+              "count": 2,
+              "mean": 9.5,
+              "median": 9.5,
+              "total": 19.0
+            },
+            "turns": {
+              "count": 2,
+              "mean": 3.5,
+              "median": 3.5,
+              "total": 7.0
+            },
+            "uncached_input_tokens": {
+              "count": 2,
+              "mean": 29641.5,
+              "median": 29641.5,
+              "total": 59283.0
+            },
+            "wall_time_s": {
+              "count": 2,
+              "mean": 79.87,
+              "median": 79.87,
+              "total": 159.73
+            }
+          },
+          "passes": 2,
+          "passes_display": "2 / 2",
+          "runs": [
+            {
+              "arm": "B",
+              "cached_input_tokens": 205568,
+              "condition": "blast_new_native",
+              "condition_label": "BlastRadius v1.2.0",
+              "diff_additions": 19,
+              "diff_deletions": 19,
+              "diff_files": 7,
+              "diff_lines": 38,
+              "diff_paths": [
+                "src/components/StatCard.jsx",
+                "src/pages/Analytics.jsx",
+                "src/pages/Dashboard.jsx",
+                "src/pages/SupplierDetail.jsx",
+                "src/pages/admin/AdminDashboard.jsx",
+                "src/pages/buyer/SpendVisibility.jsx",
+                "src/pages/supplier/SupplierDashboard.jsx"
+              ],
+              "edit_calls": 1,
+              "exit_code": 0,
+              "failure_reason": null,
+              "mcp_tool_calls": 3,
+              "mcp_tool_names": {
+                "get_blast_radius": 1,
+                "get_symbol_context": 1,
+                "verify_edit_impact": 1
+              },
+              "model": "gpt-5.6-luna",
+              "out_of_scope_lines": 0,
+              "output_tokens": 2966,
+              "pair": 1,
+              "passed": true,
+              "primary_passed": true,
+              "read_search_calls": 3,
+              "reasoning_effort": "low",
+              "reasoning_tokens": 167,
+              "shell_calls": 2,
+              "task": 2,
+              "time_to_first_edit_s": 68.39,
+              "timed_out": false,
+              "total_input_tokens": 236049,
+              "total_tool_calls": 9,
+              "turns": 4,
+              "uncached_input_tokens": 30481,
+              "wall_time_s": 87.18
+            },
+            {
+              "arm": "B",
+              "cached_input_tokens": 243584,
+              "condition": "blast_new_native",
+              "condition_label": "BlastRadius v1.2.0",
+              "diff_additions": 19,
+              "diff_deletions": 19,
+              "diff_files": 7,
+              "diff_lines": 38,
+              "diff_paths": [
+                "src/components/StatCard.jsx",
+                "src/pages/Analytics.jsx",
+                "src/pages/Dashboard.jsx",
+                "src/pages/SupplierDetail.jsx",
+                "src/pages/admin/AdminDashboard.jsx",
+                "src/pages/buyer/SpendVisibility.jsx",
+                "src/pages/supplier/SupplierDashboard.jsx"
+              ],
+              "edit_calls": 1,
+              "exit_code": 0,
+              "failure_reason": null,
+              "mcp_tool_calls": 3,
+              "mcp_tool_names": {
+                "get_blast_radius": 1,
+                "get_symbol_context": 1,
+                "verify_edit_impact": 1
+              },
+              "model": "gpt-5.6-luna",
+              "out_of_scope_lines": 0,
+              "output_tokens": 2927,
+              "pair": 2,
+              "passed": true,
+              "primary_passed": true,
+              "read_search_calls": 3,
+              "reasoning_effort": "low",
+              "reasoning_tokens": 156,
+              "shell_calls": 3,
+              "task": 2,
+              "time_to_first_edit_s": 53.26,
+              "timed_out": false,
+              "total_input_tokens": 272386,
+              "total_tool_calls": 10,
+              "turns": 3,
+              "uncached_input_tokens": 28802,
+              "wall_time_s": 72.55
+            }
+          ],
+          "sessions": 2
+        }
+      },
+      "description": "7-file JSX prop rename (`StatCard` `label` -> `title`)",
+      "expected": {
+        "files": 7,
+        "usages": 17
+      },
+      "pair_orders": [
+        {
+          "order": [
+            "A",
+            "B"
+          ],
+          "pair": 1
+        },
+        {
+          "order": [
+            "A",
+            "B"
+          ],
+          "pair": 2
+        }
+      ],
+      "repo": "tailwind_frontend_app"
+    },
+    "task3": {
+      "conditions": {
+        "A": {
+          "condition": "blast_old_v112",
+          "label": "Previous v1.1.2 routing",
+          "mcp_tool_calls_total": 0,
+          "mcp_zero_skip_sessions": 2,
+          "metrics": {
+            "cached_input_tokens": {
+              "count": 2,
+              "mean": 58752.0,
+              "median": 58752.0,
+              "total": 117504.0
+            },
+            "diff_lines": {
+              "count": 2,
+              "mean": 4.0,
+              "median": 4.0,
+              "total": 8.0
+            },
+            "edit_calls": {
+              "count": 2,
+              "mean": 1.0,
+              "median": 1.0,
+              "total": 2.0
+            },
+            "mcp_tool_calls": {
+              "count": 2,
+              "mean": 0.0,
+              "median": 0.0,
+              "total": 0.0
+            },
+            "out_of_scope_lines": {
+              "count": 2,
+              "mean": 0.0,
+              "median": 0.0,
+              "total": 0.0
+            },
+            "output_tokens": {
+              "count": 2,
+              "mean": 696.5,
+              "median": 696.5,
+              "total": 1393.0
+            },
+            "read_search_calls": {
+              "count": 2,
+              "mean": 1.0,
+              "median": 1.0,
+              "total": 2.0
+            },
+            "shell_calls": {
+              "count": 2,
+              "mean": 1.0,
+              "median": 1.0,
+              "total": 2.0
+            },
+            "time_to_first_edit_s": {
+              "count": 2,
+              "mean": 26.67,
+              "median": 26.67,
+              "total": 53.34
+            },
+            "total_input_tokens": {
+              "count": 2,
+              "mean": 66602.0,
+              "median": 66602.0,
+              "total": 133204.0
+            },
+            "total_tool_calls": {
+              "count": 2,
+              "mean": 3.0,
+              "median": 3.0,
+              "total": 6.0
+            },
+            "turns": {
+              "count": 2,
+              "mean": 2.0,
+              "median": 2.0,
+              "total": 4.0
+            },
+            "uncached_input_tokens": {
+              "count": 2,
+              "mean": 7850.0,
+              "median": 7850.0,
+              "total": 15700.0
+            },
+            "wall_time_s": {
+              "count": 2,
+              "mean": 33.83,
+              "median": 33.83,
+              "total": 67.65
+            }
+          },
+          "passes": 2,
+          "passes_display": "2 / 2",
+          "runs": [
+            {
+              "arm": "A",
+              "cached_input_tokens": 58752,
+              "condition": "blast_old_v112",
+              "condition_label": "Previous v1.1.2 routing",
+              "diff_additions": 2,
+              "diff_deletions": 2,
+              "diff_files": 1,
+              "diff_lines": 4,
+              "diff_paths": [
+                "src/components/AuctionPanel.jsx"
+              ],
+              "edit_calls": 1,
+              "exit_code": 0,
+              "failure_reason": null,
+              "mcp_tool_calls": 0,
+              "mcp_tool_names": {},
+              "model": "gpt-5.6-luna",
+              "out_of_scope_lines": 0,
+              "output_tokens": 692,
+              "pair": 1,
+              "passed": true,
+              "primary_passed": true,
+              "read_search_calls": 1,
+              "reasoning_effort": "low",
+              "reasoning_tokens": 65,
+              "shell_calls": 1,
+              "task": 3,
+              "time_to_first_edit_s": 16.8,
+              "timed_out": false,
+              "total_input_tokens": 66547,
+              "total_tool_calls": 3,
+              "turns": 2,
+              "uncached_input_tokens": 7795,
+              "wall_time_s": 24.07
+            },
+            {
+              "arm": "A",
+              "cached_input_tokens": 58752,
+              "condition": "blast_old_v112",
+              "condition_label": "Previous v1.1.2 routing",
+              "diff_additions": 2,
+              "diff_deletions": 2,
+              "diff_files": 1,
+              "diff_lines": 4,
+              "diff_paths": [
+                "src/components/AuctionPanel.jsx"
+              ],
+              "edit_calls": 1,
+              "exit_code": 0,
+              "failure_reason": null,
+              "mcp_tool_calls": 0,
+              "mcp_tool_names": {},
+              "model": "gpt-5.6-luna",
+              "out_of_scope_lines": 0,
+              "output_tokens": 701,
+              "pair": 2,
+              "passed": true,
+              "primary_passed": true,
+              "read_search_calls": 1,
+              "reasoning_effort": "low",
+              "reasoning_tokens": 112,
+              "shell_calls": 1,
+              "task": 3,
+              "time_to_first_edit_s": 36.54,
+              "timed_out": false,
+              "total_input_tokens": 66657,
+              "total_tool_calls": 3,
+              "turns": 2,
+              "uncached_input_tokens": 7905,
+              "wall_time_s": 43.58
+            }
+          ],
+          "sessions": 2
+        },
+        "B": {
+          "condition": "blast_new_native",
+          "label": "New v1.2.0 routing",
+          "mcp_tool_calls_total": 0,
+          "mcp_zero_skip_sessions": 2,
+          "metrics": {
+            "cached_input_tokens": {
+              "count": 2,
+              "mean": 53568.0,
+              "median": 53568.0,
+              "total": 107136.0
+            },
+            "diff_lines": {
+              "count": 2,
+              "mean": 4.0,
+              "median": 4.0,
+              "total": 8.0
+            },
+            "edit_calls": {
+              "count": 2,
+              "mean": 1.0,
+              "median": 1.0,
+              "total": 2.0
+            },
+            "mcp_tool_calls": {
+              "count": 2,
+              "mean": 0.0,
+              "median": 0.0,
+              "total": 0.0
+            },
+            "out_of_scope_lines": {
+              "count": 2,
+              "mean": 0.0,
+              "median": 0.0,
+              "total": 0.0
+            },
+            "output_tokens": {
+              "count": 2,
+              "mean": 701.5,
+              "median": 701.5,
+              "total": 1403.0
+            },
+            "read_search_calls": {
+              "count": 2,
+              "mean": 1.0,
+              "median": 1.0,
+              "total": 2.0
+            },
+            "shell_calls": {
+              "count": 2,
+              "mean": 1.0,
+              "median": 1.0,
+              "total": 2.0
+            },
+            "time_to_first_edit_s": {
+              "count": 2,
+              "mean": 18.36,
+              "median": 18.36,
+              "total": 36.72
+            },
+            "total_input_tokens": {
+              "count": 2,
+              "mean": 66201.0,
+              "median": 66201.0,
+              "total": 132402.0
+            },
+            "total_tool_calls": {
+              "count": 2,
+              "mean": 3.0,
+              "median": 3.0,
+              "total": 6.0
+            },
+            "turns": {
+              "count": 2,
+              "mean": 2.0,
+              "median": 2.0,
+              "total": 4.0
+            },
+            "uncached_input_tokens": {
+              "count": 2,
+              "mean": 12633.0,
+              "median": 12633.0,
+              "total": 25266.0
+            },
+            "wall_time_s": {
+              "count": 2,
+              "mean": 25.83,
+              "median": 25.83,
+              "total": 51.66
+            }
+          },
+          "passes": 2,
+          "passes_display": "2 / 2",
+          "runs": [
+            {
+              "arm": "B",
+              "cached_input_tokens": 58624,
+              "condition": "blast_new_native",
+              "condition_label": "New v1.2.0 routing",
+              "diff_additions": 2,
+              "diff_deletions": 2,
+              "diff_files": 1,
+              "diff_lines": 4,
+              "diff_paths": [
+                "src/components/AuctionPanel.jsx"
+              ],
+              "edit_calls": 1,
+              "exit_code": 0,
+              "failure_reason": null,
+              "mcp_tool_calls": 0,
+              "mcp_tool_names": {},
+              "model": "gpt-5.6-luna",
+              "out_of_scope_lines": 0,
+              "output_tokens": 694,
+              "pair": 1,
+              "passed": true,
+              "primary_passed": true,
+              "read_search_calls": 1,
+              "reasoning_effort": "low",
+              "reasoning_tokens": 69,
+              "shell_calls": 1,
+              "task": 3,
+              "time_to_first_edit_s": 18.62,
+              "timed_out": false,
+              "total_input_tokens": 66188,
+              "total_tool_calls": 3,
+              "turns": 2,
+              "uncached_input_tokens": 7564,
+              "wall_time_s": 26.18
+            },
+            {
+              "arm": "B",
+              "cached_input_tokens": 48512,
+              "condition": "blast_new_native",
+              "condition_label": "New v1.2.0 routing",
+              "diff_additions": 2,
+              "diff_deletions": 2,
+              "diff_files": 1,
+              "diff_lines": 4,
+              "diff_paths": [
+                "src/components/AuctionPanel.jsx"
+              ],
+              "edit_calls": 1,
+              "exit_code": 0,
+              "failure_reason": null,
+              "mcp_tool_calls": 0,
+              "mcp_tool_names": {},
+              "model": "gpt-5.6-luna",
+              "out_of_scope_lines": 0,
+              "output_tokens": 709,
+              "pair": 2,
+              "passed": true,
+              "primary_passed": true,
+              "read_search_calls": 1,
+              "reasoning_effort": "low",
+              "reasoning_tokens": 102,
+              "shell_calls": 1,
+              "task": 3,
+              "time_to_first_edit_s": 18.1,
+              "timed_out": false,
+              "total_input_tokens": 66214,
+              "total_tool_calls": 3,
+              "turns": 2,
+              "uncached_input_tokens": 17702,
+              "wall_time_s": 25.48
+            }
+          ],
+          "sessions": 2
+        }
+      },
+      "description": "2-line literal Tailwind tweak (`AuctionPanel.jsx`)",
+      "expected": {
+        "files": 1,
+        "lines": 2
+      },
+      "pair_orders": [
+        {
+          "order": [
+            "A",
+            "B"
+          ],
+          "pair": 1
+        },
+        {
+          "order": [
+            "B",
+            "A"
+          ],
+          "pair": 2
+        }
+      ],
+      "repo": "tailwind_frontend_app"
+    }
+  },
+  "trial": {
+    "blastradius_version": "1.2.0",
+    "graders": "independent; no BlastRadius imports",
+    "model": "gpt-5.6-luna",
+    "pairs_per_task": 2,
+    "phase0_opencode_codemode_probe": {
+      "codemode_false_tool_count": 17,
+      "codemode_true_tool_count": 12,
+      "doctor_healthy_both_repos": true,
+      "mcp_probe_ok_both_repos": true,
+      "opencode_version": "2.4.5"
+    },
+    "randomized_ab_order": true,
+    "reasoning_effort": "low",
+    "runner": "codex",
+    "sessions_per_task": 4,
+    "timeout_seconds": 240,
+    "total_sessions": 12
+  }
 }
