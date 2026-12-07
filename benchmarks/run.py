@@ -565,9 +565,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run BlastRadius benchmarks.")
     parser.add_argument(
         "--suite",
-        choices=["python", "typescript", "fullstack"],
+        choices=["python", "typescript", "fullstack", "v13_contracts"],
         default="python",
-        help="Benchmark suite: pinned Python repos, TS repos, or local fullstack RBAC repo.",
+        help="Benchmark suite: pinned Python repos, TS repos, fullstack RBAC, or v1.3 contracts.",
     )
     parser.add_argument(
         "--mode",
@@ -606,6 +606,14 @@ def main() -> int:
         report = run_git_replay_benchmark(
             REPO_ROOT, runs=args.runs, max_commits=args.max_commits
         )
+    elif args.suite == "v13_contracts":
+        from benchmarks.v13_contract_suite import measure_wire_and_schema, run_v13_contract_suite
+
+        report = {
+            "contract_suite": run_v13_contract_suite(),
+            "wire_and_schema": measure_wire_and_schema(),
+        }
+        out_path = args.out or (RESULTS_DIR / "v13_contracts_eval.json")
     elif args.suite == "fullstack" and args.mode == "static":
         from benchmarks.eval_modes import run_fullstack_benchmark
 
