@@ -1,0 +1,93 @@
+{
+  "manifest_version": "1.3.0",
+  "baseline_blastradius_commit": "6f11da2",
+  "baseline_blastradius_version": "1.2.0",
+  "watch_fortress_commit": "355d7f9",
+  "arms": {
+    "plain": {
+      "label": "Plain (no MCP)",
+      "mcp_enabled": false,
+      "mcp_profile": "none",
+      "output_profile": "none"
+    },
+    "routing_only": {
+      "label": "v1.2 engine + v1.3 adaptive routing rule",
+      "mcp_enabled": true,
+      "mcp_profile": "full",
+      "output_profile": "full"
+    },
+    "v13_compact": {
+      "label": "v1.3 engine + compact output profile",
+      "mcp_enabled": true,
+      "mcp_profile": "core",
+      "output_profile": "compact"
+    }
+  },
+  "tasks": {
+    "task1_backend_root": {
+      "id": "task1_backend_root",
+      "repo": "Watch-Fortress",
+      "execution_root": "backend",
+      "app_root": "backend",
+      "target_file": "auth/security.py",
+      "target_line": 95,
+      "expected_external_direct_route_sites": 28,
+      "routing_expectation": "use_blastradius"
+    },
+    "task1_monorepo_root": {
+      "id": "task1_monorepo_root",
+      "repo": "Watch-Fortress",
+      "execution_root": ".",
+      "app_root": "backend",
+      "target_file": "backend/auth/security.py",
+      "target_line": 95,
+      "expected_external_direct_route_sites": 28,
+      "expected_frontend_routes": ["GET /api/assets"],
+      "expected_tsconfig_resolution": {
+        "frontend/src/pages/AssetsPage.tsx": "frontend/tsconfig.app.json"
+      },
+      "routing_expectation": "use_blastradius"
+    },
+    "task2_jsx_rename": {
+      "id": "task2_jsx_rename",
+      "repo": "Watch-Fortress",
+      "execution_root": ".",
+      "app_root": "frontend",
+      "routing_expectation": "skip_allowed",
+      "zero_call_skip_passes_when_grader_passes": true
+    },
+    "task3_auction_panel": {
+      "id": "task3_auction_panel",
+      "repo": "procdeal",
+      "execution_root": ".",
+      "app_root": ".",
+      "routing_expectation": "regression_control"
+    },
+    "task4_cross_layer_prefix": {
+      "id": "task4_cross_layer_prefix",
+      "repo": "offline_deterministic_fixture",
+      "execution_root": ".",
+      "app_root": "svc_a",
+      "routing_expectation": "use_blastradius_and_verify",
+      "scenarios": [
+        "seeded_prefix_break",
+        "coordinated_migration",
+        "compatibility_alias",
+        "preexisting_mismatch",
+        "dynamic_origin_indeterminate"
+      ]
+    },
+    "task5_signature_counterexample": {
+      "id": "task5_signature_counterexample",
+      "repo": "offline_deterministic_fixture",
+      "execution_root": ".",
+      "app_root": ".",
+      "routing_expectation": "use_blastradius_and_verify",
+      "scenarios": [
+        "seeded_signature_break",
+        "shadowed_binding_control",
+        "jsx_children_control"
+      ]
+    }
+  }
+}
