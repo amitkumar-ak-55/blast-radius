@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterable
 import re
+from pathlib import Path
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +17,13 @@ from blastradius.call_sites import (
 )
 from blastradius.identity import DeclarationIndex, synthetic_decl_key
 from blastradius.indexer import module_path_for_file
+from blastradius.service_ownership import (
+    FrontendCall,
+    OwnershipIndex,
+    build_ownership_index,
+    corroborated_service_for_request,
+    match_http_service_ownership,
+)
 
 if TYPE_CHECKING:
     from blastradius.extractors.db_resolver import DbContractRecord
@@ -203,10 +211,14 @@ class BlastGraph:
         self,
         resolution: ResolutionResult,
         file_facts: dict[str, FileFacts],
+        repo_root: Path | None = None,
     ) -> None:
         self._graph: nx.MultiDiGraph = nx.MultiDiGraph()
         self._file_facts = file_facts
         self._identity = DeclarationIndex(file_facts)
+        self._ownership_index: OwnershipIndex = build_ownership_index(
+            file_facts, repo_root
+        )
         self._reexport_aliases = resolution.reexport_aliases
         self._pydantic_models: dict[str, PydanticModelInfo] = dict(resolution.pydantic_models)
         self._structured_types: dict[str, StructuredTypeInfo] = dict(resolution.structured_types)
@@ -249,6 +261,9 @@ class BlastGraph:
         self._env_by_key: dict[str, list[EnvKeyRef]] = {}
         self._state_by_key: dict[tuple[str, str], list[StateAccess]] = {}
         self._endpoints_by_norm_path: dict[str, list[tuple[ContractEndpoint, bool]]] = {}
+        self._accepted_http_contracts: dict[
+            str, list[tuple[ContractEndpoint, ContractEndpoint, bool]]
+        ] = {}
         self._populate_contracts(
             file_facts,
             resolution.resolved_routes,
@@ -1004,7 +1019,11 @@ class BlastGraph:
                     (resolved_ep, is_param)
                 )
 
-        # Populate directed api_contract edges from client callers to backend handlers.
+        # Populate directed api_contract edges from client callers to backend handlers,
+        # gated by service ownership so ambiguous cross-service routes never emit
+        # direct edges.
+        server_by_key: dict[tuple[str, int, str], tuple[ContractEndpoint, bool]] = {}
+        ambiguous_paths: set[str] = set()
         for _norm_path, ep_items in self._endpoints_by_norm_path.items():
             non_test_eps = [
                 (ep, is_param) for ep, is_param in ep_items if not is_test_file(ep.file)
@@ -1013,36 +1032,76 @@ class BlastGraph:
             clients = [(ep, is_param) for ep, is_param in non_test_eps if ep.role == "client"]
             if not (servers and clients):
                 continue
+            for srv_ep, srv_param in servers:
+                server_by_key.setdefault(
+                    (srv_ep.file, srv_ep.line, srv_ep.symbol), (srv_ep, srv_param)
+                )
             for cli_ep, cli_param in clients:
-                for srv_ep, srv_param in servers:
-                    if (
+                frontend_root = self._ownership_index.frontend_root_of_file.get(cli_ep.file)
+                evidence = corroborated_service_for_request(
+                    frontend_root, _norm_path, self._ownership_index
+                )
+                call = FrontendCall(
+                    path=_norm_path,
+                    method=cli_ep.method,
+                    frontend_root=frontend_root,
+                    evidence_service=evidence,
+                )
+                candidates = tuple(
+                    srv_ep
+                    for srv_ep, _ in servers
+                    if not (
                         srv_ep.method != cli_ep.method
                         and srv_ep.method != "ANY"
                         and cli_ep.method != "ANY"
+                    )
+                )
+                decision = match_http_service_ownership(
+                    call, candidates, self._ownership_index
+                )
+                if decision.status != "owned":
+                    if (
+                        decision.warning
+                        and _norm_path not in ambiguous_paths
+                    ):
+                        ambiguous_paths.add(_norm_path)
+                        self.warnings.append(decision.warning)
+                    continue
+                for srv_ep in decision.matched_endpoints:
+                    srv_entry = server_by_key.get(
+                        (srv_ep.file, srv_ep.line, srv_ep.symbol)
+                    )
+                    if srv_entry is None:
+                        continue
+                    srv_ep_resolved, srv_param = srv_entry
+                    if (
+                        cli_ep.symbol not in self._display_index
+                        or srv_ep_resolved.symbol not in self._display_index
                     ):
                         continue
-                    if (
-                        cli_ep.symbol in self._display_index
-                        and srv_ep.symbol in self._display_index
-                    ):
-                        cli_node = self._node_for_name_in_file(cli_ep.symbol, cli_ep.file)
-                        srv_node = self._node_for_name_in_file(srv_ep.symbol, srv_ep.file)
-                        if cli_node is None or srv_node is None:
-                            continue
-                        edge_conf = "via-import" if (cli_param or srv_param) else "direct"
-                        self._graph.add_edge(
-                            cli_node,
-                            srv_node,
-                            edge_type="api_contract",
-                            confidence=edge_conf,
-                            source_line=cli_ep.line,
-                            source_file=cli_ep.file,
-                            target_file=srv_ep.file,
-                            snippet="",
-                            is_mock=False,
-                            source_key=self._node_to_key.get(cli_node, ""),
-                            target_key=self._node_to_key.get(srv_node, ""),
-                        )
+                    cli_node = self._node_for_name_in_file(cli_ep.symbol, cli_ep.file)
+                    srv_node = self._node_for_name_in_file(
+                        srv_ep_resolved.symbol, srv_ep_resolved.file
+                    )
+                    if cli_node is None or srv_node is None:
+                        continue
+                    edge_conf = "via-import" if (cli_param or srv_param) else "direct"
+                    self._accepted_http_contracts.setdefault(_norm_path, []).append(
+                        (cli_ep, srv_ep_resolved, cli_param or srv_param)
+                    )
+                    self._graph.add_edge(
+                        cli_node,
+                        srv_node,
+                        edge_type="api_contract",
+                        confidence=edge_conf,
+                        source_line=cli_ep.line,
+                        source_file=cli_ep.file,
+                        target_file=srv_ep_resolved.file,
+                        snippet="",
+                        is_mock=False,
+                        source_key=self._node_to_key.get(cli_node, ""),
+                        target_key=self._node_to_key.get(srv_node, ""),
+                    )
 
     def get_hidden_contracts(
         self,
@@ -1113,6 +1172,49 @@ class BlastGraph:
             clients = [ep for ep, _ in non_test_eps if ep.role == "client"]
             if not ((servers and clients) or len(servers) >= 2):
                 continue
+            http_servers = [ep for ep in servers if ep.protocol == "http"]
+            http_clients = [ep for ep in clients if ep.protocol == "http"]
+            if http_servers and http_clients:
+                accepted = self._accepted_http_contracts.get(norm_path, [])
+                if not accepted:
+                    continue
+                accepted_eps = [ep for pair in accepted for ep in pair[:2]]
+                any_param = any(p for _, _, p in accepted)
+                srv_methods = {srv.method for _, srv, _ in accepted}
+                conf = "direct" if not any_param else "name-match-only"
+                method_label = sorted(srv_methods)[0] if len(srv_methods) == 1 else "ANY"
+                sites = sorted(
+                    (
+                        {
+                            "file": ep.file,
+                            "line": ep.line,
+                            "role": f"{ep.role}:{ep.method}",
+                            "symbol": ep.symbol,
+                        }
+                        for ep in accepted_eps
+                    ),
+                    key=lambda s: (s["file"], s["line"], s["role"], s["symbol"]),
+                )
+                # Deduplicate identical site dicts deterministically
+                dedup_sites: list[dict[str, Any]] = []
+                for s in sites:
+                    if s not in dedup_sites:
+                        dedup_sites.append(s)
+                matches.append(
+                    ContractMatch(
+                        kind="api_contract",
+                        name=f"{method_label} {norm_path}",
+                        confidence=conf,
+                        sites=dedup_sites,
+                    )
+                )
+                continue
+            if http_servers and len(http_servers) >= 2:
+                server_services = {
+                    self._ownership_index.file_service.get(ep.file, ".") for ep in http_servers
+                }
+                if len(server_services) > 1:
+                    continue
             any_param = any(p for _, p in non_test_eps)
             srv_methods = {ep.method for ep in servers}
             cli_methods = {ep.method for ep in clients}
@@ -1271,6 +1373,7 @@ class BlastGraph:
 def build_graph(
     resolution: ResolutionResult,
     file_facts: dict[str, FileFacts],
+    repo_root: Path | None = None,
 ) -> BlastGraph:
     """Build a BlastGraph from resolution output and file facts."""
-    return BlastGraph(resolution, file_facts)
+    return BlastGraph(resolution, file_facts, repo_root)

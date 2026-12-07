@@ -7,13 +7,14 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from blastradius.blast import resolve_contained_path
 from blastradius.indexer import TS_EXTENSIONS
+from blastradius.ts_project_scope import resolve_ts_projects_for_files
 
 _TSC_DIAG_RE = re.compile(
     r"^(?P<file>.+?)\((?P<line>\d+),\d+\):\s*(?P<severity>error|warning)\s+"
@@ -65,18 +66,6 @@ def contain_rel(raw_path: str, repo_root: Path, base_dir: Path | None = None) ->
         return None if rel in ("", ".") else rel
     except (ValueError, OSError):
         return None
-
-
-def _nearest_tsconfig(repo_root: Path, ts_file: str) -> Path | None:
-    for directory in (repo_root / ts_file).parents:
-        if not directory.is_relative_to(repo_root):
-            break
-        config = directory / "tsconfig.json"
-        if config.is_file():
-            return config
-        if directory == repo_root:
-            break
-    return None
 
 
 def _pyright_diagnostics(raw_stdout: str, root: Path, tool: str) -> list[dict[str, Any]]:
@@ -296,7 +285,8 @@ def execute_cli_typecheck(
         diagnostics.extend(outcome.diagnostics)
 
     py_files: list[str] = []
-    projects: set[Path] = set()
+    project_files: dict[Path, list[str]] = {}
+    ts_target_files: list[str] = []
     for file in sorted(relevant_files):
         if not file.endswith((".py", *TS_EXTENSIONS)):
             continue
@@ -307,13 +297,22 @@ def execute_cli_typecheck(
             skip(language, [file], "File unavailable")
         elif language == "python":
             py_files.append(file)
-        elif (config := _nearest_tsconfig(repo_root, file)) is not None:
-            projects.add(config)
         else:
-            reason = f"Missing tsconfig.json for {file}"
-            skip(language, [file], reason)
-            failures.append(reason)
-            statuses.append("failed")
+            ts_target_files.append(file)
+
+    ts_scope = resolve_ts_projects_for_files(repo_root, ts_target_files)
+    per_file = dict(
+        cast(Iterable[tuple[str, tuple[str, ...]]], ts_scope.get("per_file") or ())
+    )
+    for warning in cast(Iterable[str], ts_scope.get("warnings") or ()):
+        notes.append(warning)
+    for file, leaves in per_file.items():
+        if not leaves:
+            skip("typescript", [file], "scope_unverified")
+            continue
+        # Execute every owning leaf config, never a 0-file solution config.
+        for leaf in leaves:
+            project_files.setdefault(repo_root / leaf, []).append(file)
 
     if py_files:
         tool, binary = _resolve_py_binary(repo_root, which_fn)
@@ -322,7 +321,9 @@ def execute_cli_typecheck(
         else:
             check(tool, py_files, _build_tool_cmd(binary, ["--outputjson", *py_files]), repo_root)
 
-    for index, config in enumerate(sorted(projects, key=lambda p: p.as_posix())):
+    for index, (config, _) in enumerate(
+        sorted(project_files.items(), key=lambda kv: kv[0].as_posix())
+    ):
         path = config.relative_to(repo_root).as_posix()
         if index >= _MAX_TS_PROJECTS:
             skip("typescript", [path], f"Project limit ({_MAX_TS_PROJECTS}) reached")

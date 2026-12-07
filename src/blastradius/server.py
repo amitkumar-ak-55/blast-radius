@@ -46,12 +46,14 @@ from blastradius.cache import (
     record_pre_edit_snapshot,
     save_cache,
 )
+from blastradius.config_io import read_contained_config_bytes
 from blastradius.coverage_map import merge_runtime_coverage_tests
 from blastradius.git_cochange import get_cochange_suggestions
 from blastradius.graph import BlastGraph, build_graph
 from blastradius.indexer import (
     MAX_FILE_BYTES,
     FileFacts,
+    SKIP_DIRS,
     iter_source_files,
     parse_file,
     posix_rel,
@@ -247,14 +249,45 @@ def _collect_current_hashes(repo_root: Path) -> tuple[dict[str, str], dict[str, 
 
 
 def _collect_config_hashes(repo_root: Path) -> dict[str, str]:
-    """Return deterministic SHA-256 hashes for repo-contained TS/JS config files."""
+    """Return deterministic SHA-256 hashes for repo-contained TS/JS config files
+    plus the ownership / root / TS config files that drive resolution.
+
+    Editing only one of these files (without touching source) must invalidate
+    and rebuild the graph, so they all participate in the freshness fingerprint.
+    """
     hashes: dict[str, str] = {}
-    for cfg_path in iter_ts_config_files(repo_root):
-        rel = posix_rel(cfg_path, repo_root)
+    repo_root = repo_root.resolve()
+
+    def _hash_file(p: Path) -> None:
+        data, reason = read_contained_config_bytes(repo_root, p)
+        if reason is not None or data is None:
+            return
         try:
-            hashes[rel] = _hash_indexable_file(cfg_path)
+            rel = p.relative_to(repo_root).as_posix()
+        except ValueError:
+            return
+        try:
+            hashes[rel] = _hash_indexable_file(p)
         except OSError as exc:
             print(f"[blastradius] warning: cannot hash {rel}: {exc}", file=sys.stderr)
+
+    for cfg_path in iter_ts_config_files(repo_root):
+        _hash_file(cfg_path)
+
+    # pyproject.toml drives pytest pythonpath (Python execution roots).
+    _hash_file(repo_root / "pyproject.toml")
+    # Dockerfile launch roots corroborate service ownership.
+    _hash_file(repo_root / "Dockerfile")
+    for sub in sorted(p for p in repo_root.iterdir() if p.is_dir() and p.name not in SKIP_DIRS):
+        _hash_file(sub / "Dockerfile")
+
+    # vite.config.* / next.config.* at repo root (copies inside the source tree
+    # are hashed via current_hashes; these catch repo-root and app-root copies).
+    for pattern in ("vite.config.", "next.config."):
+        for p in sorted(p for p in repo_root.iterdir() if p.is_file()):
+            if p.name.startswith(pattern):
+                _hash_file(p)
+
     return hashes
 
 
@@ -312,7 +345,7 @@ def ensure_graph_state(
         if not changed and not deleted:
             # Config-only change: facts are unchanged, so only re-resolve and rebuild.
             resolution = resolve_references(mem_facts, repo_root)
-            graph = build_graph(resolution, mem_facts)
+            graph = build_graph(resolution, mem_facts, repo_root=repo_root)
             _graph_cache[root_key] = (
                 graph,
                 mem_facts,
@@ -409,7 +442,7 @@ def ensure_graph_state(
         lkg_warnings.append("cache write failed; running with in-memory index")
 
     resolution = resolve_references(file_facts, repo_root)
-    graph = build_graph(resolution, file_facts)
+    graph = build_graph(resolution, file_facts, repo_root)
     warnings = _collect_warnings(file_facts) + lkg_warnings + list(graph.warnings)
     _graph_cache[root_key] = (
         graph,

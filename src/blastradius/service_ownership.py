@@ -1,0 +1,347 @@
+"""Service/app ownership provenance and HTTP routing decision logic.
+
+Pure, stateless model shared by HTTP graph edges, hidden-contract aggregation,
+and Next.js rewrite scoping.  No FileFacts fields are changed here, so the cache
+version is unaffected.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
+
+from urllib.parse import urlparse
+
+if TYPE_CHECKING:
+    from blastradius.indexer import ContractEndpoint, FileFacts, NextRewrite
+
+from blastradius.config_io import read_contained_config_bytes
+
+_PORT_RE = re.compile(r":(\d{2,5})(?=/|$)")
+
+
+def _pdir(path: str) -> str:
+    return str(PurePosixPath(path).parent)
+
+
+def _pjoin(*parts: str) -> str:
+    return str(PurePosixPath(*parts))
+
+
+@dataclass(frozen=True)
+class FrontendCall:
+    """An outbound HTTP call from a frontend/client file."""
+
+    path: str  # normalized request path
+    method: str  # HTTP method
+    frontend_root: str | None  # enclosing package.json/next.config.*/vite.config.* dir
+    evidence_service: str | None  # corroborated target service root, if any
+
+
+@dataclass(frozen=True)
+class OwnershipDecision:
+    """Outcome of matching a frontend call to backend endpoint ownership."""
+
+    status: str  # "owned" | "ambiguous" | "unmatched"
+    matched_endpoints: tuple[ContractEndpoint, ...] = ()
+    reason: str = ""
+    warning: str = ""
+
+
+class OwnershipIndex:
+    """Maps files to service roots and frontend roots to corroborated services."""
+
+    def __init__(self) -> None:
+        # repo-relative POSIX file -> service root (parent dir of an entrypoint
+        # that exposes server HTTP endpoints).
+        self.file_service: dict[str, str] = {}
+        # service roots discovered across the repo.
+        self.service_roots: frozenset[str] = frozenset()
+        # frontend root -> corroborated backend service root (legacy/summary).
+        self.frontend_service_hint: dict[str, str] = {}
+        # frontend root -> all (NextRewrite, service_id) corroborated pairs.
+        self.frontend_rewrites: dict[str, tuple[tuple[NextRewrite, str], ...]] = {}
+        # file -> frontend root (enclosing app config directory).
+        self.frontend_root_of_file: dict[str, str] = {}
+
+
+@dataclass(frozen=True)
+class _BackendService:
+    root: str
+    port: int | None = None
+
+
+def build_ownership_index(
+    file_facts: dict[str, FileFacts],
+    repo_root: Path | None,
+) -> OwnershipIndex:
+    """Build the ownership index from indexed file facts.
+
+    A backend *service* is a directory that exposes server HTTP endpoints
+    (FastAPI/APIRouter route declarations).  Its service root is the directory
+    containing the entrypoint file.  Frontend apps are directories enclosing a
+    ``package.json``/``next.config.*``/``vite.config.*``.
+    """
+    repo_root = repo_root.resolve() if repo_root is not None else None
+    index = OwnershipIndex()
+
+    # 1. Backend services: files exposing server HTTP endpoints or FastAPI() apps.
+    fastapi_files_by_dir: dict[str, list[str]] = {}
+    for file, facts in sorted(file_facts.items()):
+        if facts.language != "python":
+            continue
+        has_fastapi = any(
+            getattr(ri, "var_name", "") and getattr(ri, "kind", "fastapi") == "fastapi"
+            for ri in facts.router_inits
+        )
+        if has_fastapi:
+            fastapi_files_by_dir.setdefault(_pdir(file) or ".", []).append(file)
+    multi_app_dirs = {d for d, files in fastapi_files_by_dir.items() if len(files) >= 2}
+
+    for file, facts in sorted(file_facts.items()):
+        if facts.language != "python":
+            continue
+        server_eps = [
+            ep
+            for ep in facts.contract_endpoints
+            if ep.protocol == "http" and ep.role == "server"
+        ]
+        if server_eps:
+            parent_dir = _pdir(file) or "."
+            index.file_service[file] = file if parent_dir in multi_app_dirs else parent_dir
+    index.service_roots = frozenset(index.file_service.values())
+
+    service_ports: dict[str, int] = {}
+    if repo_root is not None:
+        for _file, sr in index.file_service.items():
+            sr_dir = _pdir(sr) if "/" in sr or sr.endswith(".py") else sr
+            dockerfile = repo_root / sr_dir / "Dockerfile"
+            if not dockerfile.is_file():
+                dockerfile = repo_root / "Dockerfile"
+            port = _dockerfile_launch_port(repo_root, dockerfile)
+            if port is not None:
+                service_ports.setdefault(sr, port)
+
+    config_files = _find_app_configs(repo_root) if repo_root is not None else []
+    for file in file_facts:
+        if file.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")):
+            frontend_root = _enclosing_config_dir(file, config_files, repo_root)
+            if frontend_root is not None:
+                index.frontend_root_of_file[file] = frontend_root
+
+    rewrites_acc: dict[str, list[tuple[NextRewrite, str]]] = {}
+    for file, facts in sorted(file_facts.items()):
+        if facts.language != "typescript":
+            continue
+        frontend_root = index.frontend_root_of_file.get(file)
+        if frontend_root is None:
+            continue
+        for rewrite in facts.next_rewrites:
+            hint = _rewrite_corroborated_service(rewrite, service_ports)
+            if hint is not None:
+                rewrites_acc.setdefault(frontend_root, []).append((rewrite, hint))
+                index.frontend_service_hint.setdefault(frontend_root, hint)
+    index.frontend_rewrites = {k: tuple(v) for k, v in rewrites_acc.items()}
+    return index
+
+
+def _dockerfile_launch_port(repo_root: Path, dockerfile: Path) -> int | None:
+    """Return the launch port advertised by a Dockerfile, if any."""
+    if not dockerfile.is_file():
+        return None
+    data_bytes, reason = read_contained_config_bytes(repo_root, dockerfile)
+    if reason is not None or data_bytes is None:
+        return None
+    try:
+        text = data_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+    port: int | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        upper = line.upper()
+        if upper.startswith("EXPOSE "):
+            token = line[len("EXPOSE "):].split()[0]
+            m = re.fullmatch(r"\d{2,5}", token)
+            if m:
+                port = int(m.group(0))
+        elif "UVICORN" in upper or "GUNICORN" in upper:
+            m = re.search(r"--port\s+(\d{2,5})", line)
+            if m:
+                port = int(m.group(1))
+    return port
+
+
+def _find_app_configs(repo_root: Path) -> list[Path]:
+    """Return app config files (package.json / next.config.* / vite.config.*)."""
+    names = {
+        "package.json",
+        "next.config.js", "next.config.mjs", "next.config.cjs", "next.config.ts",
+        "vite.config.js", "vite.config.mjs", "vite.config.cjs", "vite.config.ts",
+    }
+    found: list[Path] = []
+    root_resolved = repo_root.resolve()
+    for cur_dir, dirs, files in os.walk(root_resolved, followlinks=False):
+        dirs[:] = [d for d in sorted(dirs) if d not in _SKIP_DIRS]
+        for cfg in sorted(files):
+            if cfg in names:
+                found.append(Path(cur_dir) / cfg)
+    found.sort(key=lambda p: p.relative_to(root_resolved).as_posix())
+    return found
+
+
+_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git", ".hg", ".svn", ".venv", "venv", "env",
+    "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache",
+    ".ruff_cache", ".blastradius", "dist", "build",
+})
+
+
+def _enclosing_config_dir(
+    file: str, config_files: list[Path], repo_root: Path | None
+) -> str | None:
+    """Nearest config directory that is an ancestor of ``file``."""
+    if repo_root is None:
+        return None
+    file_path = (repo_root / file).resolve()
+    best: Path | None = None
+    best_depth = -1
+    for cfg in config_files:
+        cfg_dir = cfg.resolve().parent
+        try:
+            file_path.relative_to(cfg_dir)
+        except ValueError:
+            continue
+        depth = len(cfg_dir.parts)
+        if depth > best_depth:
+            best = cfg_dir
+            best_depth = depth
+    if best is None:
+        return None
+    try:
+        rel = best.relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        return None
+    return rel or "."
+
+
+def _rewrite_corroborated_service(
+    rewrite: NextRewrite, service_ports: dict[str, int]
+) -> str | None:
+    """Return the backend service corroborated by a rewrite destination port."""
+    destination = getattr(rewrite, "destination", "") or ""
+    m = _PORT_RE.search(destination)
+    if not m:
+        return None
+    port = int(m.group(1))
+    matches = [root for root, p in service_ports.items() if p == port]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _pattern_matches_path(pattern: str, request_path: str) -> bool:
+    """True if a Next.js rewrite source/destination path pattern matches ``request_path``."""
+    raw = pattern.strip()
+    if raw.startswith(("http://", "https://")):
+        raw = urlparse(raw).path or "/"
+    if not raw.startswith("/"):
+        return False
+    escaped = re.sub(
+        r":[A-Za-z0-9_]+\*|\*|:[A-Za-z0-9_]+|\{[^}]+\}|[.+^$()|[\]\\]",
+        lambda m: (
+            ".*"
+            if m.group(0).endswith("*")
+            else ("[^/]+" if m.group(0).startswith((":", "{")) else "\\" + m.group(0))
+        ),
+        raw,
+    )
+    return re.match(f"^{escaped}$", request_path) is not None
+
+
+def corroborated_service_for_request(
+    frontend_root: str | None,
+    request_path: str,
+    index: OwnershipIndex,
+) -> str | None:
+    """Return the corroborated backend service matching ``request_path``'s rewrite rule."""
+    if frontend_root is None:
+        return None
+    rules = index.frontend_rewrites.get(frontend_root, ())
+    matched_services = {
+        svc
+        for rewrite, svc in rules
+        if _pattern_matches_path(rewrite.source, request_path)
+        or _pattern_matches_path(rewrite.destination, request_path)
+    }
+    if len(matched_services) == 1:
+        return next(iter(matched_services))
+    return None
+
+
+def service_root_for(endpoint: ContractEndpoint, index: OwnershipIndex) -> str | None:
+    """Service root owning a backend endpoint, or ``None`` if unknown."""
+    return index.file_service.get(endpoint.file)
+
+
+def match_http_service_ownership(
+    frontend_call: FrontendCall,
+    candidate_backend_endpoints: tuple[ContractEndpoint, ...],
+    index: OwnershipIndex,
+) -> OwnershipDecision:
+    """Decide whether a frontend call is owned by exactly one backend service.
+
+    ``matched_endpoints`` is non-empty only when ``status == "owned"``.
+    """
+    candidates = tuple(
+        ep
+        for ep in candidate_backend_endpoints
+        if ep.protocol == "http" and ep.role == "server"
+    )
+    if not candidates:
+        return OwnershipDecision(
+            status="unmatched",
+            reason="no backend server endpoints for this route",
+        )
+
+    candidate_services = {
+        index.file_service.get(ep.file, ".") for ep in candidates
+    }
+
+    evidence = frontend_call.evidence_service
+    if evidence is not None:
+        if evidence in candidate_services:
+            matched = tuple(
+                ep for ep in candidates if index.file_service.get(ep.file, ".") == evidence
+            )
+            return OwnershipDecision(
+                "owned", matched, f"corroborated frontend evidence selects {evidence}"
+            )
+        return OwnershipDecision(
+            "unmatched",
+            reason=f"corroborated evidence selects {evidence}, not {sorted(candidate_services)}",
+        )
+    total_services = len(index.service_roots)
+    if total_services == 1 or len(candidate_services) == 1:
+        reason = (
+            "single backend service in repository"
+            if total_services == 1
+            else "only one candidate service for the route"
+        )
+        return OwnershipDecision("owned", candidates, reason)
+
+    return OwnershipDecision(
+        status="ambiguous",
+        warning=(
+            f"route {frontend_call.method} {frontend_call.path} is AMBIGUOUS: matches "
+            f"{len(candidate_services)} backend services ({sorted(candidate_services)}) "
+            "without corroborating ownership evidence; refusing to emit direct edges"
+        ),
+    )
+
+
