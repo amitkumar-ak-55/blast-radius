@@ -25,6 +25,29 @@ def _break_ids(cc: dict[str, Any]) -> set[tuple[str, int, str]]:
     }
 
 
+def _valid_report(cc: Any) -> bool:
+    statuses = ("compatible", "confirmed_break", "indeterminate")
+    if not isinstance(cc, dict) or cc.get("overall_status") not in statuses:
+        return False
+    for key in ("checked_scope_count", "unknown_scope_count"):
+        if type(cc.get(key)) is not int or cc[key] < 0:
+            return False
+    findings = cc.get("findings")
+    if not isinstance(findings, list) or not all(
+        isinstance(f, dict) and f.get("status") in statuses
+        and isinstance(f.get("file"), str) and isinstance(f.get("kind"), str)
+        and type(f.get("line")) is int for f in findings
+    ):
+        return False
+    unknown = sum(f["status"] == "indeterminate" for f in findings)
+    if cc["checked_scope_count"] != len(findings) - unknown or cc["unknown_scope_count"] < unknown:
+        return False
+    if any(f["status"] == "confirmed_break" for f in findings):
+        return cc["overall_status"] == "confirmed_break"
+    expected = "indeterminate" if cc["unknown_scope_count"] else "compatible"
+    return cc["overall_status"] == expected
+
+
 def _scope_counts(cc: dict[str, Any]) -> tuple[int, int]:
     return (int(cc.get("checked_scope_count", 0)), int(cc.get("unknown_scope_count", 0)))
 
@@ -61,6 +84,12 @@ def _eval_scenario(spec: ContractScenarioSpec) -> tuple[dict[str, Any], int, int
 
         cc_full = v_full.get("contract_checks", {})
         cc_comp = v_comp.get("contract_checks", {})
+
+        if not all(_valid_report(report) for report in (cc_full, cc_comp, cli_cc)):
+            return {
+                "id": spec.id, "passed": False, "overall_status": "invalid_report",
+                "compact_parity": False, "cli_parity": False,
+            }, 0, 0, len(spec.expected_breaks)
 
         full_b = _break_ids(cc_full)
         comp_b = _break_ids(cc_comp)

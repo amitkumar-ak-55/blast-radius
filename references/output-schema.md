@@ -111,6 +111,8 @@ Note: `edit_scope` and `migration_advisory` are included only when applicable (s
 
 Final token budgeting is strict: `max_tokens` is checked against the response after all server enrichment. Trimming removes optional arrays and risk factors first, then snippets, then site lists (folding their confirmed counts into `omitted_direct_sites`), then affected entries from the end. When even that cannot fit, the response collapses to a bounded minimum envelope containing `affected: []`, `change_type`, `mutation_kind`, `layer_2_modules: []`, `omitted_direct_sites`, `risk_level`, `risk_score`, `risk_status`, `total_affected`, `total_contracts`, and `truncated: true`. Budgets smaller than the minimum envelope still receive that envelope as a documented floor; for example, `max_tokens=150` always returns a valid bounded response.
 
+Compact blast responses retain nonempty safety categories under truncation. When details exceed the requested budget, `omitted_by_category` maps each summarized category to its exact omitted count. The minimum envelope retains the total affected, empty site map, truncation and omission counts, and the core recovery hint when applicable. A request smaller than that envelope receives the envelope.
+
 On validation or analysis failure, `error` is set and risk is explicitly unavailable: `"risk_status": "unavailable"`, `"risk_level": null`, and `"risk_score": null`. A failed query is never reported as `"risk_level": "low"` with `"risk_score": 0`.
 
 ### `contracts[].kind` values

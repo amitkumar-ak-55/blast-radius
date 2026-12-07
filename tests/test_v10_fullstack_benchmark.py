@@ -169,7 +169,7 @@ def test_fullstack_post_edit_verify_impact_diff_containment(tmp_path: Path) -> N
 
 def test_committed_fullstack_and_git_replay_benchmarks() -> None:
     """Validate committed fullstack and git-replay benchmark artifacts."""
-    assert __version__ == "1.2.0"
+    assert __version__ == "1.3.0"
     tasks = json.loads((BENCHMARKS_DIR / "tasks" / "tasks_fullstack.json").read_text("utf-8"))
     fs_eval = json.loads((BENCHMARKS_DIR / "results" / "fullstack_eval.json").read_text("utf-8"))
     git_eval = json.loads((BENCHMARKS_DIR / "results" / "git_replay_eval.json").read_text("utf-8"))

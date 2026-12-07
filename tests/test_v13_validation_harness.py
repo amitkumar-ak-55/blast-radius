@@ -200,9 +200,11 @@ def test_telemetry_empty_pairs_arm_mismatch_duplicates_and_live_plan() -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     plan = _build_live_pilot_plan(manifest)
     by_task = {t["task_id"]: t["provenance"] for t in plan["telemetry_templates"]}
-    assert by_task["task4_cross_layer_prefix"]["repo_commit"] == "offline_deterministic_fixture"
-    assert (
-        by_task["task5_signature_counterexample"]["repo_commit"]
-        == "offline_deterministic_fixture"
-    )
+    from blastradius import __version__
+
+    for task in ("task4_cross_layer_prefix", "task5_signature_counterexample"):
+        assert by_task[task]["repo_commit"] == "unavailable"
+        assert by_task[task]["fixture_source"] == "offline_deterministic_fixture"
+        assert by_task[task]["blastradius_version"] == __version__
+    assert by_task["task2_jsx_rename"]["blastradius_version"] == "1.2.0"
     assert by_task["task2_jsx_rename"]["repo_commit"] == manifest["watch_fortress_commit"]

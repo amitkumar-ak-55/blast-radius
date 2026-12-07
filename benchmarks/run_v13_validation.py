@@ -55,6 +55,7 @@ def _in_memory_direct_route_sites(
 ) -> tuple[set[tuple[str, int]], set[tuple[str, str]]]:
     """Run pure in-memory index -> resolve -> graph -> blast without touching .blastradius/."""
     from blastradius.blast import compute_blast_radius
+    from blastradius.mounted_routes import mounted_server_endpoints
     from blastradius.graph import build_graph
     from blastradius.indexer import index_repo
     from blastradius.resolver import resolve_references
@@ -76,14 +77,10 @@ def _in_memory_direct_route_sites(
                 norm_f = f"{prefix_dir}/{sf}" if prefix_dir else sf
                 sites_out.add((norm_f, int(site.get("line", entry.get("line", 0)))))
 
-    mounted_routes: set[tuple[str, str]] = set()
-    for f in facts.values():
-        for ep in f.contract_endpoints:
-            if ep.role != "server":
-                continue
-            resolved = res.resolved_routes.get((ep.file, ep.line, ep.symbol))
-            for mep in resolved if resolved else (ep,):
-                mounted_routes.add((mep.method.upper(), mep.path))
+    mounted_routes = {
+        (ep.method.upper(), ep.path)
+        for ep in mounted_server_endpoints(facts.values(), res.resolved_routes)
+    }
     return sites_out, mounted_routes
 
 
@@ -122,7 +119,10 @@ def _run_watch_fortress_readonly(wf_root: Path, expected_commit: str) -> dict[st
 
     cache_exists = (wf_root / ".blastradius").exists()
     sites_exact = mono_sites == back_sites == ast_oracle and len(mono_sites) == 28
-    passed = sites_exact and assets_prefix_mounted and ts_strict_ok and not cache_exists
+    passed = (
+        sites_exact and assets_get_mounted and actual_commit == expected_commit
+        and ts_strict_ok and not cache_exists
+    )
     return {
         "monorepo_root_direct_route_sites": len(mono_sites),
         "backend_root_direct_route_sites": len(back_sites),
@@ -178,6 +178,8 @@ def _build_live_pilot_plan(manifest: dict[str, Any]) -> dict[str, Any]:
         VerificationRecord,
     )
 
+    from blastradius import __version__
+
     contrasts = [
         ("task4_cross_layer_prefix", "plain", "v13_compact"),
         ("task5_signature_counterexample", "plain", "v13_compact"),
@@ -190,7 +192,7 @@ def _build_live_pilot_plan(manifest: dict[str, Any]) -> dict[str, Any]:
         repo_commit = (
             str(manifest["watch_fortress_commit"])
             if repo_name == "Watch-Fortress"
-            else str(repo_name or "offline_fixture")
+            else "unavailable"
         )
         templates.append(
             TrialTelemetry(
@@ -198,9 +200,13 @@ def _build_live_pilot_plan(manifest: dict[str, Any]) -> dict[str, Any]:
                 pair_index=0,
                 provenance=RunProvenance(
                     repo_commit=repo_commit,
+                    fixture_source=repo_name,
                     execution_root=str(t_cfg.get("execution_root", ".")),
                     app_root=str(t_cfg.get("app_root", ".")),
-                    blastradius_version=str(manifest["baseline_blastradius_version"]),
+                    blastradius_version=(
+                        __version__ if arm_b == "v13_compact"
+                        else str(manifest["baseline_blastradius_version"])
+                    ),
                     arm=arm_b,
                     mcp_profile=str(manifest["arms"][arm_b]["mcp_profile"]),
                     output_profile=str(manifest["arms"][arm_b]["output_profile"]),

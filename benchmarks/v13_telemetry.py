@@ -27,6 +27,7 @@ class RunProvenance:
     mcp_profile: str
     output_profile: str
     cache_state: CacheState
+    fixture_source: str = "unavailable"
 
 
 @dataclass(frozen=True)
