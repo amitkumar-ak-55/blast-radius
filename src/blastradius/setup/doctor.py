@@ -22,6 +22,7 @@ from blastradius.setup.manifest import (
 from blastradius.setup.resources import missing_resources, resource_report
 from blastradius.setup.runtime import (
     HandshakeResult,
+    expected_tools_for_profile,
     launcher_command,
     read_runtime,
     run_stdio_handshake,
@@ -65,7 +66,10 @@ def _launcher_report(repo_root: Path, launcher: str) -> dict[str, Any]:
     )
     handshake = HandshakeResult(ok=False, error="launcher is not installed")
     if executable_ok and executable is not None:
-        handshake = run_stdio_handshake((str(executable),), repo_root, timeout=10.0)
+        expected = expected_tools_for_profile(str((runtime or {}).get("profile", "full")))
+        handshake = run_stdio_handshake(
+            (str(executable),), repo_root, timeout=10.0, expected_tools=expected
+        )
     elif exists:
         handshake = HandshakeResult(ok=False, error="launcher is not executable")
     return {

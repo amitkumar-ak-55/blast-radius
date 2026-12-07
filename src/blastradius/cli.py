@@ -6,15 +6,21 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from blastradius import __version__
 
 
-def _serve() -> int:
+def _serve(
+    profile: Literal["full", "core"] | None = None,
+    output_profile: Literal["full", "compact"] | None = None,
+) -> int:
     from blastradius.server import main as server_main
 
-    server_main()
+    if profile is None and output_profile is None:
+        server_main()
+    else:
+        server_main(profile=profile, output_profile=output_profile)
     return 0
 
 
@@ -44,7 +50,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--absolute-path", dest="top_absolute_path", action="store_true")
     subparsers = parser.add_subparsers(dest="command")
 
-    subparsers.add_parser("serve", help="Run the silent MCP stdio server.")
+    p_serve = subparsers.add_parser("serve", help="Run the silent MCP stdio server.")
+    p_serve.add_argument("--profile", choices=("full", "core"), default=None)
+    p_serve.add_argument("--output-profile", choices=("full", "compact"), default=None)
 
     p_init = subparsers.add_parser("init", help="Configure repo-local agent clients.")
     p_init.add_argument("--client", action="append", default=None, metavar="NAME")
@@ -53,10 +61,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--dry-run", action="store_true")
     p_init.add_argument("--absolute-path", action="store_true")
     p_init.add_argument("--json", action="store_true")
+    p_init.add_argument("--profile", choices=("full", "core"), default="full")
+    p_init.add_argument("--output-profile", choices=("full", "compact"), default="full")
 
     p_doc = subparsers.add_parser("doctor", help="Validate resources, configs, launcher, and MCP.")
     p_doc.add_argument("--repo", default=None)
     p_doc.add_argument("--json", action="store_true")
+    p_doc.add_argument("--profile", choices=("full", "core"), default=None)
+    p_doc.add_argument("--output-profile", choices=("full", "compact"), default=None)
 
     p_un = subparsers.add_parser("uninstall", help="Remove only manifest-owned files.")
     p_un.add_argument("--repo", default=None)
@@ -101,7 +113,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     repo_arg, clients, yes, dry_run, json_output, absolute = _resolve(args)
     if args.command == "serve":
-        return _serve()
+        return _serve(
+            profile=getattr(args, "profile", None),
+            output_profile=getattr(args, "output_profile", None),
+        )
     if args.command is None and not (_is_tty(sys.stdin) and _is_tty(sys.stdout)):
         return _serve()
 
@@ -170,6 +185,8 @@ def main(argv: list[str] | None = None) -> int:
                 json_output=json_output,
                 absolute_path=absolute,
                 detection=detect_clients(repo_root),
+                profile=str(getattr(args, "profile", "full") or "full"),
+                output_profile=str(getattr(args, "output_profile", "full") or "full"),
             )
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)

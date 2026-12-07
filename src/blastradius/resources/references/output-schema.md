@@ -285,3 +285,18 @@ Results are sorted by confidence (`direct` -> `via-import` -> `name-match-only`)
 1. `direct` — confirmed through static import, local type binding, FastAPI DI, JSX prop, Server Action binding, or HTTP/RPC contract
 2. `via-import` — reachable transitively through downstream calls, inheritance, barrel re-exports, or test mocks
 3. `name-match-only` — shares the symbol name or dotted string path without static confirmation
+
+## Tool & Output Profiles
+
+### Tool profiles (`--profile full|core`)
+
+- `full` (default): Registers all 5 tools (`get_blast_radius`, `get_symbol_context`, `verify_edit_impact`, `trace_error`, `get_architecture_view`).
+- `core`: Registers only `get_blast_radius` and `verify_edit_impact`. When `get_blast_radius` truncates under `core`, it adds `recovery_hint` advising per-file / narrower line-range re-queries (and `layer_2_modules` inspection) instead of falling back to `get_symbol_context`.
+
+### Output profiles (`--output-profile full|compact`)
+
+- `full` (default): Emits the full nested schema shown above (`affected`, `callers`, `typecheck_skipped_scope`, etc.).
+- `compact`: Returns compact JSON (`structured_output=False` when supported by the MCP SDK) with exact file-grouped entries:
+  - `get_blast_radius`: `sites_by_file` (`{file: [{"conf", "kind", "line", "start"?, "end"?, "symbol"?, "anchor_unique"?, "anchor_omitted_reason"?}]}`), `col_encoding: "utf8_bytes"` when `start`/`end` UTF-8 byte offsets are present, optional `groups` (`template`, `occurrences_by_file`, `equivalence: "same_observed_shape"`), `exceptions` (starred/irregular sites), `windows_by_file` (adaptive merged line blocks), `windows_omitted`, plus safety fields (`test_files`, `blind_spots`, `boundary_violations`, `stale_files`, `warnings`, `layer_2_modules`). `anchor_unique: false` marks any site whose line is not unique in its file (`anchor_omitted_reason` explains why).
+  - `get_symbol_context`: `callers_by_file`, `definitions` (empty/false fields and `docstring` omitted), `symbol`, `total_callers`, optional `ambiguous`, `truncated`, `warnings`.
+  - `verify_edit_impact`: `baseline_status`, `typecheck_status`, `skipped_by_reason` (grouped skip reasons -> sorted unique paths), plus non-empty verification metrics and diagnostics.

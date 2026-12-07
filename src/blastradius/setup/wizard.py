@@ -186,6 +186,8 @@ def run_install(
     json_output: bool,
     absolute_path: bool = False,
     detection: list[str] | None = None,
+    profile: str = "full",
+    output_profile: str = "full",
 ) -> int:
     """Plan and optionally apply one consent-gated onboarding transaction."""
     detected = detection if detection is not None else detect_clients(repo_root)
@@ -195,6 +197,8 @@ def run_install(
         selected,
         package_version=__version__,
         absolute_path=absolute_path,
+        profile=profile,
+        output_profile=output_profile,
     )
     payload = plan_payload(plan)
     if dry_run:
@@ -278,6 +282,8 @@ def run_wizard(
     dry_run: bool = False,
     absolute_path: bool = False,
     raw_repo: str | None = None,
+    profile: str = "full",
+    output_profile: str = "full",
 ) -> int:
     """Run the bare-command interactive onboarding wizard."""
     refuse_home(repo_root, raw_repo)
@@ -293,6 +299,8 @@ def run_wizard(
         selected,
         package_version=__version__,
         absolute_path=absolute_path,
+        profile=profile,
+        output_profile=output_profile,
     )
     if json_output:
         print(json.dumps(plan_payload(plan), indent=2, sort_keys=True))

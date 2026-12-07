@@ -83,6 +83,8 @@ def _minimum_envelope(payload: dict[str, Any]) -> dict[str, Any]:
     }
     if "error" in payload:
         envelope["error"] = payload["error"]
+    if "recovery_hint" in payload:
+        envelope["recovery_hint"] = payload["recovery_hint"]
     return envelope
 
 

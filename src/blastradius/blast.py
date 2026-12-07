@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import math
+import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -304,6 +306,128 @@ def _collect_lexical_rename_hits(
                     )
 
 
+def _py_occurrence_spans(
+    raw_bytes: bytes, target_names: set[str]
+) -> tuple[dict[int, list[tuple[int, int]]], dict[int, list[tuple[int, int]]]]:
+    """Return per-line UTF-8 byte spans for matching calls and refs in Python source."""
+    calls_by_line: dict[int, list[tuple[int, int]]] = {}
+    refs_by_line: dict[int, list[tuple[int, int]]] = {}
+    if not target_names:
+        return calls_by_line, refs_by_line
+    try:
+        text = raw_bytes.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+        tree = ast.parse(text)
+    except (UnicodeDecodeError, SyntaxError):
+        return calls_by_line, refs_by_line
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            name = (
+                fn.id
+                if isinstance(fn, ast.Name)
+                else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            )
+            if name in target_names and node.end_col_offset is not None:
+                calls_by_line.setdefault(node.lineno, []).append(
+                    (node.col_offset, node.end_col_offset)
+                )
+        elif isinstance(node, ast.Name) and node.id in target_names and node.end_col_offset:
+            refs_by_line.setdefault(node.lineno, []).append(
+                (node.col_offset, node.end_col_offset)
+            )
+    return calls_by_line, refs_by_line
+
+
+def _bytes_occurrence_spans(
+    line_bytes: bytes, target_names: set[str]
+) -> list[tuple[int, int]]:
+    """Return UTF-8 byte spans for matching call/symbol occurrences in one line."""
+    if not target_names or not line_bytes:
+        return []
+    alts = b"|".join(
+        re.escape(n).encode("utf-8") for n in sorted(target_names, key=len, reverse=True)
+    )
+    pattern = re.compile(rb"\b(?:" + alts + rb")\b(?:\s*\([^()\r\n]*\))?")
+    return [(m.start(), m.end()) for m in pattern.finditer(line_bytes)]
+
+
+def _enrich_occurrence_spans(
+    affected_objs: list[Any],
+    source_definitions: list[dict[str, Any]],
+    repo_root: Path | None,
+) -> None:
+    """Attach exact UTF-8 byte (start_col, end_col) spans and preserve same-line calls."""
+    if repo_root is None:
+        return
+    target_names = {
+        str(d["name"]) for d in source_definitions if isinstance(d.get("name"), str) and d["name"]
+    }
+    if not target_names:
+        return
+    root_resolved = repo_root.resolve()
+    raw_cache: dict[str, bytes | None] = {}
+    py_cache: dict[
+        str, tuple[dict[int, list[tuple[int, int]]], dict[int, list[tuple[int, int]]]]
+    ] = {}
+    lines_cache: dict[str, list[bytes]] = {}
+
+    def _get_raw(rel: str) -> bytes | None:
+        if rel not in raw_cache:
+            try:
+                cand = (repo_root / rel).resolve()
+                if not cand.is_relative_to(root_resolved) or not cand.is_file():
+                    raw_cache[rel] = None
+                else:
+                    raw_cache[rel] = cand.read_bytes()
+            except OSError:
+                raw_cache[rel] = None
+        return raw_cache[rel]
+
+    for entry in affected_objs:
+        sites = getattr(entry, "sites", None)
+        if not sites:
+            continue
+        expanded: list[CallSiteRecord] = []
+        for site in sites:
+            if site.start_col is not None and site.end_col is not None:
+                expanded.append(site)
+                continue
+            raw = _get_raw(site.file)
+            if raw is None:
+                expanded.append(site)
+                continue
+            spans: list[tuple[int, int]] = []
+            if site.file.endswith(".py"):
+                if site.file not in py_cache:
+                    py_cache[site.file] = _py_occurrence_spans(raw, target_names)
+                calls_map, refs_map = py_cache[site.file]
+                spans = sorted(set(calls_map.get(site.line, [])))
+                if not spans and site.edge_type != "call":
+                    spans = sorted(set(refs_map.get(site.line, [])))
+            if not spans:
+                if site.file not in lines_cache:
+                    lines_cache[site.file] = raw.splitlines()
+                file_lines = lines_cache[site.file]
+                if 1 <= site.line <= len(file_lines):
+                    spans = _bytes_occurrence_spans(file_lines[site.line - 1], target_names)
+            if spans:
+                for s_col, e_col in spans:
+                    expanded.append(
+                        CallSiteRecord(
+                            confidence=site.confidence,
+                            depth=site.depth,
+                            edge_type=site.edge_type,
+                            file=site.file,
+                            line=site.line,
+                            start_col=s_col,
+                            end_col=e_col,
+                        )
+                    )
+            else:
+                expanded.append(site)
+        entry.sites = merge_call_sites(expanded)
+
+
 def _compute_blast_radius_full(
     file_path: str,
     modified_lines: int | list[int] | str,
@@ -394,6 +518,7 @@ def _compute_blast_radius_full(
         _collect_lexical_rename_hits(graph, posix_file, source_defs, merged)
 
     affected_objs = list(merged.values())
+    _enrich_occurrence_spans(affected_objs, source_definitions, repo_root)
     affected_objs.sort(
         key=lambda a: (
             CONFIDENCE_ORDER.get(a.confidence, 99),
