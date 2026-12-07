@@ -116,6 +116,14 @@ def load_or_build_coverage_map(
     """
     cache_path = repo_root / ".blastradius" / _COV_MAP_CACHE_FILE
     artifacts = _discover_coverage_artifacts(repo_root)
+    if not artifacts:
+        if cache_path.is_file():
+            try:
+                cache_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {}
+
     cached = _load_cached_cov_map(cache_path)
 
     known_test_files = {f for f in file_facts if is_test_file(f)}

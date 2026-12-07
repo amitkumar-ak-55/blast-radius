@@ -262,6 +262,8 @@ def build_install_plan(
     *,
     package_version: str,
     absolute_path: bool = False,
+    profile: str = "full",
+    output_profile: str = "full",
 ) -> InstallPlan:
     """Build the complete onboarding transaction without writing anything."""
     unknown = sorted(set(clients).difference(ADAPTER_NAMES))
@@ -274,7 +276,14 @@ def build_install_plan(
     if not selected:
         raise ValueError("at least one client must be selected")
     launcher = launcher_command(repo_root)
-    changes: list[FileChange] = list(runtime_changes(repo_root, package_version))
+    changes: list[FileChange] = list(
+        runtime_changes(
+            repo_root,
+            package_version,
+            profile=profile,
+            output_profile=output_profile,
+        )
+    )
     warnings: list[str] = []
     changes.append(
         make_change(

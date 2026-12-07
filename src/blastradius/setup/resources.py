@@ -16,9 +16,10 @@ SKILL_FILES: Final[tuple[str, ...]] = (SKILL_FILE, *REFERENCE_FILES)
 MARKER_START: Final = "<!-- blastradius:start -->"
 MARKER_END: Final = "<!-- blastradius:end -->"
 ROUTING_RULE: Final = (
-    f"{MARKER_START} Check BlastRadius once before changing a signature, prop, schema, "
-    "route, dependency binding, export, or shared behavior. Skip literal-only styling and "
-    f"copy edits. If unavailable, continue with search and tests. {MARKER_END}"
+    f"{MARKER_START} Use BlastRadius when a change crosses a route, schema, service, or "
+    "import boundary, or when one focused search leaves callers unclear. For an obvious edit, "
+    "use native search and batch editing. Verify with BlastRadius when a contract, edit "
+    f"scope, or checker scope remains unresolved. {MARKER_END}"
 )
 
 

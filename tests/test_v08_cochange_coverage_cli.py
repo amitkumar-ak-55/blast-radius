@@ -364,7 +364,7 @@ def test_cli_init_idempotency_and_doctor(
     claude_md = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8")
     assert "# Team Rules" in claude_md
     assert claude_md.count("<!-- blastradius:start -->") == 1
-    assert "Check BlastRadius once before changing a signature" in claude_md
+    assert "Use BlastRadius when a change crosses a route" in claude_md
 
     # Second run is a no-op
     rc2 = cli.main(

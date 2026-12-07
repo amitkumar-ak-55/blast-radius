@@ -22,20 +22,28 @@ class CallSiteRecord:
     edge_type: str
     file: str
     line: int
+    start_col: int | None = None
+    end_col: int | None = None
 
 
-def site_sort_key(site: CallSiteRecord) -> tuple[int, str, int, str, int]:
-    """Sort sites by confidence, file, line, edge type, then depth."""
+def site_sort_key(
+    site: CallSiteRecord,
+) -> tuple[int, str, int, int, int, str, int]:
+    """Sort sites by confidence, file, line, start_col, end_col, edge type, then depth."""
     return (
         _CONFIDENCE_ORDER.get(site.confidence, 99),
         site.file,
         site.line,
+        site.start_col if site.start_col is not None else -1,
+        site.end_col if site.end_col is not None else -1,
         site.edge_type,
         site.depth,
     )
 
 
-def site_to_dict(site: CallSiteRecord, entry_file: str) -> dict[str, Any]:
+def site_to_dict(
+    site: CallSiteRecord, entry_file: str, *, include_cols: bool = False
+) -> dict[str, Any]:
     """Serialize a site compactly, omitting the file when it matches the entry."""
     item: dict[str, Any] = {
         "confidence": site.confidence,
@@ -43,17 +51,21 @@ def site_to_dict(site: CallSiteRecord, entry_file: str) -> dict[str, Any]:
         "edge_type": site.edge_type,
         "line": site.line,
     }
+    if include_cols and site.start_col is not None:
+        item["start_col"] = site.start_col
+    if include_cols and site.end_col is not None:
+        item["end_col"] = site.end_col
     if site.file != entry_file:
         item["file"] = site.file
     return item
 
 
 def merge_call_sites(*groups: Iterable[CallSiteRecord]) -> list[CallSiteRecord]:
-    """Merge site groups, keeping the best record per (file, line)."""
-    best: dict[tuple[str, int], CallSiteRecord] = {}
+    """Merge site groups, keeping the best record per occurrence."""
+    best: dict[tuple[str, int, int | None, int | None, str], CallSiteRecord] = {}
     for group in groups:
         for site in group:
-            key = (site.file, site.line)
+            key = (site.file, site.line, site.start_col, site.end_col, site.edge_type)
             previous = best.get(key)
             if previous is None or site_sort_key(site) < site_sort_key(previous):
                 best[key] = site
