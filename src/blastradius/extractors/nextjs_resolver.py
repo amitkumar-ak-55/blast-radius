@@ -16,6 +16,7 @@ from blastradius.extractors.nextjs_helpers import (
     _resolve_const_value,
 )
 from blastradius.extractors.nextjs_server_actions import resolve_server_actions
+from blastradius.http_wrapper_trace import trace_http_wrapper_calls
 from blastradius.indexer import ContractEndpoint, FileFacts, module_path_for_file
 from blastradius.service_ownership import (
     _enclosing_config_dir,
@@ -358,6 +359,30 @@ def resolve_nextjs_react(
                             line=ep.line,
                         )
                     )
+
+    # 4b. Bounded adapter -> transport -> fetch HTTP wrapper tracing
+    for traced in trace_http_wrapper_calls(
+        file_facts, resolve_ts_file, repo_root=repo_root_resolved
+    ):
+        if traced.status != "resolved" or not traced.path.startswith("/"):
+            continue
+        f_root = frontend_root_of_file.get(traced.file)
+        w_rewrites: list[NextRewrite] = (
+            list(rewrites_by_frontend.get(f_root, ())) if f_root is not None else []
+        )
+        candidates = [traced.path, *_apply_rewrites(traced.path, w_rewrites)]
+        for cand_path in dict.fromkeys(candidates):
+            extra_client_endpoints.append(
+                ContractEndpoint(
+                    protocol="http",
+                    role="client",
+                    method=traced.method,
+                    path=cand_path,
+                    symbol=traced.symbol,
+                    file=traced.file,
+                    line=traced.line,
+                )
+            )
 
     # 5. jest.mock / vi.mock targets -> call edges tagged is_mock=True
     for posix_file, facts in sorted(file_facts.items()):

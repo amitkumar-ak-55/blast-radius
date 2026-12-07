@@ -300,3 +300,10 @@ Results are sorted by confidence (`direct` -> `via-import` -> `name-match-only`)
   - `get_blast_radius`: `sites_by_file` (`{file: [{"conf", "kind", "line", "start"?, "end"?, "symbol"?, "anchor_unique"?, "anchor_omitted_reason"?}]}`), `col_encoding: "utf8_bytes"` when `start`/`end` UTF-8 byte offsets are present, optional `groups` (`template`, `occurrences_by_file`, `equivalence: "same_observed_shape"`), `exceptions` (starred/irregular sites), `windows_by_file` (adaptive merged line blocks), `windows_omitted`, plus safety fields (`test_files`, `blind_spots`, `boundary_violations`, `stale_files`, `warnings`, `layer_2_modules`). `anchor_unique: false` marks any site whose line is not unique in its file (`anchor_omitted_reason` explains why).
   - `get_symbol_context`: `callers_by_file`, `definitions` (empty/false fields and `docstring` omitted), `symbol`, `total_callers`, optional `ambiguous`, `truncated`, `warnings`.
   - `verify_edit_impact`: `baseline_status`, `typecheck_status`, `skipped_by_reason` (grouped skip reasons -> sorted unique paths), plus non-empty verification metrics and diagnostics.
+
+### Contract counterexamples (`contract_checks`, `verify_edit_impact` & `blastradius check`)
+
+- `overall_status`: `"confirmed_break" | "indeterminate" | "compatible"` (`confirmed_break` if any finding broke; `indeterminate` if any scope/binding is unknown with zero breaks; `compatible` otherwise).
+- `checked_scope_count` (`int`): Number of findings evaluated with statically clear bindings/ownership.
+- `unknown_scope_count` (`int`): Number of abstained (`"indeterminate"`) findings or unresolved scopes.
+- `findings` (`list[dict]`): Deterministic list of `{evidence, file, kind, line, reason, status}`, where `kind` includes `"http_contract"`, `"python_signature"`, `"jsx_props"`, and `"unused_prop_observation"` (for untyped `.jsx` props no longer read in the component body, never emitted as `"confirmed_break"`).

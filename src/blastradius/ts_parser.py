@@ -28,6 +28,12 @@ _TSX_LANGUAGE = tree_sitter.Language(tree_sitter_typescript.language_tsx())
 _TS_PARSER = tree_sitter.Parser(_TS_LANGUAGE)
 _TSX_PARSER = tree_sitter.Parser(_TSX_LANGUAGE)
 
+
+def parse_ts_tree(filepath: str, src_bytes: bytes) -> tree_sitter.Tree:
+    """Parse TS/TSX/JS/JSX source bytes with the appropriate tree-sitter grammar."""
+    parser = _TSX_PARSER if filepath.endswith((".tsx", ".jsx")) else _TS_PARSER
+    return parser.parse(src_bytes)
+
 _TS_BUILTIN_TYPES: frozenset[str] = frozenset({
     "any",
     "bigint",
