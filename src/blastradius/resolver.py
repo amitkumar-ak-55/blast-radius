@@ -16,6 +16,12 @@ from blastradius.extractors.fastapi_resolver import resolve_fastapi_pydantic
 from blastradius.extractors.nextjs_resolver import BoundaryViolation, resolve_nextjs_react
 from blastradius.extractors.structured_types_inheritance import resolve_structured_inheritance
 from blastradius.identity import DeclarationIndex
+from blastradius.python_roots import (
+    PythonExecutionContext,
+    _resolve_module_in_context,
+    build_contexts,
+    context_for_file,
+)
 from blastradius.indexer import TS_EXTENSIONS, language_for_file, module_path_for_file
 
 _BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins))
@@ -329,11 +335,13 @@ _TS_SKIP_DIRS: frozenset[str] = frozenset({
     ".next",
     ".blastradius",
 })
-_TS_CONFIG_NAMES: tuple[str, ...] = ("tsconfig.json", "jsconfig.json")
-
-
 def iter_ts_config_files(repo_root: Path) -> list[Path]:
-    """Return repo-contained tsconfig/jsconfig files in deterministic order."""
+    """Return repo-contained tsconfig/jsconfig files in deterministic order.
+
+    Includes root-level ``tsconfig.json``/``jsconfig.json`` as well as leaf
+    configs such as ``tsconfig.app.json``, ``tsconfig.node.json``,
+    ``jsconfig.app.json``, etc.
+    """
     root_resolved = repo_root.resolve()
     found: list[Path] = []
     for cur_dir, dirs, files in os.walk(root_resolved, followlinks=False):
@@ -342,8 +350,14 @@ def iter_ts_config_files(repo_root: Path) -> list[Path]:
             for d in sorted(dirs)
             if d not in _TS_SKIP_DIRS and not d.endswith(".egg-info")
         ]
-        for cfg_name in _TS_CONFIG_NAMES:
-            if cfg_name not in files:
+        for cfg_name in sorted(files):
+            is_ts_config = (
+                cfg_name == "tsconfig.json"
+                or (cfg_name.startswith("tsconfig.") and cfg_name.endswith(".json"))
+                or cfg_name == "jsconfig.json"
+                or (cfg_name.startswith("jsconfig.") and cfg_name.endswith(".json"))
+            )
+            if not is_ts_config:
                 continue
             cfg_path = Path(cur_dir) / cfg_name
             try:
@@ -521,11 +535,6 @@ def _resolve_ts_file_imports(
     mod_prefix = module_path_for_file(posix_file)
     exp_map = ts_exports.setdefault(posix_file, {})
 
-    # Resolve `export default Identifier;` when identifier was imported.
-    if facts.default_export and "default" not in exp_map:
-        if facts.default_export in file_map:
-            exp_map["default"] = file_map[facts.default_export]
-
     # Resolve barrel re-exports (`export { x } from ...`, `export * from ...`).
     for reexp in facts.reexports:
         target_file = _resolve_ts_module_file(
@@ -576,11 +585,37 @@ def _resolve_ts_file_imports(
         for imported_name, alias in imp.names:
             local_name = alias or imported_name
             if local_name in file_map:
-                continue
+                # A default import may have bound provisionally to the target
+                # module itself while its default export was unresolved.
+                # Upgrade provisional barrel bindings once target resolves to a
+                # concrete declaration across arbitrarily deep default-export chains.
+                existing_entry = file_map[local_name]
+                new_default = target_exps.get("default")
+                is_provisional = (
+                    existing_entry[0] == module_path_for_file(existing_entry[1])
+                )
+                is_new_concrete = (
+                    new_default is not None
+                    and new_default[0] != module_path_for_file(new_default[1])
+                )
+                if not (
+                    imported_name == "default"
+                    and is_provisional
+                    and is_new_concrete
+                    and new_default != existing_entry
+                ):
+                    continue
             if imported_name == "*" and alias:
                 file_map[alias] = (target_mod, target_file)
                 continue
             resolved_entry = target_exps.get(imported_name)
+            if (
+                imported_name == "default"
+                and resolved_entry is not None
+                and resolved_entry[0] == module_path_for_file(resolved_entry[1])
+            ):
+                # Do not chase a provisional barrel hop until it resolves concretely.
+                resolved_entry = None
             if resolved_entry is None and imported_name != "default":
                 resolved_entry = _pick_qualified_entry(
                     qualified_index.get(f"{target_mod}.{imported_name}", []),
@@ -592,6 +627,20 @@ def _resolve_ts_file_imports(
             if resolved_entry is not None:
                 file_map[local_name] = resolved_entry
 
+    # Resolve `export default Identifier;` when identifier was imported.
+    # Runs after the import loop so ``file_map`` is populated; when a barrel
+    # re-exports an imported default, its ``default`` export becomes concrete
+    # and the work queue requeues dependent importers to swap any provisional
+    # module binding for the concrete declaration.
+    if facts.default_export and facts.default_export in file_map:
+        candidate_default = file_map[facts.default_export]
+        existing_default = exp_map.get("default")
+        if existing_default is None or (
+            existing_default[0] == module_path_for_file(existing_default[1])
+            and candidate_default != existing_default
+        ):
+            exp_map["default"] = candidate_default
+
 
 def _resolve_python_file_imports(
     posix_file: str,
@@ -602,6 +651,7 @@ def _resolve_python_file_imports(
     module_index: dict[str, str],
     qualified_index: dict[str, list[tuple[str, str]]],
     has_src_pkg: bool,
+    contexts: dict[str, PythonExecutionContext] | None = None,
 ) -> None:
     """Resolve imports and package re-exports for one Python file in place."""
     file_map = import_map[posix_file]
@@ -615,6 +665,11 @@ def _resolve_python_file_imports(
         )
         else mod_prefix
     )
+    context = context_for_file(posix_file, contexts or {})
+
+    def _module_file(mod_name: str) -> str | None:
+        """Resolve a module via context-scoped roots, then the global index."""
+        return _resolve_module_in_context(context, mod_name, file_facts, module_index)
 
     for imp in facts.imports:
         if not imp.is_from:
@@ -623,7 +678,7 @@ def _resolve_python_file_imports(
                 target_mod = (
                     mod_name if mod_name in module_index else mod_name.split(".")[0]
                 )
-                target_file = module_index.get(target_mod)
+                target_file = _module_file(target_mod)
                 if (
                     target_file is not None
                     and _same_language(posix_file, target_file, file_facts)
@@ -638,7 +693,7 @@ def _resolve_python_file_imports(
 
         for imported_name, alias in imp.names:
             if imported_name == "*":
-                target_file = module_index.get(resolved_module)
+                target_file = _module_file(resolved_module)
                 if (
                     target_file is None
                     or not _same_language(posix_file, target_file, file_facts)
@@ -662,15 +717,18 @@ def _resolve_python_file_imports(
             if local_name in file_map:
                 continue
 
-            candidate_qn = f"{resolved_module}.{imported_name}"
-            target_file = module_index.get(resolved_module)
+            target_file = _module_file(resolved_module)
+            if target_file is None:
+                continue
+            target_mod = module_path_for_file(target_file)
+            candidate_qn = f"{target_mod}.{imported_name}"
             resolved_entry = _pick_qualified_entry(
                 qualified_index.get(candidate_qn, []),
                 posix_file,
                 file_facts,
                 exact_file=target_file,
             )
-            if resolved_entry is None and target_file is not None:
+            if resolved_entry is None:
                 if _same_language(posix_file, target_file, file_facts):
                     resolved_entry = import_map.get(target_file, {}).get(imported_name)
             if resolved_entry is None:
@@ -732,6 +790,7 @@ def _build_import_map(
     module_index: dict[str, str],
     qualified_index: dict[str, list[tuple[str, str]]],
     repo_root: Path | None = None,
+    contexts: dict[str, PythonExecutionContext] | None = None,
 ) -> tuple[dict[str, dict[str, tuple[str, str]]], dict[str, str], list[str]]:
     """Resolve Python and TS/JS imports & re-exports with a deterministic work queue.
 
@@ -743,6 +802,7 @@ def _build_import_map(
     ts_configs = _load_ts_path_config(repo_root)
     ts_exports = _init_ts_exports(file_facts)
     dependents = _build_reverse_importers(file_facts, module_index, ts_configs)
+    contexts = contexts or {}
 
     queue: deque[str] = deque(sorted(file_facts))
     queued: set[str] = set(queue)
@@ -784,6 +844,7 @@ def _build_import_map(
                 module_index,
                 qualified_index,
                 has_src_pkg,
+                contexts,
             )
 
         map_changed = import_map[posix_file] != before_map
@@ -1026,9 +1087,16 @@ def resolve_references(
     """Resolve imports, calls, type annotations, and inheritance across a repo."""
     edges: list[ResolvedEdge] = []
     module_index, qualified_index, bare_index = _build_indexes(file_facts)
+    contexts = build_contexts(repo_root, file_facts) if repo_root is not None else {}
     import_map, reexport_aliases, resolution_warnings = _build_import_map(
-        file_facts, module_index, qualified_index, repo_root=repo_root
+        file_facts,
+        module_index,
+        qualified_index,
+        repo_root=repo_root,
+        contexts=contexts,
     )
+    for ctx in contexts.values():
+        resolution_warnings.extend(ctx.warnings)
     ts_configs = _load_ts_path_config(repo_root)
 
     # Pre-compute class metadata for inheritance and method lookup.
@@ -1427,6 +1495,9 @@ def resolve_references(
             file_facts=file_facts,
         ),
         resolve_rel_mod=_resolve_relative_import,
+        resolve_module=lambda f, mod_name: _resolve_module_in_context(
+            context_for_file(f, contexts), mod_name, file_facts, module_index
+        ),
     )
     edges.extend(fp_res.edges)
     resolution_warnings.extend(fp_res.warnings)
@@ -1447,6 +1518,7 @@ def resolve_references(
         resolve_ts_file=lambda f, spec: _resolve_ts_module_file(
             f, spec, file_facts, ts_configs
         ),
+        repo_root=repo_root,
     )
     edges.extend(nj_res.edges)
 

@@ -6,6 +6,7 @@ import posixpath
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from blastradius.extractors.models import ComponentPropSpec, NextRewrite
@@ -16,6 +17,10 @@ from blastradius.extractors.nextjs_helpers import (
 )
 from blastradius.extractors.nextjs_server_actions import resolve_server_actions
 from blastradius.indexer import ContractEndpoint, FileFacts, module_path_for_file
+from blastradius.service_ownership import (
+    _enclosing_config_dir,
+    _find_app_configs,
+)
 
 if TYPE_CHECKING:
     from blastradius.resolver import ResolvedEdge
@@ -52,6 +57,7 @@ def resolve_nextjs_react(
     import_map: dict[str, dict[str, tuple[str, str]]],
     resolve_symbol: SymbolResolver,
     resolve_ts_file: TsFileResolver,
+    repo_root: Path | None = None,
 ) -> NextJsResolution:
     """Resolve Next.js App Router links, JSX props, API wrappers, mocks, and boundaries."""
     from blastradius.resolver import ResolvedEdge
@@ -61,13 +67,32 @@ def resolve_nextjs_react(
     component_props: dict[str, ComponentPropSpec] = {}
     component_props_by_file: dict[tuple[str, str], ComponentPropSpec] = {}
     extra_client_endpoints: list[ContractEndpoint] = []
-    all_rewrites: list[NextRewrite] = []
 
+    repo_root_resolved = repo_root.resolve() if repo_root is not None else None
+    config_files = _find_app_configs(repo_root_resolved) if repo_root_resolved else []
+
+    def _frontend_root(posix_file: str) -> str | None:
+        return _enclosing_config_dir(posix_file, config_files, repo_root_resolved)
+
+    frontend_root_of_file: dict[str, str] = {}
+    for posix_file in file_facts:
+        if posix_file.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")):
+            root = _frontend_root(posix_file)
+            if root is not None:
+                frontend_root_of_file[posix_file] = root
+
+    # Rewrites are scoped to the frontend app (next.config.*) that defines them.
+    # Never pool rewrites globally across two separate frontend apps.
+    rewrites_by_frontend: dict[str, list[NextRewrite]] = {}
     for posix_file, facts in sorted(file_facts.items()):
         for spec in facts.component_props:
             component_props[spec.component_symbol] = spec
             component_props_by_file[(posix_file, spec.component_symbol)] = spec
-        all_rewrites.extend(facts.next_rewrites)
+        frontend_root = frontend_root_of_file.get(posix_file)
+        for rewrite in facts.next_rewrites:
+            if frontend_root is None:
+                continue
+            rewrites_by_frontend.setdefault(frontend_root, []).append(rewrite)
 
     # 1. JSX prop edges -> Component#propName (typed) or Component (untyped)
     seen_slot_edges: set[tuple[str, str]] = set()
@@ -292,7 +317,11 @@ def resolve_nextjs_react(
                 if call.enclosing_function
                 else mod_prefix
             )
-            candidates = [joined, *_apply_rewrites(joined, all_rewrites)]
+            frontend_root = frontend_root_of_file.get(posix_file)
+            scoped_rewrites: list[NextRewrite] = list(
+                rewrites_by_frontend.get(frontend_root, ())
+            ) if frontend_root is not None else []
+            candidates = [joined, *_apply_rewrites(joined, scoped_rewrites)]
             for cand_path in dict.fromkeys(candidates):
                 extra_client_endpoints.append(
                     ContractEndpoint(
@@ -306,23 +335,29 @@ def resolve_nextjs_react(
                     )
                 )
 
-    # Also rewrite plain fetch() client endpoints when next.config rewrites match
-    if all_rewrites:
-        for _posix_file, facts in sorted(file_facts.items()):
-            for ep in facts.contract_endpoints:
-                if ep.role == "client":
-                    for rw_path in _apply_rewrites(ep.path, all_rewrites):
-                        extra_client_endpoints.append(
-                            ContractEndpoint(
-                                protocol=ep.protocol,
-                                role="client",
-                                method=ep.method,
-                                path=rw_path,
-                                symbol=ep.symbol,
-                                file=ep.file,
-                                line=ep.line,
-                            )
+    # Also rewrite plain fetch() client endpoints when next.config rewrites match.
+    # Rewrites are scoped to the frontend app that defines them.
+    for _posix_file, facts in sorted(file_facts.items()):
+        frontend_root = frontend_root_of_file.get(_posix_file)
+        fetch_scoped_rewrites: list[NextRewrite] = list(
+            rewrites_by_frontend.get(frontend_root, ())
+        ) if frontend_root is not None else []
+        if not fetch_scoped_rewrites:
+            continue
+        for ep in facts.contract_endpoints:
+            if ep.role == "client":
+                for rw_path in _apply_rewrites(ep.path, fetch_scoped_rewrites):
+                    extra_client_endpoints.append(
+                        ContractEndpoint(
+                            protocol=ep.protocol,
+                            role="client",
+                            method=ep.method,
+                            path=rw_path,
+                            symbol=ep.symbol,
+                            file=ep.file,
+                            line=ep.line,
                         )
+                    )
 
     # 5. jest.mock / vi.mock targets -> call edges tagged is_mock=True
     for posix_file, facts in sorted(file_facts.items()):

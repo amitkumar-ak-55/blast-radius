@@ -264,6 +264,7 @@ def _resolve_router_ref(
     import_map: dict[str, dict[str, tuple[str, str]]],
     module_index: dict[str, str],
     resolve_rel_mod: ModuleResolver,
+    resolve_module: Callable[[str, str], str | None] | None = None,
 ) -> tuple[str, str] | None:
     """Resolve a router expression (local var, imported alias, or mod.router) to (file, var)."""
     facts = file_facts.get(from_file)
@@ -282,6 +283,13 @@ def _resolve_router_ref(
             or var_name in assignments_by_file.get(target_file, ())
         )
 
+    def _lookup_mod(mod_name: str) -> str | None:
+        if resolve_module is not None:
+            hit = resolve_module(from_file, mod_name)
+            if hit is not None:
+                return hit
+        return module_index.get(mod_name)
+
     if "." not in expr:
         if _has_var(from_file, expr):
             return (from_file, expr)
@@ -293,12 +301,12 @@ def _resolve_router_ref(
             if not imp.is_from:
                 continue
             res_mod = resolve_rel_mod(from_file, imp.module)
-            if res_mod and res_mod in module_index:
-                tgt_file = module_index[res_mod]
+            tgt_file_opt = _lookup_mod(res_mod) if res_mod else None
+            if tgt_file_opt is not None:
                 for orig, alias in imp.names:
                     local = alias or orig
-                    if local == expr and _has_var(tgt_file, orig):
-                        return (tgt_file, orig)
+                    if local == expr and _has_var(tgt_file_opt, orig):
+                        return (tgt_file_opt, orig)
         return None
 
     head, tail = expr.rsplit(".", 1)
@@ -307,10 +315,9 @@ def _resolve_router_ref(
         _, tgt_file = fmap[head]
         if _has_var(tgt_file, tail):
             return (tgt_file, tail)
-    if head in module_index:
-        tgt_file = module_index[head]
-        if _has_var(tgt_file, tail):
-            return (tgt_file, tail)
+    tgt_head = _lookup_mod(head)
+    if tgt_head is not None and _has_var(tgt_head, tail):
+        return (tgt_head, tail)
     for imp in facts.imports:
         if not imp.is_from:
             continue
@@ -325,18 +332,16 @@ def _resolve_router_ref(
                 local = alias or orig
                 if local == head:
                     sub_mod = f"{res_mod}.{orig}" if res_mod else orig
-                    if sub_mod in module_index:
-                        tgt_file = module_index[sub_mod]
-                        if _has_var(tgt_file, tail):
-                            return (tgt_file, tail)
-            if cand_mod in module_index:
-                tgt_file = module_index[cand_mod]
-                if _has_var(tgt_file, tail):
-                    return (tgt_file, tail)
+                    tgt_sub = _lookup_mod(sub_mod)
+                    if tgt_sub is not None and _has_var(tgt_sub, tail):
+                        return (tgt_sub, tail)
+            tgt_cand = _lookup_mod(cand_mod)
+            if tgt_cand is not None and _has_var(tgt_cand, tail):
+                return (tgt_cand, tail)
         elif imp.module == ".":
             for orig, alias in imp.names:
-                if (alias or orig) == head and orig in module_index:
-                    tgt_file = module_index[orig]
-                    if _has_var(tgt_file, tail):
-                        return (tgt_file, tail)
+                if (alias or orig) == head:
+                    tgt_orig = _lookup_mod(orig)
+                    if tgt_orig is not None and _has_var(tgt_orig, tail):
+                        return (tgt_orig, tail)
     return None

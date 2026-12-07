@@ -92,6 +92,7 @@ def resolve_fastapi_pydantic(
     class_bases: dict[str, list[str]],
     resolve_symbol: SymbolResolver,
     resolve_rel_mod: ModuleResolver,
+    resolve_module: Callable[[str, str], str | None] | None = None,
 ) -> FastApiResolution:
     """Resolve FastAPI DI/factory edges, composed router prefixes, and Pydantic usage."""
     from blastradius.resolver import ResolvedEdge
@@ -223,7 +224,13 @@ def resolve_fastapi_pydantic(
     for posix_file, facts in sorted(file_facts.items()):
         for mount in facts.router_mounts:
             child_key = _resolve_router_ref(
-                mount.child_expr, posix_file, file_facts, import_map, module_index, resolve_rel_mod
+                mount.child_expr,
+                posix_file,
+                file_facts,
+                import_map,
+                module_index,
+                resolve_rel_mod,
+                resolve_module=resolve_module,
             )
             if child_key is None:
                 continue
