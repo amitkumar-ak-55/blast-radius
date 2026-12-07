@@ -6,13 +6,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from blastradius.patch_windows import build_repo_adaptive_windows
-from blastradius.response_budget import estimate_tokens
+from blastradius.compact_budget import fit_compact_budget
 from blastradius.site_groups import SiteRecord, group_python_call_sites
-
-_CORE_RECOVERY_HINT = (
-    "Truncated in core profile; inspect layer_2_modules and re-query get_blast_radius "
-    "per target file, narrower modified_lines, or higher max_tokens."
-)
 
 _BLAST_SAFETY_KEYS: tuple[str, ...] = (
     "stale_files",
@@ -242,33 +237,7 @@ def project_blast_radius_compact(
                         if mkey in meta:
                             site[mkey] = meta[mkey]
 
-    # Trim non-safety enrichment before touching safety diagnostics if over max_tokens.
-    if estimate_tokens(out) > max_tokens:
-        if "windows_by_file" in out:
-            out.pop("windows_by_file")
-            out["windows_omitted"] = int(out.get("windows_omitted", 0)) + sum(
-                len(v) for v in sites_by_file.values()
-            )
-        for opt_key in ("groups", "exceptions", "contracts", "risk", "source"):
-            if estimate_tokens(out) <= max_tokens:
-                break
-            out.pop(opt_key, None)
-        while sites_by_file and estimate_tokens(out) > max_tokens:
-            last_file = sorted(sites_by_file)[-1]
-            removed_list = sites_by_file.pop(last_file)
-            out["truncated"] = True
-            out["omitted_direct_sites"] = int(out.get("omitted_direct_sites", 0)) + sum(
-                1 for s in removed_list if s["conf"] != "name-match-only"
-            )
-    if out.get("truncated") and profile == "core" and "recovery_hint" not in out:
-        out["recovery_hint"] = _CORE_RECOVERY_HINT
-        while sites_by_file and estimate_tokens(out) > max_tokens:
-            last_file = sorted(sites_by_file)[-1]
-            removed_list = sites_by_file.pop(last_file)
-            out["omitted_direct_sites"] = int(out.get("omitted_direct_sites", 0)) + sum(
-                1 for s in removed_list if s["conf"] != "name-match-only"
-            )
-    return out
+    return fit_compact_budget(out, max_tokens, profile, _BLAST_SAFETY_KEYS)
 
 
 def project_symbol_context_compact(full_res: dict[str, Any]) -> dict[str, Any]:

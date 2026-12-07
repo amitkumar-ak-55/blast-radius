@@ -17,6 +17,7 @@ from blastradius.call_sites import (
 )
 from blastradius.identity import DeclarationIndex, synthetic_decl_key
 from blastradius.indexer import module_path_for_file
+from blastradius.mounted_routes import mounted_server_endpoints
 from blastradius.service_ownership import (
     FrontendCall,
     OwnershipIndex,
@@ -965,7 +966,6 @@ class BlastGraph:
         }
         route_map = resolved_routes or {}
         client_override_keys = {(ep.file, ep.line, ep.symbol) for ep in extra_client_endpoints}
-        seen_route_keys: set[tuple[str, int, str]] = set()
 
         for posix_file, facts in file_facts.items():
             for env_ref in facts.env_refs:
@@ -992,15 +992,7 @@ class BlastGraph:
                 rkey = (ep.file, ep.line, ep.symbol)
                 if ep.role == "client" and ep.protocol == "http" and rkey in client_override_keys:
                     continue
-                if ep.role == "server" and ep.protocol == "http" and rkey in route_map:
-                    if rkey in seen_route_keys:
-                        continue
-                    seen_route_keys.add(rkey)
-                    for resolved_ep in route_map[rkey]:
-                        norm_path, is_param = _normalize_contract_path(resolved_ep.path)
-                        self._endpoints_by_norm_path.setdefault(norm_path, []).append(
-                            (resolved_ep, is_param)
-                        )
+                if ep.role == "server":
                     continue
                 norm_path, is_param = _normalize_contract_path(ep.path)
                 self._endpoints_by_norm_path.setdefault(norm_path, []).append((ep, is_param))
@@ -1009,15 +1001,9 @@ class BlastGraph:
             norm_path, is_param = _normalize_contract_path(cli_ep.path)
             self._endpoints_by_norm_path.setdefault(norm_path, []).append((cli_ep, is_param))
 
-        # Emit any remaining resolved_routes not produced by indexer (e.g. @router.get("")).
-        for rkey, eps in sorted(route_map.items()):
-            if rkey in seen_route_keys:
-                continue
-            for resolved_ep in eps:
-                norm_path, is_param = _normalize_contract_path(resolved_ep.path)
-                self._endpoints_by_norm_path.setdefault(norm_path, []).append(
-                    (resolved_ep, is_param)
-                )
+        for ep in mounted_server_endpoints(file_facts.values(), route_map):
+            norm_path, is_param = _normalize_contract_path(ep.path)
+            self._endpoints_by_norm_path.setdefault(norm_path, []).append((ep, is_param))
 
         # Populate directed api_contract edges from client callers to backend handlers,
         # gated by service ownership so ambiguous cross-service routes never emit

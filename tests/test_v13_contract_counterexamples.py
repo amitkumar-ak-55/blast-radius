@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from blastradius.blast import compute_blast_radius
 from blastradius.graph import build_graph
 from blastradius.http_wrapper_trace import trace_http_wrapper_calls
@@ -397,7 +399,10 @@ def test_docs_byte_identical_and_cli_check_exit_codes(tmp_path: Path) -> None:
     assert payload_ok["overall_status"] == "compatible"
 
 
-def test_mounted_router_prefix_change_breaks_in_full_compact_and_cli(tmp_path: Path) -> None:
+@pytest.mark.parametrize("suffix", ["/item", ""])
+def test_mounted_router_prefix_change_breaks_in_full_compact_and_cli(
+    tmp_path: Path, suffix: str
+) -> None:
     """Changing include_router /v1 -> /v2 breaks /v1/item in full, compact, and CLI."""
     import os
     import subprocess
@@ -413,7 +418,7 @@ def test_mounted_router_prefix_change_breaks_in_full_compact_and_cli(tmp_path: P
             "backend/routes.py",
             (
                 "from fastapi import APIRouter\nrouter = APIRouter()\n"
-                '@router.get("/item")\ndef get_item():\n    return {}\n'
+                f'@router.get("{suffix}")\ndef get_item():\n    return {{}}\n'
             ),
         )
         _write(
@@ -428,7 +433,7 @@ def test_mounted_router_prefix_change_breaks_in_full_compact_and_cli(tmp_path: P
         _write(
             d,
             "frontend/src/page.tsx",
-            'export function load() { return fetch("/v1/item"); }\n',
+            f'export function load() {{ return fetch("/v1{suffix}"); }}\n',
         )
 
     # Verify via CLI check
@@ -486,6 +491,15 @@ def test_mounted_router_prefix_change_breaks_in_full_compact_and_cli(tmp_path: P
             f["status"] == "confirmed_break" and f["file"] == "frontend/src/page.tsx"
             for f in cc["findings"]
         )
+
+
+    # A coordinated client migration restores the empty and nonempty collection routes.
+    _write(repo, "frontend/src/page.tsx",
+           f'export function load() {{ return fetch("/v2{suffix}"); }}\n')
+    from blastradius.verify_checks import run_repo_contract_checks
+
+    coordinated = run_repo_contract_checks(repo, baseline_dir=base)
+    assert coordinated["overall_status"] == "compatible"
 
 
 def test_ambiguous_two_service_health_drop_stays_indeterminate() -> None:
@@ -651,5 +665,5 @@ def test_unreadable_utf8_baseline_emits_valid_json_without_crash(tmp_path: Path)
     assert proc.returncode == 0
     data = json.loads(proc.stdout)
     assert data["overall_status"] == "indeterminate"
-    assert data["unknown_scope_count"] >= 1
+    assert data["unknown_scope_count"] == 1
     assert "Traceback" not in proc.stderr
