@@ -76,6 +76,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_un.add_argument("--dry-run", action="store_true")
     p_un.add_argument("--remove-cache", action="store_true")
     p_un.add_argument("--json", action="store_true")
+
+    p_chk = subparsers.add_parser("check", help="Run opt-in contract counterexample checks.")
+    p_chk.add_argument("--repo", default=None)
+    p_chk.add_argument("--baseline", default=None)
+    p_chk.add_argument("--json", action="store_true")
+    p_chk.add_argument("--strict", action="store_true")
     return parser
 
 
@@ -222,6 +228,32 @@ def main(argv: list[str] | None = None) -> int:
                 f"  manifest: {'intact' if manifest['intact'] else manifest['reason']}"
             )
         return 0 if report["healthy"] else 1
+
+    if args.command == "check":
+        from blastradius.verify_checks import run_repo_contract_checks
+
+        base_arg = getattr(args, "baseline", None)
+        base_dir = Path(base_arg).resolve() if base_arg else None
+        summary = run_repo_contract_checks(repo_root, baseline_dir=base_dir)
+        if json_output:
+            print(json.dumps(summary, indent=2, sort_keys=True))
+        elif summary["overall_status"] != "compatible" or summary["unknown_scope_count"] > 0:
+            print(
+                f"BlastRadius check [{summary['overall_status']}] "
+                f"checked={summary['checked_scope_count']} "
+                f"unknown={summary['unknown_scope_count']}"
+            )
+            for item in summary["findings"][:10]:
+                if item["status"] != "compatible":
+                    print(
+                        f"  [{item['status']}] {item['file']}:{item['line']} "
+                        f"{item['kind']}: {item['reason']}"
+                    )
+        if summary["overall_status"] == "confirmed_break":
+            return 1
+        if getattr(args, "strict", False) and summary["overall_status"] == "indeterminate":
+            return 1
+        return 0
 
     return 0
 

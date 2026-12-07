@@ -33,6 +33,7 @@ from blastradius.verify_checks import (
     check_diff_containment,
     reconcile_change_types,
     run_cli_typecheck,
+    run_repo_contract_checks,
 )
 
 _DIFF_MINUS_RE = re.compile(r"^---\s+(?P<path>.+)$")
@@ -538,6 +539,9 @@ def verify_edit_impact_result(
     tc_result = run_cli_typecheck(
         repo_root, relevant_files, enabled=run_typecheck
     )
+    contract_checks = run_repo_contract_checks(
+        repo_root, changed_files=observed | target_file_set
+    )
     typecheck_diagnostics = list(tc_result.diagnostics)
     outside_errors = tc_result.outside_prediction_errors
     outside_sample_cap = min(cap, 5)
@@ -575,6 +579,7 @@ def verify_edit_impact_result(
         "boundary_violations": boundary_violations[:cap],
         "calibration_recorded": calibration_recorded,
         "change_type_mismatch_warnings": change_type_mismatch_warnings,
+        "contract_checks": contract_checks,
         "diff_containment_warnings": diff_containment_warnings,
         "file_precision": file_precision,
         "file_recall": file_recall,

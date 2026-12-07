@@ -328,6 +328,7 @@ def project_verify_compact(full_res: dict[str, Any]) -> dict[str, Any]:
 
     for key in (
         "actual_changed_files",
+        "contract_checks",
         "file_recall",
         "file_precision",
         "test_recall",

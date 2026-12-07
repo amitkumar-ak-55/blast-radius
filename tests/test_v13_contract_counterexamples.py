@@ -1,0 +1,655 @@
+"""Regression tests for v1.3.0 PR 3 contract counterexamples and wrapper tracing."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from blastradius.blast import compute_blast_radius
+from blastradius.graph import build_graph
+from blastradius.http_wrapper_trace import trace_http_wrapper_calls
+from blastradius.indexer import index_repo
+from blastradius.resolver import resolve_references
+
+
+def _write(repo: Path, rel: str, text: str) -> Path:
+    target = repo / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    return target
+
+
+def test_http_wrapper_trace_resolves_adapter_transport_fetch_and_del(tmp_path: Path) -> None:
+    """api.get('/assets') and api.del('/items/1') resolve via 3-hop adapter->transport->fetch."""
+    repo = tmp_path / "repo"
+    _write(
+        repo,
+        "frontend/package.json",
+        '{"name": "web", "version": "1.0.0"}\n',
+    )
+    _write(
+        repo,
+        "frontend/src/transport.ts",
+        (
+            'const API_PREFIX = "/api";\n'
+            "export async function request(method: string, path: string) {\n"
+            "  return fetch(API_PREFIX + path, { method });\n"
+            "}\n"
+        ),
+    )
+    _write(
+        repo,
+        "frontend/src/client.ts",
+        (
+            'import { request } from "./transport";\n'
+            "export const api = {\n"
+            '  get: (path: string) => request("GET", path),\n'
+            '  del: (path: string) => request("del", path),\n'
+            "};\n"
+        ),
+    )
+    _write(
+        repo,
+        "frontend/src/page.tsx",
+        (
+            'import { api } from "./client";\n'
+            "export async function loadPage() {\n"
+            '  const a = await api.get("/assets");\n'
+            '  const b = await api.del("/items/1");\n'
+            "  return [a, b];\n"
+            "}\n"
+        ),
+    )
+    _write(
+        repo,
+        "backend/app.py",
+        (
+            "from fastapi import FastAPI\n"
+            "app = FastAPI()\n"
+            '@app.get("/api/assets")\n'
+            "def list_assets():\n    return []\n"
+            '@app.delete("/api/items/1")\n'
+            "def delete_item():\n    return {}\n"
+        ),
+    )
+
+    file_facts = index_repo(repo)
+    res = resolve_references(file_facts, repo_root=repo)
+    graph = build_graph(res, file_facts, repo_root=repo)
+
+    client_eps = [
+        (ep.method, ep.path, ep.file, ep.line)
+        for ep in res.extra_client_endpoints
+        if ep.file == "frontend/src/page.tsx"
+    ]
+    assert ("GET", "/api/assets", "frontend/src/page.tsx", 3) in client_eps
+    assert ("DELETE", "/api/items/1", "frontend/src/page.tsx", 4) in client_eps
+
+    # Also verify blast radius links backend/app.py -> frontend/src/page.tsx
+    affected = compute_blast_radius("backend/app.py", [3], graph)
+    assert any(a["file"] == "frontend/src/page.tsx" for a in affected.get("affected", []))
+
+
+def test_http_wrapper_trace_abstains_on_dynamic_url_and_spread(tmp_path: Path) -> None:
+    """Dynamic fetch template URLs and spread args return indeterminate with zero false edges."""
+    repo = tmp_path / "repo"
+    _write(repo, "frontend/package.json", '{"name": "web"}\n')
+    _write(
+        repo,
+        "frontend/src/client.ts",
+        (
+            "export async function request(method: string, path: string) {\n"
+            '  return fetch("/api" + path, { method });\n'
+            "}\n"
+            "export const api = {\n"
+            '  get: (path: string) => request("GET", path),\n'
+            "};\n"
+        ),
+    )
+    _write(
+        repo,
+        "frontend/src/dynamic.ts",
+        (
+            'import { api } from "./client";\n'
+            "export function run(baseUrl: string, dynamicPath: string, args: [string]) {\n"
+            "  fetch(`${baseUrl}${dynamicPath}`);\n"
+            "  api.get(...args);\n"
+            "}\n"
+        ),
+    )
+
+    file_facts = index_repo(repo)
+    res = resolve_references(file_facts, repo_root=repo)
+    traced = trace_http_wrapper_calls(
+        file_facts,
+        lambda src, mod: "frontend/src/client.ts" if mod == "./client" else None,
+        repo_root=repo,
+    )
+    indet = [c for c in traced if c.file == "frontend/src/dynamic.ts"]
+    assert len(indet) == 2
+    assert all(c.status == "indeterminate" for c in indet)
+    assert res.extra_client_endpoints == ()
+
+
+def test_python_signature_counterexamples_and_abstentions() -> None:
+    """Stable-binding breaks, compatible defaults, and rebound/*args abstentions."""
+    from blastradius.contract_checks import check_python_signature_contracts
+
+    old_prod = "def render(item):\n    return str(item)\n"
+    new_req_kw = "def render(item, *, theme):\n    return f'{item}:{theme}'\n"
+    new_default = "def render(item, theme='light'):\n    return f'{item}:{theme}'\n"
+
+    consumers = {
+        "view_ok.py": "from mod import render\ndef show(x):\n    return render(x)\n",
+        "view_rebound.py": (
+            "from mod import render\nrender = fallback\ndef show(x):\n    return render(x)\n"
+        ),
+        "view_star.py": "from mod import render\ndef show(xs):\n    return render(*xs)\n",
+    }
+    aliases = {f: {"render": ("mod.py", "render")} for f in consumers}
+
+    breaks = check_python_signature_contracts("mod.py", old_prod, new_req_kw, consumers, aliases)
+    by_file = {f.file: f for f in breaks}
+    assert by_file["view_ok.py"].status == "confirmed_break"
+    assert by_file["view_ok.py"].line == 3
+    assert by_file["view_rebound.py"].status == "indeterminate"
+    assert by_file["view_star.py"].status == "indeterminate"
+
+    compat = check_python_signature_contracts(
+        "mod.py",
+        old_prod,
+        new_default,
+        {"view_ok.py": consumers["view_ok.py"]},
+        {"view_ok.py": aliases["view_ok.py"]},
+    )
+    assert len(compat) == 1
+    assert compat[0].status == "compatible"
+
+
+def test_jsx_prop_counterexamples_and_observations() -> None:
+    """Closed TSX breaks, local destructuring OK, untyped JSX observation, spread abstains."""
+    from blastradius.contract_checks import check_jsx_prop_contracts
+
+    old_tsx = (
+        "interface Props { label: string }\n"
+        "export function Card({ label }: Props) { return <div>{label}</div>; }\n"
+    )
+    new_tsx_renamed = (
+        "interface Props { title: string }\n"
+        "export function Card({ title }: Props) { return <div>{title}</div>; }\n"
+    )
+    new_tsx_local_rename = (
+        "interface Props { label: string }\n"
+        "export function Card({ label: title }: Props) { return <div>{title}</div>; }\n"
+    )
+    new_tsx_forward_ref = (
+        "export const Card = forwardRef((props: { title: string }, ref) => <div />);\n"
+    )
+
+    consumers = {
+        "Page.tsx": (
+            'import { Card } from "./Card";\n'
+            'export function Page() { return <Card label="x" />; }\n'
+        ),
+        "Spread.tsx": (
+            'import { Card } from "./Card";\n'
+            "export function Spread(p: any) { return <Card {...p} />; }\n"
+        ),
+    }
+    imps = {f: {"Card": ("Card.tsx", "Card")} for f in consumers}
+
+    res_break = check_jsx_prop_contracts("Card.tsx", old_tsx, new_tsx_renamed, consumers, imps)
+    by_f = {f.file: f for f in res_break}
+    assert by_f["Page.tsx"].status == "confirmed_break"
+    assert by_f["Spread.tsx"].status == "indeterminate"
+
+    res_local = check_jsx_prop_contracts(
+        "Card.tsx",
+        old_tsx,
+        new_tsx_local_rename,
+        {"Page.tsx": consumers["Page.tsx"]},
+        {"Page.tsx": imps["Page.tsx"]},
+    )
+    assert res_local[0].status == "compatible"
+
+    res_fwd = check_jsx_prop_contracts(
+        "Card.tsx",
+        old_tsx,
+        new_tsx_forward_ref,
+        {"Page.tsx": consumers["Page.tsx"]},
+        {"Page.tsx": imps["Page.tsx"]},
+    )
+    assert res_fwd[0].status == "indeterminate"
+
+    old_jsx = "export function Card({ label }) { return <div>{label}</div>; }\n"
+    new_jsx = "export function Card({ title }) { return <div>{title}</div>; }\n"
+    res_obs = check_jsx_prop_contracts(
+        "Card.jsx",
+        old_jsx,
+        new_jsx,
+        {"Page.jsx": consumers["Page.tsx"]},
+        {"Page.jsx": {"Card": ("Card.jsx", "Card")}},
+    )
+    assert len(res_obs) == 1
+    assert res_obs[0].kind == "unused_prop_observation"
+    assert res_obs[0].status == "indeterminate"
+
+
+def test_http_contract_diff_catches_unchanged_call_in_edited_file_and_mixed_scope(
+    tmp_path: Path,
+) -> None:
+    """HTTP diffing catches broken calls in edited files and preserves mixed scope."""
+    from blastradius.contract_checks import (
+        ContractFinding,
+        check_http_contract_diffs,
+        summarize_contract_findings,
+    )
+    from blastradius.verify_checks import run_repo_contract_checks
+
+    repo = tmp_path / "repo"
+    _write(repo, "frontend/package.json", '{"name": "web"}\n')
+    _write(
+        repo,
+        "frontend/src/page.tsx",
+        (
+            "// edited comment line\n"
+            "export async function load() {\n"
+            '  return fetch("/api/assets");\n'
+            "}\n"
+        ),
+    )
+    _write(
+        repo,
+        "backend/app.py",
+        (
+            "from fastapi import FastAPI\n"
+            "app = FastAPI()\n"
+            '@app.get("/api/v2/assets")\n'
+            "def list_assets():\n    return []\n"
+        ),
+    )
+    old_backend = (
+        "from fastapi import FastAPI\n"
+        "app = FastAPI()\n"
+        '@app.get("/api/assets")\n'
+        "def list_assets():\n    return []\n"
+    )
+    old_page = 'export async function load() {\n  return fetch("/api/assets");\n}\n'
+
+    res = run_repo_contract_checks(
+        repo,
+        baseline_sources={"backend/app.py": old_backend, "frontend/src/page.tsx": old_page},
+    )
+    assert res["overall_status"] == "confirmed_break"
+    assert any(
+        f["status"] == "confirmed_break"
+        and f["file"] == "frontend/src/page.tsx"
+        and f["line"] == 3
+        for f in res["findings"]
+    )
+
+    # Coordinated update -> compatible
+    _write(
+        repo,
+        "frontend/src/page.tsx",
+        'export async function load() {\n  return fetch("/api/v2/assets");\n}\n',
+    )
+    res_ok = run_repo_contract_checks(
+        repo,
+        baseline_sources={"backend/app.py": old_backend, "frontend/src/page.tsx": old_page},
+    )
+    assert res_ok["overall_status"] == "compatible"
+
+    # Pre-existing mismatch (unmatched in both baseline and current) -> no confirmed_break
+    _write(
+        repo,
+        "frontend/src/legacy.tsx",
+        'export async function legacy() {\n  return fetch("/api/unmounted");\n}\n',
+    )
+    res_pre = run_repo_contract_checks(
+        repo,
+        baseline_sources={"backend/app.py": old_backend, "frontend/src/page.tsx": old_page},
+    )
+    assert res_pre["overall_status"] == "compatible"
+
+    # Mixed result: 1 confirmed_break + 2 indeterminate preserves unknown_scope_count == 2
+    mixed = summarize_contract_findings(
+        [
+            ContractFinding("http_contract", "confirmed_break", "a.tsx", 1, "broken", {}),
+            ContractFinding("http_contract", "indeterminate", "b.tsx", 2, "ambiguous", {}),
+            ContractFinding("http_contract", "indeterminate", "c.tsx", 3, "dynamic", {}),
+        ]
+    )
+    assert mixed["overall_status"] == "confirmed_break"
+    assert mixed["checked_scope_count"] == 1
+    assert mixed["unknown_scope_count"] == 2
+    assert check_http_contract_diffs is not None
+
+
+def test_docs_byte_identical_and_cli_check_exit_codes(tmp_path: Path) -> None:
+    """SKILL.md & output-schema.md stay identical; `blastradius check` exits 1/0."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    assert (root / "SKILL.md").read_bytes() == (
+        root / "src" / "blastradius" / "resources" / "SKILL.md"
+    ).read_bytes()
+    assert (root / "references" / "output-schema.md").read_bytes() == (
+        root / "src" / "blastradius" / "resources" / "references" / "output-schema.md"
+    ).read_bytes()
+
+    base = tmp_path / "base"
+    repo = tmp_path / "repo"
+    for d in (base, repo):
+        _write(d, "pyproject.toml", '[project]\nname = "chk"\n')
+        _write(d, "consumer.py", "from prod import fn\ndef run():\n    return fn(1)\n")
+    _write(base, "prod.py", "def fn(a):\n    return a\n")
+    _write(repo, "prod.py", "def fn(a, *, b):\n    return a + b\n")
+
+    env = dict(os.environ, PYTHONPATH=str(root / "src"))
+    proc_fail = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "blastradius.cli",
+            "check",
+            "--repo",
+            str(repo),
+            "--baseline",
+            str(base),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc_fail.returncode == 1
+    payload = json.loads(proc_fail.stdout)
+    assert payload["overall_status"] == "confirmed_break"
+    assert any(
+        f["file"] == "consumer.py" and f["status"] == "confirmed_break"
+        for f in payload["findings"]
+    )
+
+    _write(repo, "consumer.py", "from prod import fn\ndef run():\n    return fn(1, b=2)\n")
+    proc_ok = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "blastradius.cli",
+            "check",
+            "--repo",
+            str(repo),
+            "--baseline",
+            str(base),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc_ok.returncode == 0
+    payload_ok = json.loads(proc_ok.stdout)
+    assert payload_ok["overall_status"] == "compatible"
+
+
+def test_mounted_router_prefix_change_breaks_in_full_compact_and_cli(tmp_path: Path) -> None:
+    """Changing include_router /v1 -> /v2 breaks /v1/item in full, compact, and CLI."""
+    import os
+    import subprocess
+    import sys
+    from blastradius.server import run_verify_edit_impact
+
+    base = tmp_path / "base"
+    repo = tmp_path / "repo"
+    for d, pfx in ((base, "/v1"), (repo, "/v2")):
+        _write(d, "pyproject.toml", '[project]\nname = "mnt"\n')
+        _write(
+            d,
+            "backend/routes.py",
+            (
+                "from fastapi import APIRouter\nrouter = APIRouter()\n"
+                '@router.get("/item")\ndef get_item():\n    return {}\n'
+            ),
+        )
+        _write(
+            d,
+            "backend/app.py",
+            (
+                "from fastapi import FastAPI\nfrom backend.routes import router\n"
+                f'app = FastAPI()\napp.include_router(router, prefix="{pfx}")\n'
+            ),
+        )
+        _write(d, "frontend/package.json", '{"name":"web"}\n')
+        _write(
+            d,
+            "frontend/src/page.tsx",
+            'export function load() { return fetch("/v1/item"); }\n',
+        )
+
+    # Verify via CLI check
+    root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=str(root / "src"))
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "blastradius.cli", "check",
+            "--repo", str(repo), "--baseline", str(base), "--json",
+        ],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert proc.returncode == 1
+
+    # Also verify via run_verify_edit_impact in full & compact modes (with git or diff_text)
+    subprocess.run(["git", "init"], cwd=repo, capture_output=True, check=False)
+    subprocess.run(
+        ["git", "config", "user.email", "t@t.com"], cwd=repo, capture_output=True, check=False
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "T"], cwd=repo, capture_output=True, check=False
+    )
+    _write(
+        repo,
+        "backend/app.py",
+        (
+            "from fastapi import FastAPI\nfrom backend.routes import router\n"
+            'app = FastAPI()\napp.include_router(router, prefix="/v1")\n'
+        ),
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, capture_output=True, check=False)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, capture_output=True, check=False)
+    _write(
+        repo,
+        "backend/app.py",
+        (
+            "from fastapi import FastAPI\nfrom backend.routes import router\n"
+            'app = FastAPI()\napp.include_router(router, prefix="/v2")\n'
+        ),
+    )
+
+    full_v = run_verify_edit_impact(
+        filepath="backend/app.py", repo_path=str(repo), run_typecheck=False
+    )
+    comp_v = run_verify_edit_impact(
+        filepath="backend/app.py",
+        repo_path=str(repo),
+        run_typecheck=False,
+        output_profile="compact",
+    )
+    for vres in (full_v, comp_v):
+        cc = vres["contract_checks"]
+        assert cc["overall_status"] == "confirmed_break"
+        assert any(
+            f["status"] == "confirmed_break" and f["file"] == "frontend/src/page.tsx"
+            for f in cc["findings"]
+        )
+
+
+def test_ambiguous_two_service_health_drop_stays_indeterminate() -> None:
+    """When /health is ambiguous across svc A and B, dropping from A stays indeterminate."""
+    from blastradius.contract_checks import check_http_contract_diffs
+    from blastradius.indexer import ContractEndpoint
+    from blastradius.service_ownership import OwnershipIndex
+
+    idx = OwnershipIndex()
+    idx.service_roots = frozenset({"svc_a", "svc_b"})
+    idx.file_service = {"svc_a/app.py": "svc_a", "svc_b/app.py": "svc_b"}
+    idx.frontend_root_of_file = {"web/p.tsx": "web"}
+
+    ep_a = ContractEndpoint("http", "server", "GET", "/health", "a.h", "svc_a/app.py", 1)
+    ep_b = ContractEndpoint("http", "server", "GET", "/health", "b.h", "svc_b/app.py", 1)
+    client = ContractEndpoint("http", "client", "GET", "/health", "w.p", "web/p.tsx", 2)
+
+    findings = check_http_contract_diffs((ep_a, ep_b), (ep_b,), (client,), idx)
+    assert len(findings) == 1
+    assert findings[0].status == "indeterminate"
+
+
+def test_deleted_producer_and_missing_baseline_handling(tmp_path: Path) -> None:
+    """Deleted producer breaks; changed producer with no baseline is indeterminate."""
+    import os
+    import subprocess
+    import sys
+    from blastradius.verify_checks import run_repo_contract_checks
+
+    base = tmp_path / "base"
+    repo = tmp_path / "repo"
+    for d in (base, repo):
+        _write(d, "pyproject.toml", '[project]\nname = "delp"\n')
+        _write(d, "consumer.py", "from p import f\ndef run():\n    return f(1)\n")
+    _write(base, "p.py", "def f(x):\n    return x\n")
+
+    root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=str(root / "src"))
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "blastradius.cli", "check",
+            "--repo", str(repo), "--baseline", str(base), "--strict",
+        ],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert proc.returncode == 1
+
+    # Changed Python producer with no baseline -> indeterminate, unknown_scope_count >= 1
+    nobase = tmp_path / "nobase"
+    _write(nobase, "pyproject.toml", '[project]\nname = "nb"\n')
+    _write(nobase, "p.py", "def f(x, y):\n    return x + y\n")
+    res = run_repo_contract_checks(nobase, changed_files={"p.py"})
+    assert res["overall_status"] == "indeterminate"
+    assert res["unknown_scope_count"] >= 1
+
+
+def test_python_local_shadowing_and_jsx_children_and_http_guards(tmp_path: Path) -> None:
+    """Phase 2: lambda/for shadowing, JSX children, TS receiver shadowing, and ordered spread."""
+    from blastradius.contract_checks import check_python_signature_contracts
+    from blastradius.http_wrapper_trace import trace_http_wrapper_calls
+    from blastradius.indexer import index_repo
+    from blastradius.jsx_contract_checks import check_jsx_prop_contracts
+
+    # 1. Python lambda / for-loop local shadowing -> 0 confirmed_break
+    old_p = "def f(x):\n    return x\n"
+    new_p = "def f(x, *, theme):\n    return f'{x}:{theme}'\n"
+    c_src = (
+        "from mod import f\n"
+        "def run(callbacks):\n"
+        "    g = lambda f: f(1)\n"
+        "    for f in callbacks:\n"
+        "        f(1)\n"
+        "    return g\n"
+    )
+    py_findings = check_python_signature_contracts(
+        "mod.py", old_p, new_p, {"c.py": c_src}, {"c.py": {"f": ("mod.py", "f")}}
+    )
+    assert all(f.status != "confirmed_break" for f in py_findings)
+
+    # 2. JSX children supplied between tags -> not reported as missing children
+    old_tsx = (
+        "interface Props { x: string; children: string }\n"
+        "export function Card({ x, children }: Props) { return <div>{x}{children}</div>; }\n"
+    )
+    jsx_c = (
+        'import { Card } from "./Card";\n'
+        'export function Page() { return <Card x="ok">text</Card>; }\n'
+    )
+    jsx_findings = check_jsx_prop_contracts(
+        "Card.tsx",
+        old_tsx,
+        old_tsx,
+        {"Page.tsx": jsx_c},
+        {"Page.tsx": {"Card": ("Card.tsx", "Card")}},
+    )
+    assert len(jsx_findings) == 1
+    assert jsx_findings[0].status == "compatible"
+
+    # 3 & 4. TS parameter shadowing `api` & trailing spread `{ method: "GET", ...options }`
+    repo = tmp_path / "tsrepo"
+    _write(repo, "frontend/package.json", '{"name": "web"}\n')
+    _write(
+        repo,
+        "frontend/src/client.ts",
+        (
+            "export async function req(p: string, options: any) {\n"
+            '  return fetch("/api" + p, { method: "GET", ...options });\n'
+            "}\n"
+            "export const api = {\n"
+            '  del: (p: string) => req(p, {}),\n'
+            "};\n"
+        ),
+    )
+    _write(
+        repo,
+        "frontend/src/use.ts",
+        (
+            'import { api } from "./client";\n'
+            "export function run(api: any) {\n"
+            '  return api.del("/wrong");\n'
+            "}\n"
+            "export function realCall() {\n"
+            '  return api.del("/real");\n'
+            "}\n"
+        ),
+    )
+    facts = index_repo(repo)
+    traced = trace_http_wrapper_calls(
+        facts,
+        lambda sf, mod: "frontend/src/client.ts" if mod == "./client" else None,
+        repo_root=repo,
+    )
+    assert not any(t.path == "/api/wrong" and t.status == "resolved" for t in traced)
+    assert not any(
+        t.path == "/api/real" and t.status == "resolved" and t.method == "GET" for t in traced
+    )
+    assert any(t.file == "frontend/src/use.ts" and t.status == "indeterminate" for t in traced)
+
+
+def test_unreadable_utf8_baseline_emits_valid_json_without_crash(tmp_path: Path) -> None:
+    """Invalid UTF-8 bytes in a baseline .py file emit valid JSON with unknown_scope_count >= 1."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    base = tmp_path / "base"
+    repo = tmp_path / "repo"
+    for d in (base, repo):
+        _write(d, "pyproject.toml", '[project]\nname = "badutf8"\n')
+    (base / "mod.py").write_bytes(b"\xff\xfe\x00\x00bad")
+    _write(repo, "mod.py", "def ok():\n    return 1\n")
+
+    root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=str(root / "src"))
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "blastradius.cli", "check",
+            "--repo", str(repo), "--baseline", str(base), "--json",
+        ],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert proc.returncode == 0
+    data = json.loads(proc.stdout)
+    assert data["overall_status"] == "indeterminate"
+    assert data["unknown_scope_count"] >= 1
+    assert "Traceback" not in proc.stderr
