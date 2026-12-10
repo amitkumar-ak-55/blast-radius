@@ -467,7 +467,7 @@ def test_cli_init_launcher_and_absolute_path_modes(
 def _read_hook_commands(settings_path: Path) -> list[str]:
     data = json.loads(settings_path.read_text(encoding="utf-8"))
     cmds: list[str] = []
-    for entry in data.get("hooks", {}).get("PreToolUse", []):
+    for entry in data.get("hooks", {}).get("Stop", []):
         for hook in entry.get("hooks", []):
             cmd = str(hook.get("command", ""))
             if "pre_edit_guard.py" in cmd:
@@ -606,7 +606,7 @@ def test_cli_init_portable_hook_interpreter_selection(
 
     # Unrelated user hook was preserved throughout all transitions
     raw_entries = json.loads(settings_path.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
-    assert len(raw_entries) == 2
+    assert len(raw_entries) == 1
     assert any(
         h.get("command") == "echo keep-me"
         for entry in raw_entries
@@ -625,7 +625,7 @@ def test_claude_pre_edit_hook_behavior_and_speed(tmp_path: Path) -> None:
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module.split(".")[0])
-    assert imported <= {"__future__", "json", "re", "sys", "pathlib", "typing"}
+    assert imported <= {"__future__", "json", "re", "sys", "pathlib", "typing", "subprocess"}
 
     (tmp_path / ".git").mkdir()
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
@@ -678,15 +678,13 @@ def test_claude_pre_edit_hook_behavior_and_speed(tmp_path: Path) -> None:
         {"tool_name": "Edit", "tool_input": {"file_path": str(tmp_path / "b.py")}},
         cwd=tmp_path,
     )
-    assert nudge is not None
-    assert "high fan-in" in nudge["hookSpecificOutput"]["additionalContext"]
+    assert nudge is None
 
     bash_nudge = claude_pre_edit.evaluate_hook_payload(
         {"tool_name": "Bash", "tool_input": {"command": "echo 'x = 1' >> c.py"}},
         cwd=tmp_path,
     )
-    assert bash_nudge is not None
-    assert "c.py" in bash_nudge["hookSpecificOutput"]["additionalContext"]
+    assert bash_nudge is None
 
     # 4. In-process evaluation speed well below 15ms budget
     timings: list[float] = []
@@ -696,3 +694,25 @@ def test_claude_pre_edit_hook_behavior_and_speed(tmp_path: Path) -> None:
         claude_pre_edit.evaluate_hook_payload(sample, cwd=tmp_path)
         timings.append(time.perf_counter() - t0)
     assert sorted(timings)[10] < 0.015
+
+
+def test_stop_hook_reports_only_confirmed_consumer(tmp_path: Path) -> None:
+    from blastradius.cli import main as cli_main
+    from blastradius.hooks.claude_pre_edit import evaluate_hook_payload
+
+    (tmp_path / "pyproject.toml").write_text('[project]\nname="hook"\n', encoding="utf-8")
+    source = tmp_path / "service.py"
+    source.write_text("def save(x): return x\n", encoding="utf-8")
+    (tmp_path / "use.py").write_text("from service import save\nsave(1)\n", encoding="utf-8")
+    for args in (["init", "-q"], ["add", "."],
+                 ["-c", "user.name=test", "-c", "user.email=a@b", "commit", "-qm", "base"]):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True)
+    assert cli_main(["init", "--repo", str(tmp_path), "--client", "claude", "--yes"]) == 0
+    event = {"hook_event_name": "Stop"}
+    assert evaluate_hook_payload(event, cwd=tmp_path) is None
+    source.write_text("def save(x, tenant): return x\n", encoding="utf-8")
+    advisory = evaluate_hook_payload(event, cwd=tmp_path)
+    assert advisory and "use.py:2" in advisory["reason"]
+    assert evaluate_hook_payload({**event, "stop_hook_active": True}, cwd=tmp_path) is None
+    (tmp_path / "use.py").write_text("from service import save\nsave(1, 2)\n", encoding="utf-8")
+    assert evaluate_hook_payload(event, cwd=tmp_path) is None

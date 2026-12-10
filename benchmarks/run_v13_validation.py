@@ -139,6 +139,28 @@ def _run_watch_fortress_readonly(wf_root: Path, expected_commit: str) -> dict[st
     }
 
 
+def _wrapper_counts(root: Path) -> dict[str, Any]:
+    """Count adapter calls using in-memory facts and exclude raw fetch observations."""
+    from collections import Counter
+
+    from blastradius.http_wrapper_trace import trace_http_wrapper_calls
+    from blastradius.indexer import index_repo
+    from blastradius.resolver import _resolve_ts_module_file
+
+    facts = index_repo(root)
+    calls = trace_http_wrapper_calls(
+        facts, lambda f, m: _resolve_ts_module_file(f, m, facts, []), root,
+    )
+    wrappers = [c for c in calls if c.receiver != "fetch"]
+    return {
+        "resolved": sum(c.status == "resolved" for c in wrappers),
+        "indeterminate": sum(c.status == "indeterminate" for c in wrappers),
+        "resolved_methods": dict(sorted(Counter(
+            c.method for c in wrappers if c.status == "resolved"
+        ).items())),
+    }
+
+
 def _evaluate_all_gates(
     contract_suite: dict[str, Any],
     wire_and_schema: dict[str, Any],
@@ -272,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
         wf_res = _run_watch_fortress_readonly(
             args.watch_fortress, str(manifest["watch_fortress_commit"])
         )
+        wf_res["wrapper_calls"] = _wrapper_counts(args.watch_fortress)
+        wf_res["passed"] = wf_res["passed"] and wf_res["wrapper_calls"]["resolved"] > 0
         report["watch_fortress_readonly"] = wf_res
 
     all_ok = _evaluate_all_gates(contract_suite, wire_and_schema, manifest, wf_res=wf_res)

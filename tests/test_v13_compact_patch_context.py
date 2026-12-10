@@ -267,6 +267,9 @@ def _stdio_probe(
     repo: Path,
     serve_args: list[str],
     tool_call: dict[str, object] | None = None,
+    *,
+    extra_calls: list[dict[str, object]] | None = None,
+    responses: list[dict[str, object]] | None = None,
 ) -> tuple[list[str], int, dict[str, object] | None]:
     import json
     import os
@@ -333,6 +336,13 @@ def _stdio_probe(
             proc.stdin.write(json.dumps(call_msg) + "\n")
             proc.stdin.flush()
             call_msg = _read_id(3)
+        for request_id, params in enumerate(extra_calls or [], start=4):
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": request_id,
+                                        "method": "tools/call", "params": params}) + "\n")
+            proc.stdin.flush()
+            response = _read_id(request_id)
+            if responses is not None:
+                responses.append(response)
         proc.stdin.close()
         proc.wait(timeout=10)
     finally:
@@ -472,3 +482,68 @@ def test_core_compact_truncation_preserves_recovery_hint_and_layer_2_modules(
         assert hidden not in hint
     assert "layer_2_modules" in res
     assert isinstance(res["layer_2_modules"], list)
+
+
+def test_compact_views_and_shared_snapshot(tmp_path: Path) -> None:
+    from blastradius.repo_contract_checks import run_repo_contract_checks
+    from blastradius.snapshot_service import ensure_graph_state
+
+    _write(tmp_path, "pyproject.toml", '[project]\nname="sample"\n')
+    _write(tmp_path, "target.py", "def f(x): return x\n")
+    _write(tmp_path, "use.py", "from target import f\ndef g(): return f(2)\n")
+    args = {"target.py": "def f(): return 1\n"}
+    cold = run_repo_contract_checks(tmp_path, baseline_sources=args, persist_cache=False)
+    assert not (tmp_path / ".blastradius").exists()
+    assert cold == run_repo_contract_checks(tmp_path, baseline_sources=args)
+    graph, _, _ = ensure_graph_state(tmp_path)
+    for view in ("summary", "patch"):
+        result = run_get_blast_radius(
+            "target.py", 1, repo_path=str(tmp_path), output_profile="compact", view=view
+        )
+        assert result["sites_by_file"]["use.py"]
+        assert "groups" not in result
+        assert result["risk_heuristic"] is True
+        assert "risk" not in result
+        assert ("windows_by_file" in result) == (view == "patch")
+    assert run_get_blast_radius("target.py", 1, repo_path=str(tmp_path))["risk_heuristic"]
+    assert graph is ensure_graph_state(tmp_path)[0]
+
+
+def test_stdio_per_call_compact_views(tmp_path: Path) -> None:
+    """One MCP process switches views per call and rejects unsupported views."""
+    import json
+
+    from benchmarks.eval_modes import measure_mcp_schema_overhead
+
+    _write(tmp_path, "pyproject.toml", '[project]\nname="sample"\n')
+    _write(tmp_path, "target.py", "def f(x): return x\n")
+    _write(tmp_path, "use.py", "from target import f\ndef g(): return f(2)\n")
+    responses: list[dict[str, object]] = []
+    calls: list[dict[str, object]] = [
+        {"name": "get_blast_radius", "arguments": {
+            "filepath": "target.py", "modified_lines": 1, "view": view,
+        }} for view in ("summary", "evidence", "patch", "invalid", "summary")
+    ]
+    names, _, _ = _stdio_probe(
+        tmp_path, ["--output-profile", "compact"],
+        extra_calls=calls, responses=responses,
+    )
+    assert len(names) == 5
+    payloads = []
+    for response in responses:
+        result = response["result"]
+        assert isinstance(result, dict) and not result.get("isError")
+        payloads.append(json.loads(result["content"][0]["text"]))
+    summary, evidence, patch_view, invalid, repeated = payloads
+    assert summary["risk_heuristic"] is True
+    assert "windows_by_file" not in summary and "groups" not in summary
+    assert "risk" not in summary
+    assert evidence["risk"]["heuristic"] is True
+    assert evidence["source"]
+    assert patch_view["windows_by_file"]
+    assert "groups" not in patch_view
+    assert invalid == {"error": "view must be summary, evidence, or patch", "truncated": False}
+    assert repeated == summary
+    overhead = measure_mcp_schema_overhead()
+    assert overhead["tool_count"] == 5
+    assert overhead["chars"] <= 3663 and overhead["est_tokens"] <= 964

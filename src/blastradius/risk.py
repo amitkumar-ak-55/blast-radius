@@ -288,6 +288,7 @@ def score_prediction(
         "hidden_contracts": [_contract_to_dict(c) for c in contracts[:cap]],
         "risk_level": _risk_level_for_score(risk_score),
         "risk_score": risk_score,
+        "risk_heuristic": True,
         "source_definitions": source_definitions,
         "test_files": [
             {

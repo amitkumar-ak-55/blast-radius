@@ -28,7 +28,7 @@ def test_missing_baseline_and_verified_empty_diff(tmp_path: Path, capsys) -> Non
     subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
                     "commit", "-qm", "baseline"], cwd=tmp_path, check=True)
     assert main(cmd + ["--strict"]) == 0
-    assert json.loads(capsys.readouterr().out)["overall_status"] == "compatible"
+    assert json.loads(capsys.readouterr().out)["overall_status"] == "not_applicable"
 
 
 def test_compact_warning_flood() -> None:

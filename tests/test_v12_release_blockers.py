@@ -70,7 +70,7 @@ def test_claude_hook_preserves_neighbor_user_hooks_and_preexisting_files(
     after_init = json.loads((tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8"))
     commands_init = [
         h["command"]
-        for group in after_init["hooks"]["PreToolUse"]
+        for group in after_init["hooks"]["PreToolUse"] + after_init["hooks"]["Stop"]
         for h in group.get("hooks", [])
     ]
     assert "python scripts/my_pre_edit_guard.py" in commands_init

@@ -455,7 +455,7 @@ def test_uninstall_missing_fragments_preserve_user_files(
     )
     settings_path = repo / ".claude" / "settings.json"
     settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    settings["hooks"]["PreToolUse"] = []
+    settings["hooks"]["Stop"] = []
     settings_path.write_text(json.dumps(settings, indent=4) + "\n", encoding="utf-8")
     before_claude = claude_path.read_text(encoding="utf-8")
     before_settings = settings_path.read_text(encoding="utf-8")

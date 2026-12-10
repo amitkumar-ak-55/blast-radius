@@ -53,7 +53,7 @@ def _setup_http_monorepo(
         repo,
         "svc_a/routes.py",
         "from fastapi import APIRouter\nrouter = APIRouter()\n"
-        '@router.get("/items")\ndef list_items():\n    return []\n',
+        '@router.get("")\ndef list_items():\n    return []\n',
     )
     alias_block = (
         '\n@app.get("/api/v1/items")\ndef list_items_compat():\n    return []\n'
@@ -64,7 +64,7 @@ def _setup_http_monorepo(
         repo,
         "svc_a/app.py",
         "from fastapi import FastAPI\nfrom svc_a.routes import router\napp = FastAPI()\n"
-        f'app.include_router(router, prefix="{prefix}")\n{alias_block}',
+        f'app.include_router(router, prefix="{prefix}/items")\n{alias_block}',
     )
     _w(repo, "svc_a/Dockerfile", "EXPOSE 8001\n")
     _w(
@@ -94,9 +94,11 @@ def _setup_http_monorepo(
         repo,
         "frontend/src/client.ts",
         (
-            "export async function req(method: string, path: string) {\n"
-            '  return fetch("/api" + path, { method });\n}\n'
-            'export const api = { get: (path: string) => req("GET", path) };\n'
+            "export async function req(path: string, options: RequestInit) {\n"
+            '  if (options.body) { void options.body; }\n'
+            '  const headers = options.headers;\n'
+            '  return fetch("/api" + path, { ...options, headers });\n}\n'
+            'export const api = { get: (path: string) => req(path, { method: "GET" }) };\n'
         ),
     )
     extra = f"  {extra_client_expr}\n" if extra_client_expr else ""

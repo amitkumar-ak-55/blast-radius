@@ -124,6 +124,7 @@ def project_blast_radius_compact(
     *,
     affected_objs: list[Any] | None = None,
     repo_root: Path | None = None,
+    view: Literal["summary", "evidence", "patch"] = "summary",
     include_windows: bool = True,
     grouping: Literal["ungrouped", "grouped"] = "grouped",
     max_tokens: int = 3500,
@@ -149,6 +150,8 @@ def project_blast_radius_compact(
         "sites_by_file": sites_by_file,
         "total_affected": int(full_res.get("total_affected", 0)),
     }
+    if view == "summary":
+        out["next_action"] = "Inspect the listed sites; use patch view for source windows."
     if has_cols:
         out["col_encoding"] = "utf8_bytes"
     if source_defs:
@@ -157,8 +160,11 @@ def project_blast_radius_compact(
             for d in source_defs
             if isinstance(d, dict)
         ]
-    if full_res.get("risk_level") is not None or full_res.get("risk_score") is not None:
+    if full_res.get("risk_score") is not None or full_res.get("risk_heuristic"):
+        out["risk_heuristic"] = True
+    if view == "evidence" and full_res.get("risk_score") is not None:
         out["risk"] = {
+            "heuristic": True,
             "level": full_res.get("risk_level"),
             "score": full_res.get("risk_score"),
         }
@@ -190,7 +196,7 @@ def project_blast_radius_compact(
         else:
             out[skey] = val
 
-    if grouping == "grouped" and repo_root is not None:
+    if view == "evidence" and grouping == "grouped" and repo_root is not None:
         py_files = [f for f in sites_by_file if f.endswith(".py")]
         file_sources = {
             f: raw for f in py_files if (raw := _read_contained_bytes(repo_root, f)) is not None
@@ -216,7 +222,7 @@ def project_blast_radius_compact(
         if grouped["exceptions"]:
             out["exceptions"] = grouped["exceptions"]
 
-    if include_windows and repo_root is not None:
+    if view == "patch" and include_windows and repo_root is not None:
         confirmed_lines = {
             rel: [s["line"] for s in slist if s["conf"] != "name-match-only"]
             for rel, slist in sites_by_file.items()
@@ -296,6 +302,10 @@ def project_verify_compact(full_res: dict[str, Any]) -> dict[str, Any]:
         }
 
     for key in (
+        "checks_summary",
+        "applicable",
+        "checked_scope_count",
+        "unknown_scope_count",
         "actual_changed_files",
         "contract_checks",
         "file_recall",

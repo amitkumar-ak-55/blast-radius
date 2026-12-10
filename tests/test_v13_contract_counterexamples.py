@@ -397,6 +397,10 @@ def test_docs_byte_identical_and_cli_check_exit_codes(tmp_path: Path) -> None:
     assert proc_ok.returncode == 0
     payload_ok = json.loads(proc_ok.stdout)
     assert payload_ok["overall_status"] == "compatible"
+    assert payload_ok["checks_summary"] == {
+        "typecheck": "skipped", "tests": "skipped", "contract_checks": "passed",
+        "diff_containment": "skipped", "change_classification": "skipped",
+    }
 
 
 @pytest.mark.parametrize("suffix", ["/item", ""])
@@ -633,10 +637,10 @@ def test_python_local_shadowing_and_jsx_children_and_http_guards(tmp_path: Path)
         repo_root=repo,
     )
     assert not any(t.path == "/api/wrong" and t.status == "resolved" for t in traced)
-    assert not any(
+    assert any(
         t.path == "/api/real" and t.status == "resolved" and t.method == "GET" for t in traced
     )
-    assert any(t.file == "frontend/src/use.ts" and t.status == "indeterminate" for t in traced)
+    assert not any(t.path == "/api/wrong" for t in traced)
 
 
 def test_unreadable_utf8_baseline_emits_valid_json_without_crash(tmp_path: Path) -> None:
@@ -667,3 +671,30 @@ def test_unreadable_utf8_baseline_emits_valid_json_without_crash(tmp_path: Path)
     assert data["overall_status"] == "indeterminate"
     assert data["unknown_scope_count"] == 1
     assert "Traceback" not in proc.stderr
+
+@pytest.mark.parametrize(("opts", "method"), [
+    ("{ ...opts, headers }", "GET"),
+    ('{ ...opts, method: "POST" }', "POST"),
+    ('{ method: "GET", ...extras }', None),
+    ("{ method: selectVerb() }", None),
+])
+def test_adapter_method_evidence(tmp_path: Path, opts: str, method: str | None) -> None:
+    _write(tmp_path, "client.ts",
+           "function send(p: string, opts: any) { return fetch(`/api${p}`, " + opts + "); }\n"
+           'const api = { get: (p: string) => send(p, {method: "GET"}) };\n'
+           'api.get("/records");\n')
+    calls = trace_http_wrapper_calls(index_repo(tmp_path), lambda *_: None, tmp_path)
+    call, = [c for c in calls if c.receiver == "api.get"]
+    if method:
+        assert (call.status, call.method, call.path) == ("resolved", method, "/api/records")
+    else:
+        assert call.status == "indeterminate"
+
+
+def test_empty_contract_scope_is_not_applicable() -> None:
+    from blastradius.contract_checks import summarize_contract_findings
+
+    result = summarize_contract_findings([])
+    assert result["overall_status"] == "not_applicable"
+    assert result["applicable"] is False
+    assert result["checks_summary"]["contract_checks"] == "not_applicable"

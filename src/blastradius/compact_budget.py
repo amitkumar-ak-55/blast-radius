@@ -20,6 +20,7 @@ def fit_compact_budget(
     if estimate_tokens(out) <= limit:
         return out
 
+    out.pop("next_action", None)
     if out.pop("windows_by_file", None):
         out["windows_omitted"] = sum(map(len, sites.values())) + out.get("windows_omitted", 0)
     for key in ("groups", "exceptions", "contracts", "risk", "source"):

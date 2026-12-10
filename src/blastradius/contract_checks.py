@@ -60,12 +60,22 @@ def summarize_contract_findings(
     has_break = any(f.status == "confirmed_break" for f in sorted_f)
     total_unknown = unknown_scope_count + sum(1 for f in sorted_f if f.status == "indeterminate")
     checked = sum(1 for f in sorted_f if f.status != "indeterminate")
-    overall: ContractStatus = (
-        "confirmed_break"
-        if has_break
-        else ("indeterminate" if total_unknown > 0 else "compatible")
-    )
+    overall = "compatible" if checked else "not_applicable"
+    if total_unknown:
+        overall = "indeterminate"
+    if has_break:
+        overall = "confirmed_break"
     return {
+        "applicable": bool(checked or sorted_f),
+        "checks_summary": {
+            "contract_checks": {"compatible": "passed", "confirmed_break": "failed"}.get(
+                overall, overall
+            ),
+            "diff_containment": "skipped",
+            "typecheck": "skipped",
+            "tests": "skipped",
+            "change_classification": "skipped",
+        },
         "checked_scope_count": checked,
         "findings": [f.to_dict() for f in sorted_f],
         "overall_status": overall,

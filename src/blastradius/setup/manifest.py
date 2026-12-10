@@ -251,7 +251,7 @@ def owned_fragment_present(repo_root: Path, entry: ManifestEntry) -> bool:
         except ValueError:
             return False
         hooks = data.get("hooks")
-        pre_tool = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
+        pre_tool = hooks.get("Stop") if isinstance(hooks, dict) else None
         if not isinstance(pre_tool, list):
             return False
         return any(

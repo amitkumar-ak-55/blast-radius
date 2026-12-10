@@ -431,8 +431,9 @@ def verify_edit_impact_result(
         else:
             check_targets = [(h.file, h.lines) for h in diff_hunks]
         ast_classifications, needs_escalation = reconcile_change_types(check_targets, repo_root)
+        containment_checked: set[str] = set()
         diff_containment_warnings = check_diff_containment(
-            diff_hunks, check_targets, graph, repo_root
+            diff_hunks, check_targets, graph, repo_root, containment_checked
         )
 
     target_file_set = {target} if target is not None else set()
@@ -580,6 +581,19 @@ def verify_edit_impact_result(
         "calibration_recorded": calibration_recorded,
         "change_type_mismatch_warnings": change_type_mismatch_warnings,
         "contract_checks": contract_checks,
+        "applicable": contract_checks["applicable"],
+        "checked_scope_count": contract_checks["checked_scope_count"],
+        "unknown_scope_count": contract_checks["unknown_scope_count"],
+        "checks_summary": {
+            **contract_checks["checks_summary"],
+            "typecheck": "failed" if tc_result.status == "errors_found" else tc_result.status,
+            "tests": ("failed" if actual_failed_set else "passed" if actual_passed_set
+                      else "indeterminate" if test_output else "skipped"),
+            "change_classification": ("failed" if any(c.mismatch for c in ast_classifications)
+                                      else "passed" if ast_classifications else "not_applicable"),
+            "diff_containment": ("failed" if diff_containment_warnings else
+                                 "passed" if containment_checked else "not_applicable"),
+        },
         "diff_containment_warnings": diff_containment_warnings,
         "file_precision": file_precision,
         "file_recall": file_recall,

@@ -1,16 +1,12 @@
 # BlastRadius
 
-Static call-graph and blast-radius analysis for Python and TypeScript/TSX coding agents, packaged as an installable agent skill (`SKILL.md`) backed by a local MCP server.
+For supported static boundaries (cross-layer HTTP routes, imports, and conservative Python/TSX contracts), BlastRadius identifies specific missed consumers with evidence and explicitly surfaces when analysis is incomplete.
 
-Before an agent modifies a shared function, class, or method, BlastRadius identifies downstream call sites, transitive dependents, and affected test files so the change and its callers can be updated in a single pass.
+## Version 1.3.0
 
-BlastRadius answers one question: *if this code changes, what else must change and which tests verify it?* It is not a code explanation tool and does not replace a type checker or test suite.
+Run `blastradius check --repo .` at handoff to compare supported contracts with the Git baseline. The report distinguishes a confirmed break, successful checks, incomplete analysis, and a change with no applicable checks. Use `--json` for coverage counts and individual check statuses.
 
-## What's New in v1.1.0 / v1.1.1
-
-- **ORM & Database Table Contracts (`db_contract`):** Tracks SQLAlchemy models (including `__table_args__ = {"schema": ...}`), Alembic migrations (including `bulk_insert`, `create_foreign_key`, `drop_constraint`, `create_unique_constraint`, `op.execute`), `schema.prisma` models (`.prisma`), Drizzle tables, legacy `Model.query`, and explicit SQL execution sinks (`text`, `execute`, `$queryRaw`, `query`) via canonical `TABLE:<name>` hubs.
-- **Dataclass, `TypedDict` & `NamedTuple` Precision (`v1.1.1` inheritance & test-recall fix):** Models field-level schema slots (including inherited `@dataclass` and `TypedDict` subclasses), base-class/inherited-field breaking checks, and additive-compatible pruning that preserves mapped `test_files` (`namedtuple(...)` / `typing.NamedTuple` treated as positional-breaking).
-- **Next.js App Router Server Actions (`"use server"`):** Extracts module-level and inline `"use server"` actions (including `export { impl as alias }` re-exports), binds `<form action={...}>`, `<button formAction={...}>`, `useActionState` / `useFormState`, and direct `await action(...)` calls as `server_action` edges (`rpc` contracts), and stops `"use client"` boundary checks cleanly at valid `"use server"` modules while still flagging `server-only` imports.
+For obvious changes, use native search and batch editing. Request the MCP consumer map when callers or boundaries are unclear. Compact output defaults to locations. Start the server with `--output-profile compact --view patch` for source windows, or `--view evidence` for observed call shapes. Risk scores are heuristic. Architecture and traceback tools are optional exploration features of the full profile.
 
 ## Known Limitations
 
@@ -39,13 +35,13 @@ Graphify builds a repository-wide graph aimed at architecture navigation and exp
 ### 1. Install
 
 ```bash
-pip install blastradius-skill==1.2.0
+pip install blastradius-skill==1.3.0
 ```
 
 Or run the MCP server directly from PyPI without a permanent install:
 
 ```bash
-uvx --from blastradius-skill==1.2.0 blastradius-skill serve
+uvx --from blastradius-skill==1.3.0 blastradius-skill serve
 ```
 
 For local development from a clone:
@@ -87,7 +83,7 @@ blastradius init --dry-run --client all --repo . --json
 | Codex CLI | `.codex/config.toml` | `AGENTS.md` | `.agents/skills/blastradius/` |
 | Gemini CLI | `.gemini/settings.json` | `GEMINI.md` | `.gemini/skills/blastradius/` |
 
-The Claude hook uses a portable Python interpreter by default; `--absolute-path`
+The Claude Stop hook runs the repo-local checker at handoff and reports a confirmed break with its consumer location. It uses a portable Python interpreter by default; `--absolute-path`
 pins the interpreter that runs `.blastradius/hooks/pre_edit_guard.py`. The MCP
 command always points at the repo-local launcher so no global executable is
 required. Generated MCP configs contain this machine's absolute launcher path;
@@ -118,7 +114,7 @@ Or use `.mcp.json` (included in this repository):
       "command": "uvx",
       "args": [
         "--from",
-        "blastradius-skill==1.2.0",
+        "blastradius-skill==1.3.0",
         "blastradius-skill",
         "serve"
       ]
@@ -130,7 +126,7 @@ Or use `.mcp.json` (included in this repository):
 Or register via Claude Code CLI:
 
 ```bash
-claude mcp add blastradius -- uvx --from blastradius-skill==1.2.0 blastradius-skill serve
+claude mcp add blastradius -- uvx --from blastradius-skill==1.3.0 blastradius-skill serve
 ```
 
 ### 3. Install the agent skill
@@ -326,7 +322,7 @@ On commit `42bf481693` (`@dataclass FileFacts` additive field expansion, `actual
 
 ### Live Agent A/B Harness
 
-[benchmarks/run.py](benchmarks/run.py) also provides `--mode agent` to compare `without_tools` vs. `with_tools` end-to-end using `codex exec`. Full live A/B results are not yet published because local `codex exec` runs hit the machine's usage cap during Phase 4; no unmeasured turn or token savings are claimed here. Users with an available `codex` CLI quota can run the agent A/B harness against the synthetic full-stack fixture with `--suite fullstack --mode agent`.
+[benchmarks/run.py](benchmarks/run.py) also provides `--mode agent` to compare `without_tools` vs. `with_tools` end-to-end using `codex exec`. The offline contract suite checks seeded changes against exact consumer locations. Historical live sessions below compare agent outcomes. The v1.3 offline suite does not measure model token savings.
 
 Reproduce locally:
 
@@ -376,7 +372,7 @@ On a capable batching model (`codex`, `gpt-5.6-luna`, `model_reasoning_effort="l
 | **Task 3: 2-line literal Tailwind tweak** (`AuctionPanel.jsx`) | Previous `v1.1.2` routing (A) | `2 / 2` | `2.0` | `0` (`2 / 2` skipped) | `66,602.0` (`7,850.0` / `58,752.0`) | `696.5` | `33.8s` |
 | **Task 3: 2-line literal Tailwind tweak** (`AuctionPanel.jsx`) | **New `v1.2.0` routing (B)** | **`2 / 2`** | `2.0` | **`0` (`2 / 2` skipped)** | `66,201.0` (`12,633.0` / `53,568.0`) | `701.5` | `25.8s` |
 
-*All 12 `v1.2.0` sessions passed independent automated grading with `0` out-of-scope diff lines. Takeaway: BlastRadius yields large turn/token/speedup wins when models would otherwise loop over multi-file search (`hy4-flash-free`), and acts as a deterministic safety/completeness check (with zero trivial-edit overhead) on capable batching models (`gpt-5.6-luna`).*
+Both arms passed the capable-model local refactors. Tool use increased input tokens and wall time on those tasks, with no measured improvement in correctness. The weak-model discovery result applies to the evaluated workload. Neither trial measures v1.3 post-edit verification.
 
 ## License
 
