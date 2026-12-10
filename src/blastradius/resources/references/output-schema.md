@@ -299,13 +299,20 @@ Results are sorted by confidence (`direct` -> `via-import` -> `name-match-only`)
 
 - `full` (default): Emits the full nested schema shown above (`affected`, `callers`, `typecheck_skipped_scope`, etc.).
 - `compact`: Returns compact JSON (`structured_output=False` when supported by the MCP SDK) with exact file-grouped entries:
-  - `get_blast_radius`: `sites_by_file` (`{file: [{"conf", "kind", "line", "start"?, "end"?, "symbol"?, "anchor_unique"?, "anchor_omitted_reason"?}]}`), `col_encoding: "utf8_bytes"` when `start`/`end` UTF-8 byte offsets are present, optional `groups` (`template`, `occurrences_by_file`, `equivalence: "same_observed_shape"`), `exceptions` (starred/irregular sites), `windows_by_file` (adaptive merged line blocks), `windows_omitted`, plus safety fields (`test_files`, `blind_spots`, `boundary_violations`, `stale_files`, `warnings`, `layer_2_modules`). `anchor_unique: false` marks any site whose line is not unique in its file (`anchor_omitted_reason` explains why).
+  - `get_blast_radius`: select `view` per MCP call (or the server startup default). All views retain locations (`sites_by_file`), confidence, counts, tests, contracts, safety fields, truncation and omitted counts, subject to the token budget. `risk_heuristic: true` labels risk metadata without implying a predictive guarantee.
+    - `summary` (default): locations, counts, safety fields and a next-action hint; no duplicate groups or `windows_by_file`, and no numeric risk prose.
+    - `evidence`: declaration/consumer proof and observed AST-shape `groups` with irregular `exceptions`; numeric risk is under `risk` with `heuristic: true`.
+    - `patch`: deduplicated shortest-unique adaptive `windows_by_file`, occurrence spans and `windows_omitted`. `col_encoding: "utf8_bytes"` describes `start`/`end` offsets; `anchor_unique: false` and `anchor_omitted_reason` explain ambiguous anchors.
+    - Invalid `view` values return a structured error. Full output accepts valid views without changing its schema.
   - `get_symbol_context`: `callers_by_file`, `definitions` (empty/false fields and `docstring` omitted), `symbol`, `total_callers`, optional `ambiguous`, `truncated`, `warnings`.
   - `verify_edit_impact`: `baseline_status`, `typecheck_status`, `skipped_by_reason` (grouped skip reasons -> sorted unique paths), plus non-empty verification metrics and diagnostics.
 
 ### Contract counterexamples (`contract_checks`, `verify_edit_impact` & `blastradius check`)
 
-- `overall_status`: `"confirmed_break" | "indeterminate" | "compatible"` (`confirmed_break` if any finding broke; `indeterminate` if any scope/binding is unknown with zero breaks; `compatible` otherwise).
+- `overall_status`: `"confirmed_break" | "indeterminate" | "compatible" | "not_applicable"` (`confirmed_break` if any finding broke; `indeterminate` if any scope/binding is unknown with zero breaks; `compatible` when one or more checks passed and no unknowns remain, otherwise `not_applicable`).
 - `checked_scope_count` (`int`): Number of findings evaluated with statically clear bindings/ownership.
 - `unknown_scope_count` (`int`): Number of abstained (`"indeterminate"`) findings or unresolved scopes.
 - `findings` (`list[dict]`): Deterministic list of `{evidence, file, kind, line, reason, status}`, where `kind` includes `"http_contract"`, `"python_signature"`, `"jsx_props"`, and `"unused_prop_observation"` (for untyped `.jsx` props no longer read in the component body, never emitted as `"confirmed_break"`).
+
+- `applicable` (`bool`): false when no applicable checks ran and no unknown scope remains (`checked_scope_count == 0`, `unknown_scope_count == 0`, status `not_applicable`). `compatible` requires at least one supported check to pass with no breaks or unknowns.
+- `checks_summary`: independent statuses for `diff_containment`, `contract_checks`, `typecheck`, `tests`, and `change_classification`: `passed`, `failed`, `skipped`, `indeterminate`, or `not_applicable`. A skipped or inapplicable dimension is never counted as passed. CLI contract-only checks mark the other dimensions skipped.

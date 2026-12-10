@@ -16,6 +16,15 @@ def main() -> int:
     if str(src_dir) not in sys.path:
         sys.path.insert(0, str(src_dir))
 
+    from blastradius.setup.resources import ROUTING_RULE
+
+    for rel in ("SKILL.md", "references/output-schema.md"):
+        packaged = src_dir / "blastradius/resources" / rel
+        if (repo_root / rel).read_bytes() != packaged.read_bytes():
+            raise ValueError(f"Packaged resource differs: {rel}")
+    if ROUTING_RULE not in (repo_root / "SKILL.md").read_text(encoding="utf-8"):
+        raise ValueError("Installed routing policy is missing from the skill")
+
     trigger_file = repo_root / "evals" / "trigger-evals" / "cases.json"
     triggers = json.loads(trigger_file.read_text(encoding="utf-8"))
     if len(triggers["positive"]) < 10 or len(triggers["negative"]) < 10:

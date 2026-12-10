@@ -80,6 +80,7 @@ def _collect_import_aliases(
 def run_repo_contract_checks(
     repo_root: Path,
     *,
+    persist_cache: bool = True,
     changed_files: set[str] | None = None,
     baseline_sources: dict[str, str] | None = None,
     baseline_dir: Path | None = None,
@@ -98,15 +99,18 @@ def run_repo_contract_checks(
     from blastradius.resolver import _resolve_ts_module_file, resolve_references
     from blastradius.service_ownership import build_ownership_index
 
-    curr_facts = index_repo(repo_root)
-    curr_res = resolve_references(curr_facts, repo_root=repo_root)
+    from blastradius.snapshot_service import ensure_graph_state
+
+    graph, _, stale = ensure_graph_state(repo_root, persist_cache=persist_cache)
+    curr_facts = graph._file_facts
+    curr_res = graph.resolution
     ownership = build_ownership_index(curr_facts, repo_root)
 
     base_sources: dict[str, str] = {}
     base_facts: dict[str, FileFacts] | None = None
     base_root = repo_root
     targets = set(changed_files or ())
-    unknown_scope = 0
+    unknown_scope = len(stale)
     unreadable_findings: list[ContractFinding] = []
     discovery_failed = baseline_dir is not None and not baseline_dir.is_dir()
     if baseline_dir is not None and baseline_dir.is_dir():
@@ -153,7 +157,8 @@ def run_repo_contract_checks(
         if not targets and git_bin is not None:
             try:
                 proc = subprocess.run(
-                    [git_bin, "-C", str(repo_root), "status", "--porcelain", "-z"],
+                    [git_bin, "--no-optional-locks", "-C", str(repo_root),
+                     "status", "--porcelain", "-z"],
                     capture_output=True, check=False, timeout=10,
                 )
                 discovery_failed = proc.returncode != 0

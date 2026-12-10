@@ -43,6 +43,7 @@ class UsageMetrics:
     cached_input_tokens: MetricValue = "unavailable"
     uncached_input_tokens: MetricValue = "unavailable"
     output_tokens: MetricValue = "unavailable"
+    estimated_cost_usd: MetricValue = "unavailable"
     model_visible_bytes: MetricValue = "unavailable"
 
 

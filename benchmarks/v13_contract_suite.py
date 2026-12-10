@@ -27,7 +27,7 @@ def _break_ids(cc: dict[str, Any]) -> set[tuple[str, int, str]]:
 
 def _valid_report(cc: Any) -> bool:
     statuses = ("compatible", "confirmed_break", "indeterminate")
-    if not isinstance(cc, dict) or cc.get("overall_status") not in statuses:
+    if not isinstance(cc, dict) or cc.get("overall_status") not in (*statuses, "not_applicable"):
         return False
     for key in ("checked_scope_count", "unknown_scope_count"):
         if type(cc.get(key)) is not int or cc[key] < 0:
@@ -44,7 +44,8 @@ def _valid_report(cc: Any) -> bool:
         return False
     if any(f["status"] == "confirmed_break" for f in findings):
         return cc["overall_status"] == "confirmed_break"
-    expected = "indeterminate" if cc["unknown_scope_count"] else "compatible"
+    expected = ("indeterminate" if cc["unknown_scope_count"] else
+                "compatible" if cc["checked_scope_count"] else "not_applicable")
     return cc["overall_status"] == expected
 
 

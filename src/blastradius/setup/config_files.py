@@ -45,11 +45,11 @@ def is_owned_claude_hook(hook: Any) -> bool:
     return _OWNED_HOOK_CMD_RE.search(cmd) is not None
 
 
-def _strip_owned_claude_hooks(pre_tool: list[Any]) -> tuple[list[Any], bool]:
-    """Remove only BlastRadius-owned hooks from PreToolUse matcher groups."""
+def _strip_owned_claude_hooks(hook_entries: list[Any]) -> tuple[list[Any], bool]:
+    """Remove only BlastRadius-owned hooks from hook event entries."""
     kept: list[Any] = []
     changed = False
-    for item in pre_tool:
+    for item in hook_entries:
         if not isinstance(item, dict) or not isinstance(item.get("hooks"), list):
             kept.append(item)
             continue
@@ -243,7 +243,7 @@ def toml_remove_table(text: str) -> str:
 
 
 def hook_command(*, absolute_path: bool) -> tuple[str, tuple[str, ...]]:
-    """Return the Claude PreToolUse command and any portability warning."""
+    """Return the Claude Stop command and any portability warning."""
     script = _OWNED_HOOK_REL
     if absolute_path:
         return (
@@ -269,57 +269,61 @@ def hook_command(*, absolute_path: bool) -> tuple[str, tuple[str, ...]]:
 
 
 def claude_settings(raw: str | None, command: str) -> str:
-    """Register only the BlastRadius PreToolUse hook, preserving user hooks."""
+    """Register only the BlastRadius Stop hook, preserving user hooks."""
+    raw = _remove_hook_event(raw, "PreToolUse") if raw else raw
     data = json_text(raw, ".claude/settings.json")
     hooks = data.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise ValueError(".claude/settings.json: hooks must be an object")
-    pre_tool = hooks.setdefault("PreToolUse", [])
-    if not isinstance(pre_tool, list):
-        raise ValueError(".claude/settings.json: hooks.PreToolUse must be a list")
-    filtered, _ = _strip_owned_claude_hooks(pre_tool)
+    hook_entries = hooks.setdefault("Stop", [])
+    if not isinstance(hook_entries, list):
+        raise ValueError(".claude/settings.json: hooks.Stop must be a list")
+    filtered, _ = _strip_owned_claude_hooks(hook_entries)
     new_entry = {
         "hooks": [{"command": command, "type": "command"}],
-        "matcher": "Edit|Write|MultiEdit|Bash",
     }
     filtered.append(new_entry)
     if raw and has_jsonc_syntax(raw):
         try:
             return surgical_set_jsonc_key(
-                raw, ".claude/settings.json", "hooks.PreToolUse", filtered
+                raw, ".claude/settings.json", "hooks.Stop", filtered
             )
         except JsoncEditError as exc:
             raise _format_snippet_error(
                 ".claude/settings.json",
-                {"hooks": {"PreToolUse": [new_entry]}},
+                {"hooks": {"Stop": [new_entry]}},
                 str(exc),
             ) from exc
-    hooks["PreToolUse"] = filtered
+    hooks["Stop"] = filtered
     return json.dumps(data, indent=2, sort_keys=True) + "\n"
 
 
 def remove_claude_hook(raw: str) -> str:
-    """Remove only BlastRadius-owned hooks from .claude/settings.json."""
+    """Remove current and legacy registrations owned by this package."""
+    return _remove_hook_event(_remove_hook_event(raw, "PreToolUse"), "Stop")
+
+
+def _remove_hook_event(raw: str, event: str) -> str:
     data = json_text(raw, ".claude/settings.json")
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
         return raw
-    pre_tool = hooks.get("PreToolUse")
-    if not isinstance(pre_tool, list):
+    hook_entries = hooks.get(event)
+    if not isinstance(hook_entries, list):
         return raw
-    kept, changed = _strip_owned_claude_hooks(pre_tool)
+    kept, changed = _strip_owned_claude_hooks(hook_entries)
     if not changed:
         return raw
     if has_jsonc_syntax(raw):
         try:
             return surgical_set_jsonc_key(
-                raw, ".claude/settings.json", "hooks.PreToolUse", kept
+                raw, ".claude/settings.json", f"hooks.{event}", kept
             )
         except JsoncEditError as exc:
             raise ValueError(
                 f"cannot surgically update JSONC in .claude/settings.json: {exc}"
             ) from exc
-    hooks["PreToolUse"] = kept
+    hooks[event] = kept
     return json.dumps(data, indent=2, sort_keys=True) + "\n"
 
 

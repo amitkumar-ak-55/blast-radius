@@ -215,6 +215,7 @@ class BlastGraph:
         repo_root: Path | None = None,
     ) -> None:
         self._graph: nx.MultiDiGraph = nx.MultiDiGraph()
+        self.resolution = resolution
         self._file_facts = file_facts
         self._identity = DeclarationIndex(file_facts)
         self._ownership_index: OwnershipIndex = build_ownership_index(

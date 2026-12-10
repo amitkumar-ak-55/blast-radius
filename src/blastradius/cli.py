@@ -14,13 +14,14 @@ from blastradius import __version__
 def _serve(
     profile: Literal["full", "core"] | None = None,
     output_profile: Literal["full", "compact"] | None = None,
+    view: Literal["summary", "evidence", "patch"] = "summary",
 ) -> int:
     from blastradius.server import main as server_main
 
-    if profile is None and output_profile is None:
+    if profile is None and output_profile is None and view == "summary":
         server_main()
     else:
-        server_main(profile=profile, output_profile=output_profile)
+        server_main(profile=profile, output_profile=output_profile, view=view)
     return 0
 
 
@@ -52,6 +53,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_serve = subparsers.add_parser("serve", help="Run the silent MCP stdio server.")
     p_serve.add_argument("--profile", choices=("full", "core"), default=None)
+    p_serve.add_argument("--view", choices=("summary", "evidence", "patch"), default="summary")
     p_serve.add_argument("--output-profile", choices=("full", "compact"), default=None)
 
     p_init = subparsers.add_parser("init", help="Configure repo-local agent clients.")
@@ -120,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     repo_arg, clients, yes, dry_run, json_output, absolute = _resolve(args)
     if args.command == "serve":
         return _serve(
+            view=args.view,
             profile=getattr(args, "profile", None),
             output_profile=getattr(args, "output_profile", None),
         )
@@ -237,7 +240,11 @@ def main(argv: list[str] | None = None) -> int:
         summary = run_repo_contract_checks(repo_root, baseline_dir=base_dir)
         if json_output:
             print(json.dumps(summary, indent=2, sort_keys=True))
-        elif summary["overall_status"] != "compatible" or summary["unknown_scope_count"] > 0:
+        elif summary["overall_status"] == "compatible":
+            print("Supported checks passed")
+        elif summary["overall_status"] == "not_applicable":
+            print("No applicable checks were performed")
+        else:
             print(
                 f"BlastRadius check [{summary['overall_status']}] "
                 f"checked={summary['checked_scope_count']} "

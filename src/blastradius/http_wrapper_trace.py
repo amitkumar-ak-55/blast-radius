@@ -8,6 +8,7 @@ from typing import Literal
 
 import tree_sitter
 
+from blastradius.http_options import Property, lookup
 from blastradius.indexer import FileFacts, module_path_for_file
 from blastradius.ts_parser import parse_ts_tree
 
@@ -43,8 +44,9 @@ class _TransportSpec:
     name: str
     params: tuple[str, ...]
     url_parts: tuple[_ExprPart, ...] | None
-    method_expr: _ExprPart | None
+    options: tree_sitter.Node | None
     dynamic_reason: str = ""
+    invalid_params: frozenset[str] = frozenset()
 @dataclass(frozen=True)
 class _AdapterMethod:
     file: str
@@ -53,12 +55,12 @@ class _AdapterMethod:
     target_file: str
     target_fn: str
     arg_bindings: tuple[tuple[_ExprPart, ...] | None, ...]
-    fixed_method: str | None = None
+    object_args: tuple[Property, ...] = ()
     direct_transport: _TransportSpec | None = None
 
 
 def _text(node: tree_sitter.Node, src: bytes) -> str:
-    return src[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+    return src[node.start_byte : node.end_byte].decode("utf-8")
 
 def _strip_quotes(raw: str) -> str:
     return raw[1:-1] if len(raw) >= 2 and raw[0] in ("'", '"', "`") and raw[-1] == raw[0] else raw
@@ -94,6 +96,8 @@ def _extract_params(fn_node: tree_sitter.Node, src: bytes) -> tuple[str, ...]:
         pat = ch.child_by_field_name("pattern") if is_param else ch
         if pat is not None and pat.type == "identifier":
             names.append(_text(pat, src))
+        elif ch.type != "comment":
+            names.append("")
     return tuple(names)
 
 
@@ -132,6 +136,29 @@ def _eval_expr_parts(
     return None, "dynamic_url"
 
 
+def _invalid_params(
+    body: tree_sitter.Node, fetch: tree_sitter.Node, params: set[str], src: bytes,
+) -> set[str]:
+    """Only preserve arguments whose pre-fetch uses cannot rebind or expose them."""
+    stack = [body]
+    invalid: set[str] = set()
+    while stack:
+        node = stack.pop()
+        if node.start_byte >= fetch.start_byte:
+            continue
+        name = _text(node, src) if node.type == "identifier" else ""
+        if name in params:
+            parent = node.parent
+            # A named sibling property of a closed literal cannot rebind its method.
+            if parent is not None and parent.type == "member_expression":
+                field = parent.child_by_field_name("property")
+                if field is not None and _text(field, src) in {"headers", "body"}:
+                    continue
+            invalid.add(name)
+        stack.extend(node.named_children)
+    return invalid
+
+
 def _extract_fetch(
     body: tree_sitter.Node, src: bytes, consts: dict[str, str],
     params: tuple[str, ...], rel: str, name: str,
@@ -144,31 +171,14 @@ def _extract_fetch(
             if fn is not None and _text(fn, src) == "fetch" and args and args.named_children:
                 nargs = args.named_children
                 url_parts, dyn = _eval_expr_parts(nargs[0], src, consts, param_set)
-                m_expr: _ExprPart | None = "GET"
-                if len(nargs) >= 2 and nargs[1].type == "object":
-                    has_trailing_sp = False
-                    for prop in nargs[1].named_children:
-                        if prop.type == "spread_element":
-                            has_trailing_sp = True
-                        elif (
-                            prop.type == "shorthand_property_identifier"
-                            and _text(prop, src) == "method"
-                            and "method" in param_set
-                        ):
-                            m_expr = _ParamSlot("method")
-                            has_trailing_sp = False
-                        elif prop.type == "pair":
-                            k = prop.child_by_field_name("key")
-                            v = prop.child_by_field_name("value")
-                            if k is not None and v is not None and _text(k, src) == "method":
-                                mp, _ = _eval_expr_parts(v, src, consts, param_set)
-                                m_expr = mp[0] if mp is not None and len(mp) == 1 else None
-                                has_trailing_sp = False
-                    if has_trailing_sp:
-                        m_expr, dyn = None, dyn or "spread_options"
-                elif len(nargs) >= 2:
-                    m_expr, dyn = None, dyn or "dynamic_options"
-                return _TransportSpec(rel, name, params, url_parts, m_expr, dyn)
+                options = nargs[1] if len(nargs) > 1 else None
+                invalid = _invalid_params(body, n, param_set, src)
+                if url_parts and any(isinstance(p, _ParamSlot) and p.name in invalid
+                                     for p in url_parts):
+                    url_parts, dyn = None, "invalidated_path"
+                return _TransportSpec(
+                    rel, name, params, url_parts, options, dyn, frozenset(invalid)
+                )
         stack.extend(reversed(n.children))
     return None
 
@@ -216,7 +226,6 @@ def _collect_file_defs(
                 continue
             mname, params = _strip_quotes(_text(k, src)), _extract_params(v, src)
             body = v.child_by_field_name("body")
-            fixed = _HTTP_METHODS.get(mname.lower())
             if body is not None and (
                 spec := _extract_fetch(body, src, consts, params, rel_file, mname)
             ):
@@ -224,16 +233,19 @@ def _collect_file_defs(
                     (_ParamSlot(p),) for p in params
                 )
                 methods[mname] = _AdapterMethod(
-                    rel_file, mname, params, rel_file, mname, sb, fixed, spec
+                    rel_file, mname, params, rel_file, mname, sb, (), spec
                 )
             elif body is not None and (cn := _find_first_call(body)) is not None:
                 fe, an = cn.child_by_field_name("function"), cn.child_by_field_name("arguments")
                 if fe is not None and fe.type == "identifier" and an is not None:
+                    invalid = _invalid_params(body, cn, set(params), src)
                     abind = tuple(
-                        _eval_expr_parts(a, src, consts, set(params))[0] for a in an.named_children
+                        _eval_expr_parts(a, src, consts, set(params) - invalid)[0]
+                        for a in an.named_children
                     )
                     methods[mname] = _AdapterMethod(
-                        rel_file, mname, params, rel_file, _text(fe, src), abind, fixed
+                        rel_file, mname, params, rel_file, _text(fe, src), abind,
+                        tuple(lookup(a, "method", {}, {}) for a in an.named_children),
                     )
         if methods:
             adapters[obj_name] = methods
@@ -280,6 +292,10 @@ def trace_http_wrapper_calls(
         if rel_file.endswith(_TS_EXTS) and (
             raw := _read_ts_bytes(rel_file, repo_root, source_overrides)
         ) is not None:
+            try:
+                raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                continue
             tree = parse_ts_tree(rel_file, raw)
             trees[rel_file] = (tree, raw)
             c, t, a, de = _collect_file_defs(rel_file, tree, raw)
@@ -389,7 +405,7 @@ def _resolve_call(
 ) -> TracedHttpCall | None:
     recv = f"{recv_var}.{am.method_name}"
     if any(a.type == "spread_element" for a in args_node.named_children):
-        return _indet(call_file, line, am.fixed_method or "GET", "spread_args", recv, symbol)
+        return _indet(call_file, line, "", "spread_args", recv, symbol)
     call_env: dict[str, tuple[_ExprPart, ...]] = {}
     for idx, pname in enumerate(am.params):
         if idx < len(args_node.named_children):
@@ -404,7 +420,7 @@ def _resolve_call(
         return None
     if tr.url_parts is None:
         rsn = tr.dynamic_reason or "dynamic_origin"
-        return _indet(call_file, line, am.fixed_method or "GET", rsn, recv, symbol)
+        return _indet(call_file, line, "", rsn, recv, symbol)
 
     t_env: dict[str, tuple[_ExprPart, ...]] = dict(call_env) if am.direct_transport else {}
     if am.direct_transport is None:
@@ -421,21 +437,19 @@ def _resolve_call(
         if not isinstance(part, _ParamSlot):
             final_parts.append(part)
         elif part.name not in t_env:
-            return _indet(call_file, line, am.fixed_method or "GET", "dynamic_url", recv, symbol)
+            return _indet(call_file, line, "", "dynamic_url", recv, symbol)
         else:
             final_parts.extend(t_env[part.name])
     if (final_path := _join_url_parts(tuple(final_parts))) is None:
-        return _indet(call_file, line, am.fixed_method or "GET", "dynamic_url", recv, symbol)
+        return _indet(call_file, line, "", "dynamic_url", recv, symbol)
 
-    method: str | None = None
-    if tr.dynamic_reason in ("spread_options", "dynamic_options") and tr.method_expr is None:
-        return _indet(call_file, line, "", tr.dynamic_reason, recv, symbol)
-    if isinstance(tr.method_expr, _ParamSlot):
-        mp = t_env.get(tr.method_expr.name)
-        if mp and len(mp) == 1 and isinstance(mp[0], str):
-            method = _HTTP_METHODS.get(mp[0].strip().lower())
-    elif isinstance(tr.method_expr, str):
-        method = _HTTP_METHODS.get(tr.method_expr.strip().lower())
-    if (method := method or am.fixed_method) is None:
-        return _indet(call_file, line, "", tr.dynamic_reason or "dynamic_method", recv, symbol)
+    objects = dict(zip(tr.params, am.object_args, strict=False)) if tr.file == am.file else {}
+    values = {k: v[0] for k, v in t_env.items() if len(v) == 1 and isinstance(v[0], str)}
+    for name in tr.invalid_params:
+        objects[name] = Property("invalidated")
+        values.pop(name, None)
+    prop = lookup(tr.options, "method", objects, values)
+    method = "GET" if prop.state == "absent" else _HTTP_METHODS.get(prop.value.lower())
+    if method is None:
+        return _indet(call_file, line, "", "dynamic_method", recv, symbol)
     return TracedHttpCall(call_file, line, method, final_path, "resolved", "", recv, symbol)

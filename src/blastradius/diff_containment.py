@@ -50,6 +50,7 @@ def check_diff_containment(
     targets: list[tuple[str, list[int]]],
     graph: BlastGraph,
     repo_root: Path,
+    checked_files: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Flag edits modifying >15 non-import lines outside targeted spans or sibling symbols."""
     target_map = dict(targets)
@@ -83,6 +84,8 @@ def check_diff_containment(
         if not allowed_spans:
             continue
 
+        if checked_files is not None:
+            checked_files.add(fpath)
         disk_file = repo_root / fpath
         import_lines = _import_lines_for_facts(pre_facts, disk_file)
         out_of_scope = [

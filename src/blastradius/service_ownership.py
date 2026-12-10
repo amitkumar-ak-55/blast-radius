@@ -1,4 +1,4 @@
-"""Service/app ownership provenance and HTTP routing decision logic.
+﻿"""Service/app ownership provenance and HTTP routing decision logic.
 
 Pure, stateless model shared by HTTP graph edges, hidden-contract aggregation,
 and Next.js rewrite scoping.  No FileFacts fields are changed here, so the cache
@@ -109,7 +109,7 @@ def build_ownership_index(
             for ep in facts.contract_endpoints
             if ep.protocol == "http" and ep.role == "server"
         ]
-        if server_eps:
+        if server_eps or facts.route_declarations:
             parent_dir = _pdir(file) or "."
             index.file_service[file] = file if parent_dir in multi_app_dirs else parent_dir
     index.service_roots = frozenset(index.file_service.values())
