@@ -243,7 +243,7 @@ def ensure_graph_state(
             )
 
     stale_files.sort(key=lambda s: s["file"])
-    if not writer(repo_root, new_cache_entries):
+    if (changed or deleted) and not writer(repo_root, new_cache_entries):
         lkg_warnings.append("cache write failed; running with in-memory index")
 
     resolution = resolve_references(file_facts, repo_root)

@@ -512,7 +512,10 @@ def test_cache_round_trip_and_version(tmp_path: Path) -> None:
     graph, _, _ = ensure_graph_state(repo)
 
     cache_raw = json.loads((repo / ".blastradius" / "cache.json").read_text(encoding="utf-8"))
-    assert cache_raw["_version"] == _CACHE_VERSION == 10
+    from blastradius.cache import load_cache
+
+    cache_raw["files"] = load_cache(repo)
+    assert cache_raw["_version"] == _CACHE_VERSION == 11
     assert len(cache_raw["files"]) >= 2
 
     # serialize_file_facts / deserialize_file_facts symmetry on a DB-carrying file.

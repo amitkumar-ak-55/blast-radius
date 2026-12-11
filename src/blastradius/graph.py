@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 import re
 from pathlib import Path
 from dataclasses import dataclass, field, replace
@@ -259,6 +259,13 @@ class BlastGraph:
             f"all declarations retained"
             for qn, files in sorted(self.identity_collisions.items())
         )
+        self._candidate_sources: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        self._candidate_groups: dict[str, list[str]] = {}
+        for group, targets in resolution.candidate_targets.items():
+            for name, file in targets:
+                node = self._node_for_edge("", name, file)
+                if node is not None:
+                    self._candidate_groups.setdefault(node, []).append(group)
         self._populate_edges(resolution.edges)
         self._env_by_key: dict[str, list[EnvKeyRef]] = {}
         self._state_by_key: dict[tuple[str, str], list[StateAccess]] = {}
@@ -415,10 +422,19 @@ class BlastGraph:
 
     def _populate_edges(self, edges: list[ResolvedEdge]) -> None:
         """Add all resolved edges to the MultiDiGraph."""
-        for edge in edges:
+        for order, edge in enumerate(edges):
             source = self._node_for_edge(
                 edge.source_key, edge.source_name, edge.source_file
             )
+            if edge.candidate_group:
+                if source is not None:
+                    self._candidate_sources.setdefault(edge.candidate_group, []).append((source, {
+                        "edge_type": "call", "confidence": "name-match-only",
+                        "source_line": edge.source_line, "source_file": edge.source_file,
+                        "snippet": edge.snippet, "is_mock": edge.is_mock,
+                        "source_key": edge.source_key, "_order": order,
+                    }))
+                continue
             target = self._node_for_edge(
                 edge.target_key, edge.target_name, edge.target_file
             )
@@ -436,6 +452,7 @@ class BlastGraph:
                 is_mock=getattr(edge, "is_mock", False),
                 source_key=edge.source_key,
                 target_key=edge.target_key,
+                _order=order,
             )
 
     def _iter_incoming_edges(self, symbol: str) -> list[tuple[str, dict[str, Any]]]:
@@ -445,7 +462,26 @@ class BlastGraph:
             edge_dict = self._graph.get_edge_data(pred, symbol) or {}
             for attrs in edge_dict.values():
                 results.append((pred, attrs))
+        for group in self._candidate_groups.get(symbol, []):
+            results.extend(self._candidate_sources.get(group, []))
+        if self._candidate_groups.get(symbol):
+            first: dict[str, int] = {}
+            for pred, attrs in results:
+                order = int(attrs.get("_order", len(self.resolution.edges)))
+                first[pred] = min(first.get(pred, order), order)
+            results.sort(key=lambda item: (first[item[0]], item[1].get("_order", 0)))
         return results
+
+    def iter_edges(self) -> Iterator[tuple[str, str, dict[str, Any]]]:
+        """Stream logical edges, including unmaterialized candidate matches."""
+        yield from self._graph.edges(data=True)
+        for target, groups in self._candidate_groups.items():
+            for group in groups:
+                for source, attrs in self._candidate_sources.get(group, []):
+                    yield source, target, {
+                        **attrs, "target_file": self._graph.nodes[target].get("file", ""),
+                        "target_key": self._node_to_key.get(target, ""),
+                    }
 
     def _resolve_symbol_nodes(self, symbol: str) -> list[str]:
         """Resolve a node id, dotted display name, or bare name to canonical node ids."""
@@ -1340,10 +1376,22 @@ class BlastGraph:
         cached = self._high_fan_in_cache.get(threshold)
         if cached is not None:
             return list(cached)
+        candidate_counts = {
+            group: len({(source, attrs["source_file"], attrs["source_line"])
+                        for source, attrs in sources})
+            for group, sources in self._candidate_sources.items()
+        }
+
+        def meets_threshold(symbol: str) -> bool:
+            if any(candidate_counts.get(group, 0) >= threshold
+                   for group in self._candidate_groups.get(symbol, [])):
+                return True
+            return len(self.get_callers_for_node(symbol)) >= threshold
+
         files = sorted(
             file_path
             for file_path, symbols in self._file_to_symbols.items()
-            if any(len(self.get_callers_for_node(symbol)) >= threshold for symbol in symbols)
+            if any(meets_threshold(symbol) for symbol in symbols)
         )
         self._high_fan_in_cache[threshold] = files
         return list(files)

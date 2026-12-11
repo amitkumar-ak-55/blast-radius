@@ -374,6 +374,27 @@ On a capable batching model (`codex`, `gpt-5.6-luna`, `model_reasoning_effort="l
 
 Both arms passed the capable-model local refactors. Tool use increased input tokens and wall time on those tasks, with no measured improvement in correctness. The weak-model discovery result applies to the evaluated workload. Neither trial measures v1.3 post-edit verification.
 
+## Large repositories and cache storage
+
+Unresolved same-name calls retain every candidate at `name-match-only` confidence.
+The resolver stores each call once and shares a language-scoped target index;
+caller and reverse-dependency queries expand the relevant candidates on demand.
+Architecture views stream logical edges when their output requires them. These
+queries can still take time proportional to the requested logical result, while
+indexing avoids storing the candidate Cartesian product. Internal `edge_count`
+counts materialized graph edges, excluding shared candidate groups.
+
+Contract import aliases use one edge-indexing pass and dictionary lookups per
+import, preserving last-match ordering. The cache contains per-file facts, not a
+second serialized graph. Cache format 11 stores compact JSON compressed with
+stdlib zlib in a base64 JSON envelope, written by atomic replacement. Older or
+corrupt caches are rebuilt; unchanged warm snapshots do not rewrite the cache.
+`persist_cache=False` bypasses disk caching entirely.
+
+Reproduce the generated scale experiment with
+`python benchmarks/run_scale_cache.py --files 8884 --out benchmarks/results/v13_scale_cache.json`.
+This synthetic workload is not a rerun of the original Onyx checkout.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

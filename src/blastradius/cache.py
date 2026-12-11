@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import base64
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import time
 import uuid
+import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -55,7 +57,7 @@ from blastradius.indexer import (
 
 _CACHE_DIR_NAME = ".blastradius"
 _CACHE_FILE_NAME = "cache.json"
-_CACHE_VERSION = 10
+_CACHE_VERSION = 11
 _CALIBRATION_FILE_NAME = "calibration.json"
 _CALIBRATION_VERSION = 1
 _ACTIVE_SESSION_FILE_NAME = "active_session.json"
@@ -110,8 +112,10 @@ def load_cache(repo_root: Path) -> dict[str, Any]:
         if data.get("_version") != _CACHE_VERSION:
             return {}
         files = data.get("files")
+        if data.get("encoding") == "zlib-base64":
+            files = json.loads(zlib.decompress(base64.b64decode(data["payload"])))
         return files if isinstance(files, dict) else {}
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, zlib.error) as exc:
         print(f"[blastradius] warning: cannot read cache: {exc}", file=sys.stderr)
         return {}
 
@@ -189,9 +193,16 @@ def save_cache(repo_root: Path, file_entries: dict[str, Any]) -> bool:
     """
     try:
         cache_dir = _ensure_cache_dir(repo_root)
-        payload = {"_version": _CACHE_VERSION, "files": file_entries}
+        packed = json.dumps(file_entries, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        payload = {
+            "_version": _CACHE_VERSION,
+            "encoding": "zlib-base64",
+            "payload": base64.b64encode(zlib.compress(packed, level=1)).decode("ascii"),
+        }
         cache_path = cache_dir / _CACHE_FILE_NAME
-        _atomic_write_text(cache_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        _atomic_write_text(
+            cache_path, json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n"
+        )
         return True
     except OSError as exc:
         print(f"[blastradius] warning: cannot write cache: {exc}", file=sys.stderr)

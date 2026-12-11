@@ -8,8 +8,8 @@
       "est_tokens": 1327,
       "tools": 9
     },
-    "bytes": 3663,
-    "chars": 3663,
+    "bytes": 3648,
+    "chars": 3648,
     "current_tools": [
       "get_architecture_view",
       "get_blast_radius",
@@ -17,18 +17,18 @@
       "trace_error",
       "verify_edit_impact"
     ],
-    "delta_tokens_vs_v05": -363,
-    "est_tokens": 964,
-    "pct_reduction_vs_v05": 27.35,
+    "delta_tokens_vs_v05": -367,
+    "est_tokens": 960,
+    "pct_reduction_vs_v05": 27.66,
     "token_formula": "ceil(chars / 3.8)",
     "tool_count": 5
   },
   "summary": {
     "cold_query_ms": {
-      "max": 416.8947,
-      "mean": 373.0764,
-      "median": 369.8354,
-      "min": 335.7564
+      "max": 328.4502,
+      "mean": 298.9269,
+      "median": 291.4484,
+      "min": 286.6967
     },
     "confirmed_f1": {
       "max": 1.0,
@@ -85,10 +85,10 @@
       "min": 1.0
     },
     "warm_query_ms": {
-      "max": 187.3458,
-      "mean": 169.4529,
-      "median": 171.465,
-      "min": 143.6575
+      "max": 147.2249,
+      "mean": 123.496,
+      "median": 120.3516,
+      "min": 113.4518
     }
   },
   "task_count": 8,
@@ -96,10 +96,10 @@
     {
       "change_type": "signature",
       "cold_ms": {
-        "max": 412.2741,
-        "mean": 363.5276,
-        "median": 342.423,
-        "min": 335.8856
+        "max": 351.3835,
+        "mean": 324.0787,
+        "median": 321.2084,
+        "min": 299.6442
       },
       "confirmed_only": {
         "f1": 0.9231,
@@ -123,19 +123,19 @@
         "test_recall": 1.0
       },
       "warm_ms": {
-        "max": 169.8227,
-        "mean": 164.6238,
-        "median": 164.1769,
-        "min": 159.8717
+        "max": 152.2267,
+        "mean": 139.7684,
+        "median": 147.2249,
+        "min": 119.8535
       }
     },
     {
       "change_type": "signature",
       "cold_ms": {
-        "max": 335.9776,
-        "mean": 335.6159,
-        "median": 335.7564,
-        "min": 335.1138
+        "max": 305.0743,
+        "mean": 294.7398,
+        "median": 292.7675,
+        "min": 286.3776
       },
       "confirmed_only": {
         "f1": 0.8889,
@@ -159,19 +159,19 @@
         "test_recall": 1.0
       },
       "warm_ms": {
-        "max": 161.9862,
-        "mean": 157.7702,
-        "median": 158.5939,
-        "min": 152.7304
+        "max": 127.0038,
+        "mean": 124.9977,
+        "median": 125.7475,
+        "min": 122.2418
       }
     },
     {
       "change_type": "schema_or_dto",
       "cold_ms": {
-        "max": 382.6082,
-        "mean": 362.2764,
-        "median": 355.7756,
-        "min": 348.4453
+        "max": 349.8579,
+        "mean": 329.6068,
+        "median": 328.4502,
+        "min": 310.5124
       },
       "confirmed_only": {
         "f1": 0.9333,
@@ -195,19 +195,19 @@
         "test_recall": 1.0
       },
       "warm_ms": {
-        "max": 176.9641,
-        "mean": 167.5957,
-        "median": 167.8113,
-        "min": 158.0116
+        "max": 135.3907,
+        "mean": 124.1898,
+        "median": 120.5976,
+        "min": 116.5811
       }
     },
     {
       "change_type": "schema_or_dto",
       "cold_ms": {
-        "max": 433.8842,
-        "mean": 368.4725,
-        "median": 340.9694,
-        "min": 330.5638
+        "max": 306.9623,
+        "mean": 298.5817,
+        "median": 294.5484,
+        "min": 294.2343
       },
       "confirmed_only": {
         "f1": 0.9091,
@@ -231,19 +231,19 @@
         "test_recall": 1.0
       },
       "warm_ms": {
-        "max": 163.2956,
-        "mean": 149.5863,
-        "median": 143.6575,
-        "min": 141.8057
+        "max": 210.9237,
+        "mean": 147.7861,
+        "median": 120.4832,
+        "min": 111.9514
       }
     },
     {
       "change_type": "return_type",
       "cold_ms": {
-        "max": 461.3637,
-        "mean": 423.7999,
-        "median": 406.734,
-        "min": 403.302
+        "max": 292.5149,
+        "mean": 290.4714,
+        "median": 290.1293,
+        "min": 288.77
       },
       "confirmed_only": {
         "f1": 1.0,
@@ -267,19 +267,19 @@
         "test_recall": 1.0
       },
       "warm_ms": {
-        "max": 192.2363,
-        "mean": 185.0118,
-        "median": 187.3458,
-        "min": 175.4533
+        "max": 126.6443,
+        "mean": 121.7274,
+        "median": 120.0482,
+        "min": 118.4898
       }
     },
     {
       "change_type": "signature",
       "cold_ms": {
-        "max": 421.1194,
-        "mean": 406.7649,
-        "median": 416.8947,
-        "min": 382.2807
+        "max": 287.8263,
+        "mean": 286.5292,
+        "median": 286.6967,
+        "min": 285.0645
       },
       "confirmed_only": {
         "f1": 1.0,
@@ -303,19 +303,19 @@
         "test_recall": 1.0
       },
       "warm_ms": {
-        "max": 195.5011,
-        "mean": 181.9083,
-        "median": 175.1187,
-        "min": 175.1051
+        "max": 120.2474,
+        "mean": 114.9029,
+        "median": 113.4518,
+        "min": 111.0095
       }
     },
     {
       "change_type": "jsx_prop",
       "cold_ms": {
-        "max": 392.0804,
-        "mean": 385.3325,
-        "median": 383.8952,
-        "min": 380.022
+        "max": 290.4592,
+        "mean": 289.3571,
+        "median": 289.8715,
+        "min": 287.7405
       },
       "confirmed_only": {
         "f1": 1.0,
@@ -339,19 +339,19 @@
         "test_recall": 1.0
       },
       "warm_ms": {
-        "max": 180.7161,
-        "mean": 179.8557,
-        "median": 179.8558,
-        "min": 178.9953
+        "max": 120.2001,
+        "mean": 119.614,
+        "median": 120.1951,
+        "min": 118.4468
       }
     },
     {
       "change_type": "signature",
       "cold_ms": {
-        "max": 406.4185,
-        "mean": 395.4949,
-        "median": 402.1629,
-        "min": 377.9034
+        "max": 291.9519,
+        "mean": 286.9436,
+        "median": 287.7432,
+        "min": 281.1358
       },
       "confirmed_only": {
         "f1": 1.0,
@@ -375,10 +375,10 @@
         "test_recall": 1.0
       },
       "warm_ms": {
-        "max": 191.2357,
-        "mean": 182.9668,
-        "median": 179.0634,
-        "min": 178.6012
+        "max": 122.0659,
+        "mean": 117.8307,
+        "median": 120.22,
+        "min": 111.2061
       }
     }
   ]

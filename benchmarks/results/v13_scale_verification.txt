@@ -1,0 +1,295 @@
+Platform: Windows; final Fix 1 verification
+$ git branch --show-current
+feat/v1.3-scale-and-cache-fix
+
+exit_code=0
+$ git status --short
+ M README.md
+ M benchmarks/results/fullstack_eval.json
+ M src/blastradius/architecture.py
+ M src/blastradius/cache.py
+ M src/blastradius/graph.py
+ M src/blastradius/repo_contract_checks.py
+ M src/blastradius/resolver.py
+ M src/blastradius/snapshot_service.py
+ M tests/test_risk_and_contracts.py
+ M tests/test_tools_and_server.py
+ M tests/test_v06_graph_and_fastapi.py
+ M tests/test_v113_false_edges_config_freshness.py
+ M tests/test_v11_dataclass_precision.py
+ M tests/test_v11_db_contracts.py
+ M tests/test_v11_server_actions.py
+?? benchmarks/results/onyx_v13_experiment.json
+?? benchmarks/results/onyx_v13_experiment_report.md
+?? benchmarks/results/v13_scale_cache.json
+?? benchmarks/results/v13_scale_verification.txt
+?? benchmarks/run_scale_cache.py
+?? tests/test_v13_scale_and_cache.py
+
+exit_code=0
+$ git diff --stat
+ README.md                                       |  21 ++++
+ benchmarks/results/fullstack_eval.json          | 154 ++++++++++++------------
+ src/blastradius/architecture.py                 |   4 +-
+ src/blastradius/cache.py                        |  19 ++-
+ src/blastradius/graph.py                        |  54 ++++++++-
+ src/blastradius/repo_contract_checks.py         |  49 ++++++--
+ src/blastradius/resolver.py                     |  45 ++++---
+ src/blastradius/snapshot_service.py             |   2 +-
+ tests/test_risk_and_contracts.py                |   2 +-
+ tests/test_tools_and_server.py                  |   1 +
+ tests/test_v06_graph_and_fastapi.py             |   5 +-
+ tests/test_v113_false_edges_config_freshness.py |   2 +-
+ tests/test_v11_dataclass_precision.py           |   2 +-
+ tests/test_v11_db_contracts.py                  |   5 +-
+ tests/test_v11_server_actions.py                |   5 +-
+ 15 files changed, 249 insertions(+), 121 deletions(-)
+warning: in the working copy of 'tests/test_tools_and_server.py', LF will be replaced by CRLF the next time Git touches it
+
+exit_code=0
+$ .venv\Scripts\python.exe -m pytest -q
+................................s.....s........................s........ [ 26%]
+........................................................................ [ 52%]
+..s..........................................s...........s.............. [ 78%]
+............................................................             [100%]
+270 passed, 6 skipped in 138.83s (0:02:18)
+
+exit_code=0
+$ .venv\Scripts\python.exe -m mypy src/blastradius
+Success: no issues found in 72 source files
+
+exit_code=0
+$ .venv\Scripts\python.exe -m ruff check src tests benchmarks scripts evals
+All checks passed!
+
+exit_code=0
+$ .venv\Scripts\python.exe evals/run_evals.py
+[PASS] decorator-edit-require-auth
+[PASS] modify-method-user-save
+[PASS] rename-helper-hash-password
+[PASS] signature-change-create-user
+[PASS] trace-error-user-card
+[PASS] type-contract-user-init
+Eval summary: 6/6 task evals passed, 14+14 trigger cases.
+
+exit_code=0
+$ .venv\Scripts\python.exe scripts/install_check.py --stdio
+blastradius 1.3.0 imported
+[blastradius] indexing 3 file(s)...
+Install check passed.
+
+exit_code=0
+$ .venv\Scripts\python.exe benchmarks/run.py --suite fullstack --mode static --runs 3
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+[blastradius] indexing 23 file(s)...
+Wrote benchmark results to D:\blastradius\benchmarks\results\fullstack_eval.json
+
+exit_code=0
+resource_pair SKILL.md: True
+resource_pair references/output-schema.md: True
+benchmarks/run_scale_cache.py: 78 lines
+tests/test_v13_scale_and_cache.py: 150 lines
+added suppression scan: 0
+$ .venv\Scripts\python.exe benchmarks/run_v13_validation.py --watch-fortress D:\Watch-Fortress --out C:\Users\bhagy\AppData\Local\Temp\br_fix1_wf.json
+[blastradius] indexing 7 file(s)...
+[blastradius] indexing 7 file(s)...
+[blastradius] indexing 7 file(s)...
+[blastradius] indexing 7 file(s)...
+[blastradius] indexing 7 file(s)...
+[blastradius] indexing 2 file(s)...
+[blastradius] indexing 2 file(s)...
+[blastradius] indexing 2 file(s)...
+[blastradius] indexing 23 file(s)...
+
+exit_code=0
+{
+  "all_gates_passed": true,
+  "contract_suite": {
+    "all_passed": true,
+    "cli_delivery_parity": true,
+    "compact_delivery_parity": true,
+    "confirmed_break_precision": 1.0,
+    "indeterminate_rate": 0.5,
+    "scenario_count": 8,
+    "scenarios": [
+      {
+        "checked_scope_count": 1,
+        "cli_parity": true,
+        "compact_parity": true,
+        "confirmed_break_count": 1,
+        "expected_outcome": "confirmed_break",
+        "id": "seeded_prefix_break",
+        "overall_status": "confirmed_break",
+        "passed": true,
+        "task": "task4_cross_layer_prefix",
+        "unknown_scope_count": 1
+      },
+      {
+        "checked_scope_count": 1,
+        "cli_parity": true,
+        "compact_parity": true,
+        "confirmed_break_count": 0,
+        "expected_outcome": "no_new_break",
+        "id": "coordinated_migration",
+        "overall_status": "indeterminate",
+        "passed": true,
+        "task": "task4_cross_layer_prefix",
+        "unknown_scope_count": 1
+      },
+      {
+        "checked_scope_count": 0,
+        "cli_parity": true,
+        "compact_parity": true,
+        "confirmed_break_count": 0,
+        "expected_outcome": "no_new_break",
+        "id": "compatibility_alias",
+        "overall_status": "indeterminate",
+        "passed": true,
+        "task": "task4_cross_layer_prefix",
+        "unknown_scope_count": 2
+      },
+      {
+        "checked_scope_count": 0,
+        "cli_parity": true,
+        "compact_parity": true,
+        "confirmed_break_count": 0,
+        "expected_outcome": "no_new_break",
+        "id": "preexisting_mismatch",
+        "overall_status": "indeterminate",
+        "passed": true,
+        "task": "task4_cross_layer_prefix",
+        "unknown_scope_count": 1
+      },
+      {
+        "checked_scope_count": 1,
+        "cli_parity": true,
+        "compact_parity": true,
+        "confirmed_break_count": 0,
+        "expected_outcome": "indeterminate",
+        "id": "dynamic_origin_indeterminate",
+        "overall_status": "indeterminate",
+        "passed": true,
+        "task": "task4_cross_layer_prefix",
+        "unknown_scope_count": 2
+      },
+      {
+        "checked_scope_count": 1,
+        "cli_parity": true,
+        "compact_parity": true,
+        "confirmed_break_count": 1,
+        "expected_outcome": "confirmed_break",
+        "id": "seeded_signature_break",
+        "overall_status": "confirmed_break",
+        "passed": true,
+        "task": "task5_signature_counterexample",
+        "unknown_scope_count": 0
+      },
+      {
+        "checked_scope_count": 0,
+        "cli_parity": true,
+        "compact_parity": true,
+        "confirmed_break_count": 0,
+        "expected_outcome": "no_new_break",
+        "id": "shadowed_binding_control",
+        "overall_status": "not_applicable",
+        "passed": true,
+        "task": "task5_signature_counterexample",
+        "unknown_scope_count": 0
+      },
+      {
+        "checked_scope_count": 1,
+        "cli_parity": true,
+        "compact_parity": true,
+        "confirmed_break_count": 0,
+        "expected_outcome": "no_new_break",
+        "id": "jsx_children_control",
+        "overall_status": "compatible",
+        "passed": true,
+        "task": "task5_signature_counterexample",
+        "unknown_scope_count": 0
+      }
+    ],
+    "seeded_break_recall": 1.0
+  },
+  "manifest_version": "1.3.0",
+  "watch_fortress_readonly": {
+    "actual_commit": "355d7f9",
+    "assets_get_mounted": true,
+    "assets_page_tsconfig": [
+      "frontend/tsconfig.app.json"
+    ],
+    "assets_page_unverified": [],
+    "assets_prefix_mounted": true,
+    "ast_oracle_sites": 28,
+    "backend_root_direct_route_sites": 28,
+    "blastradius_dir_exists": false,
+    "commit_matches_manifest": true,
+    "exact_site_set_match": true,
+    "monorepo_root_direct_route_sites": 28,
+    "passed": true,
+    "wrapper_calls": {
+      "indeterminate": 18,
+      "resolved": 37,
+      "resolved_methods": {
+        "GET": 25,
+        "POST": 12
+      }
+    }
+  },
+  "wire_and_schema": {
+    "compact_payload_chars": 2370,
+    "core_schema": {
+      "chars": 2188,
+      "est_tokens": 576,
+      "tool_count": 2
+    },
+    "full_payload_chars": 5395,
+    "full_schema": {
+      "baseline_v05": {
+        "chars": 5040,
+        "est_tokens": 1327,
+        "tools": 9
+      },
+      "bytes": 3648,
+      "chars": 3648,
+      "current_tools": [
+        "get_architecture_view",
+        "get_blast_radius",
+        "get_symbol_context",
+        "trace_error",
+        "verify_edit_impact"
+      ],
+      "delta_tokens_vs_v05": -367,
+      "est_tokens": 960,
+      "pct_reduction_vs_v05": 27.66,
+      "token_formula": "ceil(chars / 3.8)",
+      "tool_count": 5
+    }
+  }
+}
+
+temporary validation JSON removed: True
+Test-Path D:\Watch-Fortress\.blastradius: False
+fullstack confirmed_f1: {"max": 1.0, "mean": 0.9568, "median": 0.9667, "min": 0.8889}

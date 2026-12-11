@@ -87,7 +87,7 @@ def _build_module_import_graph(graph: BlastGraph, scope: str = "repo") -> nx.DiG
         if _matches_scope(path, scope):
             mod_graph.add_node(mod, file=path)
 
-    for src, dst, attrs in graph._graph.edges(data=True):
+    for src, dst, attrs in graph.iter_edges():
         src_file = attrs.get("source_file") or graph._graph.nodes.get(src, {}).get("file", "")
         dst_file = attrs.get("target_file") or graph._graph.nodes.get(dst, {}).get("file", "")
         if not src_file or not dst_file or src_file == dst_file:
@@ -236,7 +236,7 @@ def _compute_critical_paths(
         if _matches_scope(file_path, scope):
             sym_graph.add_node(node, file=file_path, line=attrs.get("line_start", 1))
 
-    for src, dst, attrs in graph._graph.edges(data=True):
+    for src, dst, attrs in graph.iter_edges():
         if attrs.get("edge_type") in _SYMBOL_EDGE_TYPES and src in sym_graph and dst in sym_graph:
             sym_graph.add_edge(src, dst)
 

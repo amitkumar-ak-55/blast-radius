@@ -1,0 +1,77 @@
+{
+  "cache_bytes": 2089910,
+  "candidate_targets": 53304,
+  "cold_seconds": 37.279688700000406,
+  "cold_warm_callers_equal": true,
+  "disk_warm_seconds": 20.83021539999754,
+  "files": 8884,
+  "hotspots": [
+    {
+      "calls": 1,
+      "cumulative_seconds": 11.332041100000001,
+      "function": "resolver.py:1085:resolve_references"
+    },
+    {
+      "calls": 1,
+      "cumulative_seconds": 5.1881355000000005,
+      "function": "nextjs_resolver.py:56:resolve_nextjs_react"
+    },
+    {
+      "calls": 22217,
+      "cumulative_seconds": 3.985002,
+      "function": "__init__.py:932:resolve"
+    },
+    {
+      "calls": 22217,
+      "cumulative_seconds": 3.8192841000000004,
+      "function": "<frozen ntpath>:661:realpath"
+    },
+    {
+      "calls": 1,
+      "cumulative_seconds": 3.7872706000000003,
+      "function": "http_wrapper_trace.py:278:trace_http_wrapper_calls"
+    },
+    {
+      "calls": 44434,
+      "cumulative_seconds": 3.2942172000000003,
+      "function": "~:0:<built-in method nt._getfinalpathname>"
+    },
+    {
+      "calls": 1,
+      "cumulative_seconds": 3.1327164,
+      "function": "python_roots.py:58:build_contexts"
+    },
+    {
+      "calls": 4442,
+      "cumulative_seconds": 2.4796106,
+      "function": "config_io.py:17:read_contained_config_bytes"
+    },
+    {
+      "calls": 4442,
+      "cumulative_seconds": 2.4027958000000003,
+      "function": "http_wrapper_trace.py:74:_read_ts_bytes"
+    },
+    {
+      "calls": 13332,
+      "cumulative_seconds": 1.2908012,
+      "function": "<frozen os>:297:walk"
+    },
+    {
+      "calls": 2,
+      "cumulative_seconds": 0.988515,
+      "function": "resolver.py:375:_load_ts_path_config"
+    },
+    {
+      "calls": 2,
+      "cumulative_seconds": 0.9877718000000001,
+      "function": "resolver.py:340:iter_ts_config_files"
+    }
+  ],
+  "logical_candidate_edges": 39462728,
+  "platform": "Windows",
+  "repo": "generated mixed Python/TypeScript monorepo",
+  "run_count": 1,
+  "stored_graph_edges": 0,
+  "stored_resolution_edges": 8884,
+  "task_count": 1
+}

@@ -72,7 +72,7 @@ def test_python_hidden_contracts_and_cache_roundtrip(tmp_path: Path) -> None:
 
     # Cache round-trip at _CACHE_VERSION == 10 (PR 3 adds shadowing facts).
     cache_raw = json.loads((tmp_path / ".blastradius" / "cache.json").read_text(encoding="utf-8"))
-    assert cache_raw["_version"] == _CACHE_VERSION == 10
+    assert cache_raw["_version"] == _CACHE_VERSION == 11
     assert len(load_cache(tmp_path)) >= 4
 
     _graph_cache.clear()
