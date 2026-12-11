@@ -33,6 +33,8 @@ from blastradius.extractors.models import (
     deserialize_db_table_def,
     deserialize_db_table_ref,
     deserialize_depends_ref,
+    deserialize_mount_helper_call,
+    deserialize_mount_helper_def,
     deserialize_pydantic_model,
     deserialize_route_declaration,
     deserialize_router_init,
@@ -414,6 +416,10 @@ def deserialize_file_facts(data: dict[str, Any]) -> FileFacts:
         depends_refs=[deserialize_depends_ref(d) for d in data.get("depends_refs", [])],
         router_inits=[deserialize_router_init(r) for r in data.get("router_inits", [])],
         router_mounts=[deserialize_router_mount(m) for m in data.get("router_mounts", [])],
+        mount_helpers=[deserialize_mount_helper_def(mh) for mh in data.get("mount_helpers", [])],
+        mount_helper_calls=[
+            deserialize_mount_helper_call(mc) for mc in data.get("mount_helper_calls", [])
+        ],
         route_declarations=[
             deserialize_route_declaration(rd) for rd in data.get("route_declarations", [])
         ],

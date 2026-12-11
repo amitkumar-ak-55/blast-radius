@@ -40,6 +40,32 @@ class RouterMount:
 
 
 @dataclass(frozen=True)
+class MountHelperDef:
+    """A 1-hop helper function wrapping ``app.include_router(router, prefix=...)``."""
+
+    name: str
+    params: tuple[str, ...]
+    pos_count: int
+    defaults: tuple[tuple[str, str], ...]
+    parent_expr: str
+    parent_is_param: bool
+    child_param: str
+    prefix_expr: str
+    dependencies: tuple[DependsRef, ...]
+    line: int
+
+
+@dataclass(frozen=True)
+class MountHelperCall:
+    """A candidate call site invoking a 1-hop FastAPI router mount helper."""
+
+    callee_expr: str
+    pos_args: tuple[str, ...]
+    kw_args: tuple[tuple[str, str], ...]
+    line: int
+
+
+@dataclass(frozen=True)
 class RouteDeclaration:
     """A FastAPI route decorator binding a handler to a router and HTTP verb."""
 
@@ -253,6 +279,32 @@ def deserialize_router_mount(data: dict[str, Any]) -> RouterMount:
         child_expr=str(data["child_expr"]),
         prefix=str(data.get("prefix", "")),
         dependencies=tuple(deserialize_depends_ref(d) for d in data.get("dependencies", [])),
+        line=int(data["line"]),
+    )
+
+
+def deserialize_mount_helper_def(data: dict[str, Any]) -> MountHelperDef:
+    """Reconstruct a frozen MountHelperDef from cached JSON data."""
+    return MountHelperDef(
+        name=str(data["name"]),
+        params=tuple(str(p) for p in data.get("params", [])),
+        pos_count=int(data.get("pos_count", 0)),
+        defaults=tuple((str(k), str(v)) for k, v in data.get("defaults", [])),
+        parent_expr=str(data["parent_expr"]),
+        parent_is_param=bool(data.get("parent_is_param", False)),
+        child_param=str(data["child_param"]),
+        prefix_expr=str(data.get("prefix_expr", "")),
+        dependencies=tuple(deserialize_depends_ref(d) for d in data.get("dependencies", [])),
+        line=int(data["line"]),
+    )
+
+
+def deserialize_mount_helper_call(data: dict[str, Any]) -> MountHelperCall:
+    """Reconstruct a frozen MountHelperCall from cached JSON data."""
+    return MountHelperCall(
+        callee_expr=str(data["callee_expr"]),
+        pos_args=tuple(str(a) for a in data.get("pos_args", [])),
+        kw_args=tuple((str(k), str(v)) for k, v in data.get("kw_args", [])),
         line=int(data["line"]),
     )
 

@@ -5,9 +5,11 @@ from __future__ import annotations
 import posixpath
 import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
+from blastradius.config_io import read_contained_config_bytes
 from blastradius.extractors.models import ComponentPropSpec, NextRewrite
 
 if TYPE_CHECKING:
@@ -26,6 +28,7 @@ _APP_ROUTER_FILES: frozenset[str] = frozenset({
     "route",
 })
 _NEXT_PARAM_RE = re.compile(r"\[(?:\.\.\.)?([^\]]+)\]")
+_REWRITE_CATCHALL_RE = re.compile(r":[A-Za-z0-9_]+\*")
 
 
 def _text(node: tree_sitter.Node, src_bytes: bytes) -> str:
@@ -186,6 +189,94 @@ def _extract_component_props(
     )
 
 
+def _collect_str_consts(root: tree_sitter.Node, src_bytes: bytes) -> dict[str, str]:
+    """Collect simple top-level string constants in a TS/JS config file."""
+    consts: dict[str, str] = {}
+    for stmt in root.named_children:
+        target = (
+            stmt.child_by_field_name("declaration") if stmt.type == "export_statement" else stmt
+        )
+        if target is None or target.type not in ("lexical_declaration", "variable_declaration"):
+            continue
+        for ch in target.named_children:
+            if ch.type != "variable_declarator":
+                continue
+            nm = ch.child_by_field_name("name")
+            val = ch.child_by_field_name("value")
+            if (
+                nm is not None
+                and nm.type == "identifier"
+                and val is not None
+                and val.type == "string"
+            ):
+                consts[_text(nm, src_bytes)] = _strip_quotes(_text(val, src_bytes)).strip()
+    return consts
+
+
+def _extract_rewrite_str(
+    node: tree_sitter.Node,
+    consts: dict[str, str],
+    src_bytes: bytes,
+    *,
+    allow_dynamic_origin: bool,
+) -> str:
+    """Extract static rewrite source/destination path or origin-stripped path suffix."""
+    if node.type == "string":
+        return _strip_quotes(_text(node, src_bytes)).strip()
+    if node.type == "identifier":
+        return consts.get(_text(node, src_bytes), "")
+    if node.type == "binary_expression":
+        op = node.child_by_field_name("operator")
+        lf, rt = node.child_by_field_name("left"), node.child_by_field_name("right")
+        if op is not None and _text(op, src_bytes) == "+" and lf is not None and rt is not None:
+            rval = _extract_rewrite_str(rt, consts, src_bytes, allow_dynamic_origin=False)
+            lval = _extract_rewrite_str(lf, consts, src_bytes, allow_dynamic_origin=False)
+            if lval and rval:
+                return lval + rval
+            if allow_dynamic_origin and rval.startswith("/"):
+                return rval
+        return ""
+    if node.type == "template_string":
+        children = [
+            ch for ch in node.children if ch.type in ("string_fragment", "template_substitution")
+        ]
+        resolved_parts: list[str] = []
+        last_sub_idx = -1
+        for idx, ch in enumerate(children):
+            if ch.type == "string_fragment":
+                resolved_parts.append(_text(ch, src_bytes))
+                continue
+            inner = ch.named_children[0] if ch.named_children else None
+            if inner is not None:
+                sub_val = _extract_rewrite_str(
+                    inner, consts, src_bytes, allow_dynamic_origin=False
+                )
+                if sub_val:
+                    resolved_parts.append(sub_val)
+                    continue
+            last_sub_idx = idx
+            resolved_parts.append("")
+        if last_sub_idx == -1:
+            return "".join(resolved_parts).strip()
+        if not allow_dynamic_origin:
+            return ""
+        # Leading dynamic origin (${INTERNAL_URL}/:path* or http://${HOST}:8080/:path*):
+        # allow only when all text before the unresolved substitution is scheme/host and
+        # the remaining suffix is purely static starting with '/'.
+        before = "".join(resolved_parts[:last_sub_idx]).strip()
+        after = "".join(resolved_parts[last_sub_idx + 1 :]).strip()
+        if not after:
+            return ""
+        if before == "" or before in ("http://", "https://"):
+            if after.startswith("/"):
+                return after
+            slash_idx = after.find("/")
+            if slash_idx != -1 and before in ("http://", "https://"):
+                return after[slash_idx:]
+        return ""
+    return ""
+
+
 def _extract_next_rewrites(
     root: tree_sitter.Node,
     file_posix: str,
@@ -195,6 +286,7 @@ def _extract_next_rewrites(
     rewrites: list[NextRewrite] = []
     if not posixpath.basename(file_posix).startswith("next.config."):
         return rewrites
+    consts = _collect_str_consts(root, src_bytes)
     stack = [root]
     while stack:
         cur = stack.pop()
@@ -206,13 +298,17 @@ def _extract_next_rewrites(
                     continue
                 k = ch.child_by_field_name("key")
                 v = ch.child_by_field_name("value")
-                if k is None or v is None or v.type != "string":
+                if k is None or v is None:
                     continue
                 key = _strip_quotes(_text(k, src_bytes)).strip()
                 if key == "source":
-                    src_val = _strip_quotes(_text(v, src_bytes)).strip()
+                    src_val = _extract_rewrite_str(
+                        v, consts, src_bytes, allow_dynamic_origin=False
+                    )
                 elif key == "destination":
-                    dst_val = _strip_quotes(_text(v, src_bytes)).strip()
+                    dst_val = _extract_rewrite_str(
+                        v, consts, src_bytes, allow_dynamic_origin=True
+                    )
             if src_val.startswith("/") and dst_val:
                 rewrites.append(
                     NextRewrite(
@@ -287,23 +383,53 @@ def _join_http_url(base_url: str, rel_path: str) -> str:
     return f"/{b}/{r}"
 
 
-def _apply_rewrites(path: str, rewrites: list[NextRewrite]) -> list[str]:
-    """Apply static next.config.* rewrite patterns to an outbound HTTP path."""
-    results: list[str] = []
+def _apply_rewrites_with_rules(
+    path: str, rewrites: list[NextRewrite]
+) -> list[tuple[str, NextRewrite]]:
+    """Apply static next.config.* rewrite patterns, returning ``(rewritten_path, rule)`` pairs."""
+    results: list[tuple[str, NextRewrite]] = []
     for rw in rewrites:
         src = rw.source.strip()
         dst = rw.destination.strip()
         if dst.startswith(("http://", "https://")):
             dst = urlparse(dst).path or "/"
         if src == path:
-            results.append(dst)
-        elif ":path*" in src and ":path*" in dst:
-            src_prefix = src.split(":path*", 1)[0].rstrip("/")
-            dst_prefix = dst.split(":path*", 1)[0].rstrip("/")
+            results.append((dst, rw))
+            continue
+        m_src = _REWRITE_CATCHALL_RE.search(src)
+        m_dst = _REWRITE_CATCHALL_RE.search(dst)
+        if m_src is not None and m_dst is not None:
+            src_prefix = src[: m_src.start()].rstrip("/")
+            dst_prefix = dst[: m_dst.start()].rstrip("/")
             if path == src_prefix or path.startswith(src_prefix + "/"):
                 tail = path[len(src_prefix) :]
-                results.append((dst_prefix + tail) or "/")
+                results.append(((dst_prefix + tail) or "/", rw))
     return results
+
+
+def _apply_rewrites(path: str, rewrites: list[NextRewrite]) -> list[str]:
+    """Apply static next.config.* rewrite patterns to an outbound HTTP path."""
+    return [rewritten for rewritten, _ in _apply_rewrites_with_rules(path, rewrites)]
+
+
+def load_contained_next_rewrites(repo_root: Path, cfg_path: Path) -> list[NextRewrite]:
+    """Read and extract rewrites from a repo-contained ``next.config.*`` (<= 1 MiB)."""
+    raw_bytes, reason = read_contained_config_bytes(repo_root, cfg_path)
+    if reason is not None or raw_bytes is None:
+        return []
+    try:
+        raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return []
+    from blastradius.ts_parser import parse_ts_tree
+
+    root_resolved = repo_root.resolve()
+    try:
+        rel_posix = cfg_path.resolve().relative_to(root_resolved).as_posix()
+    except ValueError:
+        return []
+    tree = parse_ts_tree(rel_posix, raw_bytes)
+    return _extract_next_rewrites(tree.root_node, rel_posix, raw_bytes)
 
 
 def _resolve_const_value(

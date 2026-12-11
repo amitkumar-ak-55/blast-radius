@@ -11,9 +11,10 @@ from typing import TYPE_CHECKING
 
 from blastradius.extractors.models import ComponentPropSpec, NextRewrite
 from blastradius.extractors.nextjs_helpers import (
-    _apply_rewrites,
+    _apply_rewrites_with_rules,
     _join_http_url,
     _resolve_const_value,
+    load_contained_next_rewrites,
 )
 from blastradius.extractors.nextjs_server_actions import resolve_server_actions
 from blastradius.http_wrapper_trace import trace_http_wrapper_calls
@@ -51,6 +52,10 @@ class NextJsResolution:
     extra_client_endpoints: tuple[ContractEndpoint, ...]
     boundary_violations: tuple[BoundaryViolation, ...]
     component_props_by_file: dict[tuple[str, str], ComponentPropSpec] = field(default_factory=dict)
+    suppressed_client_sites: frozenset[tuple[str, int]] = frozenset()
+    client_rewrite_evidence: dict[tuple[str, int, str, str], dict[str, object]] = field(
+        default_factory=dict
+    )
 
 
 def resolve_nextjs_react(
@@ -85,15 +90,33 @@ def resolve_nextjs_react(
     # Rewrites are scoped to the frontend app (next.config.*) that defines them.
     # Never pool rewrites globally across two separate frontend apps.
     rewrites_by_frontend: dict[str, list[NextRewrite]] = {}
+    seen_rewrite_files: set[str] = set()
     for posix_file, facts in sorted(file_facts.items()):
         for spec in facts.component_props:
             component_props[spec.component_symbol] = spec
             component_props_by_file[(posix_file, spec.component_symbol)] = spec
         frontend_root = frontend_root_of_file.get(posix_file)
+        if facts.next_rewrites:
+            seen_rewrite_files.add(posix_file)
         for rewrite in facts.next_rewrites:
             if frontend_root is None:
                 continue
             rewrites_by_frontend.setdefault(frontend_root, []).append(rewrite)
+    if repo_root_resolved is not None:
+        for cfg in config_files:
+            if not cfg.name.startswith("next.config."):
+                continue
+            try:
+                rel_cfg = cfg.resolve().relative_to(repo_root_resolved).as_posix()
+            except ValueError:
+                continue
+            if rel_cfg in seen_rewrite_files:
+                continue
+            frontend_root = _enclosing_config_dir(rel_cfg, config_files, repo_root_resolved)
+            if frontend_root is None:
+                continue
+            for rewrite in load_contained_next_rewrites(repo_root_resolved, cfg):
+                rewrites_by_frontend.setdefault(frontend_root, []).append(rewrite)
 
     # 1. JSX prop edges -> Component#propName (typed) or Component (untyped)
     seen_slot_edges: set[tuple[str, str]] = set()
@@ -291,6 +314,43 @@ def resolve_nextjs_react(
             if cdef.is_default:
                 default_client_by_file[posix_file] = resolved_base
 
+    suppressed_client_sites: set[tuple[str, int]] = set()
+    client_rewrite_evidence: dict[tuple[str, int, str, str], dict[str, object]] = {}
+
+    def _add_rewritten_candidates(
+        orig_path: str,
+        method: str,
+        symbol: str,
+        posix_file: str,
+        line: int,
+        scoped_rewrites: list[NextRewrite],
+    ) -> None:
+        rw_pairs = _apply_rewrites_with_rules(orig_path, scoped_rewrites)
+        seen_paths: set[str] = set()
+        for cand_path, rw in [(orig_path, None), *rw_pairs]:
+            if cand_path in seen_paths:
+                continue
+            seen_paths.add(cand_path)
+            extra_client_endpoints.append(
+                ContractEndpoint(
+                    protocol="http",
+                    role="client",
+                    method=method,
+                    path=cand_path,
+                    symbol=symbol,
+                    file=posix_file,
+                    line=line,
+                )
+            )
+            if rw is not None:
+                client_rewrite_evidence[(posix_file, line, method.upper(), cand_path)] = {
+                    "config_file": rw.file,
+                    "config_line": rw.line,
+                    "destination": rw.destination,
+                    "original_path": orig_path,
+                    "source": rw.source,
+                }
+
     for posix_file, facts in sorted(file_facts.items()):
         mod_prefix = module_path_for_file(posix_file)
         for call in facts.http_client_calls:
@@ -322,19 +382,9 @@ def resolve_nextjs_react(
             scoped_rewrites: list[NextRewrite] = list(
                 rewrites_by_frontend.get(frontend_root, ())
             ) if frontend_root is not None else []
-            candidates = [joined, *_apply_rewrites(joined, scoped_rewrites)]
-            for cand_path in dict.fromkeys(candidates):
-                extra_client_endpoints.append(
-                    ContractEndpoint(
-                        protocol="http",
-                        role="client",
-                        method=call.method,
-                        path=cand_path,
-                        symbol=sym_qn,
-                        file=posix_file,
-                        line=call.line,
-                    )
-                )
+            _add_rewritten_candidates(
+                joined, call.method, sym_qn, posix_file, call.line, scoped_rewrites
+            )
 
     # Also rewrite plain fetch() client endpoints when next.config rewrites match.
     # Rewrites are scoped to the frontend app that defines them.
@@ -347,42 +397,28 @@ def resolve_nextjs_react(
             continue
         for ep in facts.contract_endpoints:
             if ep.role == "client":
-                for rw_path in _apply_rewrites(ep.path, fetch_scoped_rewrites):
-                    extra_client_endpoints.append(
-                        ContractEndpoint(
-                            protocol=ep.protocol,
-                            role="client",
-                            method=ep.method,
-                            path=rw_path,
-                            symbol=ep.symbol,
-                            file=ep.file,
-                            line=ep.line,
-                        )
+                rw_pairs = _apply_rewrites_with_rules(ep.path, fetch_scoped_rewrites)
+                if rw_pairs:
+                    _add_rewritten_candidates(
+                        ep.path, ep.method, ep.symbol, ep.file, ep.line, fetch_scoped_rewrites
                     )
 
     # 4b. Bounded adapter -> transport -> fetch HTTP wrapper tracing
     for traced in trace_http_wrapper_calls(
         file_facts, resolve_ts_file, repo_root=repo_root_resolved
     ):
+        if traced.receiver == "fetch" and traced.status == "indeterminate":
+            suppressed_client_sites.add((traced.file, traced.line))
+            continue
         if traced.status != "resolved" or not traced.path.startswith("/"):
             continue
         f_root = frontend_root_of_file.get(traced.file)
         w_rewrites: list[NextRewrite] = (
             list(rewrites_by_frontend.get(f_root, ())) if f_root is not None else []
         )
-        candidates = [traced.path, *_apply_rewrites(traced.path, w_rewrites)]
-        for cand_path in dict.fromkeys(candidates):
-            extra_client_endpoints.append(
-                ContractEndpoint(
-                    protocol="http",
-                    role="client",
-                    method=traced.method,
-                    path=cand_path,
-                    symbol=traced.symbol,
-                    file=traced.file,
-                    line=traced.line,
-                )
-            )
+        _add_rewritten_candidates(
+            traced.path, traced.method, traced.symbol, traced.file, traced.line, w_rewrites
+        )
 
     # 5. jest.mock / vi.mock targets -> call edges tagged is_mock=True
     for posix_file, facts in sorted(file_facts.items()):
@@ -445,4 +481,6 @@ def resolve_nextjs_react(
         extra_client_endpoints=tuple(extra_client_endpoints),
         boundary_violations=tuple(violations),
         component_props_by_file=component_props_by_file,
+        suppressed_client_sites=frozenset(suppressed_client_sites),
+        client_rewrite_evidence=client_rewrite_evidence,
     )

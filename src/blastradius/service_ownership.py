@@ -133,17 +133,40 @@ def build_ownership_index(
                 index.frontend_root_of_file[file] = frontend_root
 
     rewrites_acc: dict[str, list[tuple[NextRewrite, str]]] = {}
+    seen_rewrite_files: set[str] = set()
     for file, facts in sorted(file_facts.items()):
         if facts.language != "typescript":
             continue
         frontend_root = index.frontend_root_of_file.get(file)
         if frontend_root is None:
             continue
+        if facts.next_rewrites:
+            seen_rewrite_files.add(file)
         for rewrite in facts.next_rewrites:
             hint = _rewrite_corroborated_service(rewrite, service_ports)
             if hint is not None:
                 rewrites_acc.setdefault(frontend_root, []).append((rewrite, hint))
                 index.frontend_service_hint.setdefault(frontend_root, hint)
+    if repo_root is not None:
+        from blastradius.extractors.nextjs_helpers import load_contained_next_rewrites
+
+        for cfg in config_files:
+            if not cfg.name.startswith("next.config."):
+                continue
+            try:
+                rel_cfg = cfg.resolve().relative_to(repo_root).as_posix()
+            except ValueError:
+                continue
+            if rel_cfg in seen_rewrite_files:
+                continue
+            frontend_root = _enclosing_config_dir(rel_cfg, config_files, repo_root)
+            if frontend_root is None:
+                continue
+            for rewrite in load_contained_next_rewrites(repo_root, cfg):
+                hint = _rewrite_corroborated_service(rewrite, service_ports)
+                if hint is not None:
+                    rewrites_acc.setdefault(frontend_root, []).append((rewrite, hint))
+                    index.frontend_service_hint.setdefault(frontend_root, hint)
     index.frontend_rewrites = {k: tuple(v) for k, v in rewrites_acc.items()}
     return index
 
@@ -190,7 +213,12 @@ def _find_app_configs(repo_root: Path) -> list[Path]:
         dirs[:] = [d for d in sorted(dirs) if d not in _SKIP_DIRS]
         for cfg in sorted(files):
             if cfg in names:
-                found.append(Path(cur_dir) / cfg)
+                cfg_path = Path(cur_dir) / cfg
+                try:
+                    if cfg_path.resolve().is_relative_to(root_resolved):
+                        found.append(cfg_path)
+                except OSError:
+                    continue
     found.sort(key=lambda p: p.relative_to(root_resolved).as_posix())
     return found
 

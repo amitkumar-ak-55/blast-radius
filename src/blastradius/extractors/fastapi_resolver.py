@@ -12,6 +12,11 @@ from blastradius.extractors.fastapi_helpers import (
     _join_url_paths as _join_url_paths,
     _resolve_router_ref as _resolve_router_ref,
 )
+from blastradius.extractors.fastapi_mount_helpers import expand_mount_helpers
+from blastradius.extractors.fastapi_prefix import (
+    collect_env_context,
+    resolve_prefix_str,
+)
 from blastradius.extractors.models import DependsRef, PydanticModelInfo
 from blastradius.indexer import ContractEndpoint, FileFacts, module_path_for_file
 
@@ -208,6 +213,9 @@ def resolve_fastapi_pydantic(
 
     # Router prefixes and inherited dependencies across single and nested mounts.
     # Keep every mounted prefix so one router included under /v1 and /v2 exposes both.
+    env_writes, env_defaults = collect_env_context(file_facts)
+    mount_warnings: list[str] = []
+    unresolved_routers: set[tuple[str, str]] = set()
     router_prefix: dict[tuple[str, str], set[str]] = {}
     router_deps: dict[tuple[str, str], list[tuple[str, DependsRef]]] = {}
     own_prefix: dict[tuple[str, str], set[str]] = {}
@@ -215,8 +223,20 @@ def resolve_fastapi_pydantic(
         for ri in facts.router_inits:
             key = (posix_file, ri.var_name)
             router_prefix[key] = set()
-            own_prefix[key] = {ri.prefix}
             router_deps[key] = [(posix_file, d) for d in ri.dependencies]
+            pref_res = resolve_prefix_str(
+                ri.prefix, posix_file, file_facts, import_map, module_index,
+                resolve_rel_mod, resolve_module, env_writes, env_defaults,
+            )
+            if pref_res is None:
+                own_prefix[key] = set()
+                unresolved_routers.add(key)
+                mount_warnings.append(
+                    f"unresolved dynamic prefix {ri.prefix[6:]!r} on router {ri.var_name}"
+                )
+            else:
+                own_prefix[key] = {pref_res[0]}
+                mount_warnings.extend(pref_res[1])
 
     mounted_children: list[
         tuple[tuple[str, str], tuple[str, str], str, tuple[DependsRef, ...], str]
@@ -235,16 +255,39 @@ def resolve_fastapi_pydantic(
             if child_key is None:
                 continue
             parent_key = (posix_file, mount.parent_var)
+            m_res = resolve_prefix_str(
+                mount.prefix, posix_file, file_facts, import_map, module_index,
+                resolve_rel_mod, resolve_module, env_writes, env_defaults,
+            )
+            if m_res is None:
+                unresolved_routers.add(child_key)
+                mount_warnings.append(
+                    f"unresolved dynamic prefix {mount.prefix[6:]!r} for router {mount.child_expr}"
+                )
+                continue
+            mount_warnings.extend(m_res[1])
             mounted_children.append(
-                (parent_key, child_key, mount.prefix, mount.dependencies, posix_file)
+                (parent_key, child_key, m_res[0], mount.dependencies, posix_file)
             )
 
+    helper_mounts, helper_unresolved, helper_warnings = expand_mount_helpers(
+        file_facts, import_map, module_index, resolve_rel_mod, resolve_module,
+        env_writes, env_defaults,
+    )
+    mounted_children.extend(helper_mounts)
+    unresolved_routers.update(helper_unresolved)
+    mount_warnings.extend(helper_warnings)
+
     own_deps = {k: list(v) for k, v in router_deps.items()}
-    mount_warnings: list[str] = []
     _MAX_ROUTER_PREFIXES = 32
     for _ in range(8):
         changed = False
         for parent_key, child_key, mount_prefix, mount_deps, mount_file in mounted_children:
+            if parent_key in unresolved_routers or child_key in unresolved_routers:
+                if child_key not in unresolved_routers:
+                    unresolved_routers.add(child_key)
+                    changed = True
+                continue
             child_prefixes = router_prefix.setdefault(child_key, set())
             parent_prefixes = router_prefix.get(parent_key) or own_prefix.get(
                 parent_key, {""}
@@ -287,26 +330,42 @@ def resolve_fastapi_pydantic(
     for posix_file, facts in sorted(file_facts.items()):
         for rd in facts.route_declarations:
             r_key = _resolve_router_ref(
-                rd.router_var, posix_file, file_facts, import_map, module_index, resolve_rel_mod
+                rd.router_var, posix_file, file_facts, import_map, module_index, resolve_rel_mod,
+                resolve_module=resolve_module,
             ) or (posix_file, rd.router_var)
-            route_prefixes = (
-                router_prefix.get(r_key) or own_prefix.get(r_key) or {""}
+            rp_res = resolve_prefix_str(
+                rd.raw_path, posix_file, file_facts, import_map, module_index,
+                resolve_rel_mod, resolve_module, env_writes, env_defaults,
             )
-            for pref in sorted(route_prefixes):
-                full_path = _join_url_paths(pref, rd.raw_path)
-                resolved_routes.setdefault(
-                    (posix_file, rd.line, rd.handler_symbol), []
-                ).append(
-                    ContractEndpoint(
-                        protocol="http",
-                        role="server",
-                        method=rd.http_method,
-                        path=full_path,
-                        symbol=rd.handler_symbol,
-                        file=posix_file,
-                        line=rd.line,
+            if rp_res is None or (rp_res[0] != "" and not rp_res[0].startswith("/")):
+                resolved_routes.setdefault((posix_file, rd.line, rd.handler_symbol), [])
+                if rd.raw_path.startswith("$expr:"):
+                    mount_warnings.append(
+                        f"unresolved dynamic route path {rd.raw_path[6:]!r} on {rd.handler_symbol}"
                     )
+            elif r_key in unresolved_routers:
+                resolved_routes.setdefault((posix_file, rd.line, rd.handler_symbol), [])
+            else:
+                raw_path, rp_assumps = rp_res
+                mount_warnings.extend(rp_assumps)
+                route_prefixes = (
+                    router_prefix.get(r_key) or own_prefix.get(r_key) or {""}
                 )
+                for pref in sorted(route_prefixes):
+                    full_path = _join_url_paths(pref, raw_path)
+                    resolved_routes.setdefault(
+                        (posix_file, rd.line, rd.handler_symbol), []
+                    ).append(
+                        ContractEndpoint(
+                            protocol="http",
+                            role="server",
+                            method=rd.http_method,
+                            path=full_path,
+                            symbol=rd.handler_symbol,
+                            file=posix_file,
+                            line=rd.line,
+                        )
+                    )
             for dep_origin_file, dep in router_deps.get(r_key, []):
                 _emit_depends(posix_file, rd.handler_symbol, dep, dep_origin_file)
             if rd.response_model_expr:
