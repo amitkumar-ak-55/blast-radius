@@ -52,7 +52,38 @@ def _collect_import_aliases(
     from blastradius.indexer import module_path_for_file
 
     aliases: dict[str, dict[str, tuple[str, str]]] = {}
-    for edge in res.edges:
+    import_targets: dict[tuple[str, str], tuple[int, str]] = {}
+    candidate_orders: dict[tuple[str, str], int] = {}
+    groups: dict[str, dict[str, list[str]]] = {}
+    for group, targets in getattr(res, "candidate_targets", {}).items():
+        suffixes: dict[str, list[str]] = {}
+        for name, file in targets:
+            parts = name.split(".")
+            for offset in range(1, len(parts)):
+                suffix = ".".join(parts[offset:])
+                prior = suffixes.setdefault(suffix, [])
+                if file in prior:
+                    prior.remove(file)
+                prior.append(file)
+                del prior[:-2]
+        groups[group] = suffixes
+    for order, edge in enumerate(res.edges):
+        if edge.candidate_group:
+            candidate_orders[edge.source_file, edge.candidate_group] = order
+            suffixes = groups[edge.candidate_group]
+            orig = edge.candidate_group.split(":", 1)[1]
+            targets = suffixes.get(orig, [])
+            for target in reversed(targets):
+                if target != edge.source_file:
+                    aliases.setdefault(edge.source_file, {})[orig] = (target, orig)
+                    break
+            continue
+        if edge.target_file and "." in edge.target_name:
+            parts = edge.target_name.split(".")
+            for offset in range(1, len(parts)):
+                import_targets[edge.source_file, ".".join(parts[offset:])] = (
+                    order, edge.target_file
+                )
         if edge.target_file and edge.source_file != edge.target_file:
             orig = edge.target_name.rsplit(".", 1)[-1]
             if orig:
@@ -67,13 +98,15 @@ def _collect_import_aliases(
                 if tgt_by_mod is not None:
                     aliases.setdefault(cfile, {})[loc] = (tgt_by_mod, orig)
                     continue
-                for edge in res.edges:
-                    if (
-                        edge.source_file == cfile
-                        and edge.target_file
-                        and edge.target_name.endswith(f".{orig}")
-                    ):
-                        aliases.setdefault(cfile, {})[loc] = (edge.target_file, orig)
+                match = import_targets.get((cfile, orig), (-1, ""))
+                family = "python" if cfacts.language == "python" else "typescript"
+                group = f"{family}:{orig.rsplit('.', 1)[-1]}"
+                candidate_order = candidate_orders.get((cfile, group), -1)
+                targets = groups.get(group, {}).get(orig, [])
+                if targets and candidate_order > match[0]:
+                    match = (candidate_order, targets[-1])
+                if match[1]:
+                    aliases.setdefault(cfile, {})[loc] = (match[1], orig)
     return aliases
 
 

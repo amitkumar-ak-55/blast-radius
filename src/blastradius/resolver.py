@@ -83,6 +83,7 @@ class ResolvedEdge:
     is_mock: bool = False
     source_key: str = ""
     target_key: str = ""
+    candidate_group: str = ""
 
 
 @dataclass
@@ -91,6 +92,7 @@ class ResolutionResult:
 
     edges: list[ResolvedEdge]
     reexport_aliases: dict[str, str]  # exported qname -> canonical target qname
+    candidate_targets: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     resolved_routes: dict[tuple[str, int, str], list[ContractEndpoint]] = field(
         default_factory=dict
     )
@@ -1087,6 +1089,11 @@ def resolve_references(
     """Resolve imports, calls, type annotations, and inheritance across a repo."""
     edges: list[ResolvedEdge] = []
     module_index, qualified_index, bare_index = _build_indexes(file_facts)
+    candidate_targets: dict[str, list[tuple[str, str]]] = {}
+    for name, entries in bare_index.items():
+        for qname, file in entries:
+            group = f"{_language_family(file, file_facts)}:{name}"
+            candidate_targets.setdefault(group, []).append((qname, file))
     contexts = build_contexts(repo_root, file_facts) if repo_root is not None else {}
     import_map, reexport_aliases, resolution_warnings = _build_import_map(
         file_facts,
@@ -1127,23 +1134,14 @@ def resolve_references(
                 else _module_prefix
             )
             if resolved is None:
-                # Shadowed names may still surface as name-match-only candidates,
-                # but they must never be promoted to a direct edge.
-                for match_qn, match_file in bare_index.get(fallback_name, []):
-                    if not _same_language(_posix_file, match_file, file_facts):
-                        continue
-                    edges.append(
-                        ResolvedEdge(
-                            source_file=_posix_file,
-                            source_name=src_qn,
-                            source_line=call_obj.line,
-                            target_file=match_file,
-                            target_name=match_qn,
-                            edge_type="call",
-                            confidence="name-match-only",
-                            snippet=call_obj.snippet,
-                        )
-                    )
+                group = f"{_language_family(_posix_file, file_facts)}:{fallback_name}"
+                if candidate_targets.get(group):
+                    edges.append(ResolvedEdge(
+                        source_file=_posix_file, source_name=src_qn,
+                        source_line=call_obj.line, target_file="", target_name="",
+                        edge_type="call", confidence="name-match-only",
+                        snippet=call_obj.snippet, candidate_group=group,
+                    ))
                 return
 
             edges.append(
@@ -1625,14 +1623,23 @@ def resolve_references(
         for (f, sym), spec in nj_res.component_props_by_file.items()
     }
 
+    declaration_keys: dict[tuple[str, str], str] = {}
+
+    def declaration_key(file: str, name: str) -> str:
+        pair = (file, name)
+        if pair not in declaration_keys:
+            declaration_keys[pair] = identity.key_for(file, name) or ""
+        return declaration_keys[pair]
+
     for edge in edges:
         if not edge.source_key:
-            edge.source_key = identity.key_for(edge.source_file, edge.source_name) or ""
+            edge.source_key = declaration_key(edge.source_file, edge.source_name)
         if not edge.target_key:
-            edge.target_key = identity.key_for(edge.target_file, edge.target_name) or ""
+            edge.target_key = declaration_key(edge.target_file, edge.target_name)
 
     return ResolutionResult(
         edges=edges,
+        candidate_targets=candidate_targets,
         reexport_aliases=reexport_aliases,
         resolved_routes=fp_res.resolved_routes,
         pydantic_models=fp_res.pydantic_models,

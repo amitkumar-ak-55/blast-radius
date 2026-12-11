@@ -424,7 +424,10 @@ def test_cache_round_trip_version_10_and_crlf_bom_parity(tmp_path: Path) -> None
     assert serialize_file_facts(base_action) == serialize_file_facts(crlf_action)
 
     cache_raw = json.loads((crlf / ".blastradius" / "cache.json").read_text(encoding="utf-8"))
-    assert cache_raw["_version"] == _CACHE_VERSION == 10
+    from blastradius.cache import load_cache
+
+    cache_raw["files"] = load_cache(crlf)
+    assert cache_raw["_version"] == _CACHE_VERSION == 11
     payload = cache_raw["files"]["app/actions.ts"]["facts"]
     assert payload["has_use_server"] is True
     assert payload["server_action_defs"]

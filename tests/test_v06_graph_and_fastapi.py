@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from blastradius.graph import BlastGraph
@@ -145,7 +144,9 @@ def test_lkg_cache_preserves_edges_on_python_and_ts_syntax_errors(tmp_path: Path
     assert {s["file"] for s in stale_ts["stale_files"]} == {"app.tsx", "caller.py"}
 
     # Verify disk cache still holds the LKG hashes/facts, not broken syntax
-    disk_cache = json.loads((tmp_path / ".blastradius" / "cache.json").read_text(encoding="utf-8"))
+    from blastradius.cache import load_cache
+
+    disk_cache = {"files": load_cache(tmp_path)}
     assert any(d["name"] == "App" for d in disk_cache["files"]["app.tsx"]["facts"]["definitions"])
 
     # Fix syntax -> stale_files clears and new definition appears

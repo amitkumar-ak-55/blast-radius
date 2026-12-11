@@ -213,6 +213,7 @@ def test_incremental_cache_update_and_readonly_fallback(
     import blastradius.server as srv
 
     monkeypatch.setattr(srv, "save_cache", lambda *_args, **_kwargs: False)
+    (tmp_path / "a.py").write_text("def foo() -> int:\n    return 2\n", encoding="utf-8")
     _graph_cache.clear()
     res5 = run_get_type_definition("foo", repo_path=str(tmp_path))
     assert res5["definitions"][0]["name"] == "foo"
