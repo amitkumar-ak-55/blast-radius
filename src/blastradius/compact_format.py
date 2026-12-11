@@ -35,6 +35,8 @@ def _read_contained_bytes(repo_root: Path | None, rel_file: str) -> bytes | None
 def _collect_sites_by_file(
     full_res: dict[str, Any],
     affected_objs: list[Any] | None,
+    *,
+    summary_only: bool = False,
 ) -> tuple[dict[str, list[dict[str, Any]]], bool]:
     """Group occurrence sites directly under repo-relative file paths."""
     sites_by_file: dict[str, list[dict[str, Any]]] = {}
@@ -51,6 +53,13 @@ def _collect_sites_by_file(
         e_col: int | None = None,
     ) -> None:
         nonlocal has_cols
+        if summary_only:
+            sum_key = (rel, line, None, None, "", str(conf))
+            if sum_key in seen:
+                return
+            seen.add(sum_key)
+            sites_by_file.setdefault(rel, []).append({"conf": conf, "line": line})
+            return
         if s_col is not None:
             has_cols = True
         key = (rel, line, s_col, e_col, kind, fn)
@@ -114,7 +123,13 @@ def _collect_sites_by_file(
 
     for rel in sites_by_file:
         sites_by_file[rel].sort(
-            key=lambda s: (s["line"], s.get("start", -1), s.get("end", -1), s["kind"], s["conf"])
+            key=lambda s: (
+                s["line"],
+                s.get("start", -1),
+                s.get("end", -1),
+                s.get("kind", ""),
+                s["conf"],
+            )
         )
     return {f: sites_by_file[f] for f in sorted(sites_by_file)}, has_cols
 
@@ -140,7 +155,9 @@ def project_blast_radius_compact(
             err["truncated"] = True
         return err
 
-    sites_by_file, has_cols = _collect_sites_by_file(full_res, affected_objs)
+    sites_by_file, has_cols = _collect_sites_by_file(
+        full_res, affected_objs, summary_only=(view == "summary")
+    )
     source_defs = full_res.get("source_definitions") or []
     target_names = tuple(
         sorted({str(d["name"]) for d in source_defs if isinstance(d, dict) and d.get("name")})
@@ -150,11 +167,9 @@ def project_blast_radius_compact(
         "sites_by_file": sites_by_file,
         "total_affected": int(full_res.get("total_affected", 0)),
     }
-    if view == "summary":
-        out["next_action"] = "Inspect the listed sites; use patch view for source windows."
     if has_cols:
         out["col_encoding"] = "utf8_bytes"
-    if source_defs:
+    if view != "summary" and source_defs:
         out["source"] = [
             {"file": d.get("file"), "line": d.get("line_start"), "name": d.get("name")}
             for d in source_defs

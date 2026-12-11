@@ -282,6 +282,7 @@ def run_repo_contract_checks(
 
     py_consumers: dict[str, str] = {}
     ts_consumers: dict[str, str] = {}
+    ts_all_sources: dict[str, str] = {}
     for rel in sorted(curr_facts):
         p = repo_root / rel
         if not p.is_file():
@@ -293,8 +294,10 @@ def run_repo_contract_checks(
             continue
         if rel.endswith(".py"):
             py_consumers[rel] = txt
-        elif rel.endswith((".tsx", ".jsx")):
-            ts_consumers[rel] = txt
+        elif rel.endswith((".ts", ".tsx", ".jsx", ".js")):
+            ts_all_sources[rel] = txt
+            if rel.endswith((".tsx", ".jsx")):
+                ts_consumers[rel] = txt
 
     deleted_files = set(base_sources) - set(curr_facts)
     aliases_by_file = _collect_import_aliases(curr_facts, curr_res, deleted_files)
@@ -304,6 +307,8 @@ def run_repo_contract_checks(
             for loc, tgt_pair in mp.items():
                 aliases_by_file.setdefault(cf, {}).setdefault(loc, tgt_pair)
 
+    old_type_sources = {**ts_all_sources, **base_sources}
+    checked_jsx: set[str] = set()
     for rel, old_txt in sorted(base_sources.items()):
         if rel.endswith(".py"):
             new_txt = py_consumers.get(rel, "")
@@ -316,9 +321,41 @@ def run_repo_contract_checks(
         elif rel.endswith((".tsx", ".jsx")):
             new_txt = ts_consumers.get(rel, "")
             if rel not in curr_facts or rel in ts_consumers:
+                checked_jsx.add(rel)
                 findings.extend(
                     check_jsx_prop_contracts(
-                        rel, old_txt, new_txt, ts_consumers, aliases_by_file
+                        rel,
+                        old_txt,
+                        new_txt,
+                        ts_consumers,
+                        aliases_by_file,
+                        old_type_sources=old_type_sources,
+                        new_type_sources=ts_all_sources,
+                    )
+                )
+
+    base_ts_targets = {f for f in base_sources if f.endswith((".ts", ".tsx", ".d.ts"))}
+    if base_ts_targets:
+        for prod in sorted(ts_consumers):
+            if prod in checked_jsx:
+                continue
+            cfacts = curr_facts.get(prod)
+            if cfacts is None:
+                continue
+            if any(
+                (tgt := _resolve_ts_module_file(prod, imp.module, curr_facts, [])) is not None
+                and tgt in base_ts_targets
+                for imp in cfacts.imports
+            ):
+                findings.extend(
+                    check_jsx_prop_contracts(
+                        prod,
+                        ts_consumers[prod],
+                        ts_consumers[prod],
+                        ts_consumers,
+                        aliases_by_file,
+                        old_type_sources=old_type_sources,
+                        new_type_sources=ts_all_sources,
                     )
                 )
 

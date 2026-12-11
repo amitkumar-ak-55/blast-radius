@@ -1039,3 +1039,128 @@ def test_env_default_assumption_conflicting_env_and_next_config_limits(tmp_path:
     big_cfg.parent.mkdir(parents=True, exist_ok=True)
     big_cfg.write_bytes(b"export default {};\n" + b" " * MAX_CONFIG_BYTES)
     assert load_contained_next_rewrites(repo, big_cfg) == []
+
+
+def test_tsx_idiomatic_closed_props_and_external_extends_abstention(tmp_path: Path) -> None:
+    """Resolve export default/interface/React.FC/1-hop types; abstain on external extends."""
+    from blastradius.repo_contract_checks import run_repo_contract_checks
+
+    # 1. export default function Card({ label }: CardProps) with separate export interface
+    r1 = tmp_path / "default_fn_repo"
+    old_card1 = (
+        "export interface CardProps {\n  label: string;\n}\n"
+        "export default function Card({ label }: CardProps) {\n  return <div>{label}</div>;\n}\n"
+    )
+    new_card1 = (
+        "export interface CardProps {\n  title: string;\n}\n"
+        "export default function Card({ title }: CardProps) {\n  return <div>{title}</div>;\n}\n"
+    )
+    _write(r1, "pyproject.toml", '[project]\nname = "tsx1"\n')
+    _write(r1, "src/Card.tsx", new_card1)
+    _write(
+        r1,
+        "src/Page.tsx",
+        'import Card from "./Card";\nexport function Page() { return <Card label="ok" />; }\n',
+    )
+    res1 = run_repo_contract_checks(r1, baseline_sources={"src/Card.tsx": old_card1})
+    assert res1["overall_status"] == "confirmed_break"
+    assert any(
+        f["kind"] == "jsx_props"
+        and f["status"] == "confirmed_break"
+        and f["file"] == "src/Page.tsx"
+        for f in res1["findings"]
+    )
+
+    # 2. const Card: React.FC<CardProps> + 1-hop import type { CardProps } from "./types"
+    # + closed local interface BaseCardProps extends, edited only in types.ts
+    r2 = tmp_path / "fc_imported_types_repo"
+    old_types = (
+        "interface BaseCardProps {\n  id: string;\n}\n"
+        "export interface CardProps extends BaseCardProps {\n  label: string;\n}\n"
+    )
+    new_types = (
+        "interface BaseCardProps {\n  id: string;\n}\n"
+        "export interface CardProps extends BaseCardProps {\n  title: string;\n}\n"
+    )
+    _write(r2, "pyproject.toml", '[project]\nname = "tsx2"\n')
+    _write(r2, "src/types.ts", new_types)
+    _write(
+        r2,
+        "src/Card.tsx",
+        'import type { CardProps } from "./types";\n'
+        "export const Card: React.FC<CardProps> = ({ id, title }) => <div>{id}{title}</div>;\n",
+    )
+    _write(
+        r2,
+        "src/Page.tsx",
+        'import { Card } from "./Card";\n'
+        'export function Page() { return <Card id="1" label="ok" />; }\n',
+    )
+    res2 = run_repo_contract_checks(r2, baseline_sources={"src/types.ts": old_types})
+    assert res2["overall_status"] == "confirmed_break"
+    assert any(
+        f["kind"] == "jsx_props"
+        and f["status"] == "confirmed_break"
+        and f["file"] == "src/Page.tsx"
+        for f in res2["findings"]
+    )
+
+    # 3. interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> -> abstain
+    r3 = tmp_path / "external_extends_repo"
+    old_btn = (
+        "import type React from 'react';\n"
+        "export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {\n"
+        "  size?: string;\n}\n"
+        "export function Button({ size }: ButtonProps) {\n  return <button>{size}</button>;\n}\n"
+    )
+    new_btn = (
+        "import type React from 'react';\n"
+        "export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {\n"
+        "  variant: string;\n}\n"
+        "export function Button({ variant }: ButtonProps) {\n"
+        "  return <button>{variant}</button>;\n}\n"
+    )
+    _write(r3, "pyproject.toml", '[project]\nname = "tsx3"\n')
+    _write(r3, "src/Button.tsx", new_btn)
+    _write(
+        r3,
+        "src/Page.tsx",
+        'import { Button } from "./Button";\n'
+        'export function Page() { return <Button size="sm" />; }\n',
+    )
+    res3 = run_repo_contract_checks(r3, baseline_sources={"src/Button.tsx": old_btn})
+    assert res3["overall_status"] == "indeterminate"
+    assert all(f["status"] != "confirmed_break" for f in res3["findings"])
+    assert any(
+        f["kind"] == "jsx_props" and f["status"] == "indeterminate"
+        and f["reason"] == "unresolved_props_type"
+        for f in res3["findings"]
+    )
+
+    # 4. React.FC with ...rest spread & index signature abstain with 0 false breaks
+    from blastradius.jsx_contract_checks import check_jsx_prop_contracts
+
+    rest_old = (
+        "export type CardProps = { label: string };\n"
+        "export const Card: React.FC<CardProps> = ({ label, ...rest }) => "
+        "<div {...rest}>{label}</div>;\n"
+    )
+    rest_new = (
+        "export type CardProps = { title: string };\n"
+        "export const Card: React.FC<CardProps> = ({ title, ...rest }) => "
+        "<div {...rest}>{title}</div>;\n"
+    )
+    idx_old = (
+        "export interface CardProps { label: string; [k: string]: unknown }\n"
+        "export function Card({ label }: CardProps) { return <div />; }\n"
+    )
+    idx_new = (
+        "export interface CardProps { title: string; [k: string]: unknown }\n"
+        "export function Card({ title }: CardProps) { return <div />; }\n"
+    )
+    c_src = 'import { Card } from "./Card";\nexport function P() { return <Card label="x" />; }\n'
+    imps = {"P.tsx": {"Card": ("Card.tsx", "Card")}}
+    for o_src, n_src in ((rest_old, rest_new), (idx_old, idx_new)):
+        out = check_jsx_prop_contracts("Card.tsx", o_src, n_src, {"P.tsx": c_src}, imps)
+        assert len(out) == 1 and out[0].status == "indeterminate"
+

@@ -300,7 +300,7 @@ Results are sorted by confidence (`direct` -> `via-import` -> `name-match-only`)
 - `full` (default): Emits the full nested schema shown above (`affected`, `callers`, `typecheck_skipped_scope`, etc.).
 - `compact`: Returns compact JSON (`structured_output=False` when supported by the MCP SDK) with exact file-grouped entries:
   - `get_blast_radius`: select `view` per MCP call (or the server startup default). All views retain locations (`sites_by_file`), confidence, counts, tests, contracts, safety fields, truncation and omitted counts, subject to the token budget. `risk_heuristic: true` labels risk metadata without implying a predictive guarantee.
-    - `summary` (default): locations, counts, safety fields and a next-action hint; no duplicate groups or `windows_by_file`, and no numeric risk prose.
+    - `summary` (default): minimal file-grouped locations (`{"conf", "line"}`), counts, and safety fields; omits occurrence spans, `symbol`/`kind` metadata, `source`, `next_action` prose, duplicate groups, `windows_by_file`, and numeric risk prose.
     - `evidence`: declaration/consumer proof and observed AST-shape `groups` with irregular `exceptions`; numeric risk is under `risk` with `heuristic: true`.
     - `patch`: deduplicated shortest-unique adaptive `windows_by_file`, occurrence spans and `windows_omitted`. `col_encoding: "utf8_bytes"` describes `start`/`end` offsets; `anchor_unique: false` and `anchor_omitted_reason` explain ambiguous anchors.
     - Invalid `view` values return a structured error. Full output accepts valid views without changing its schema.
