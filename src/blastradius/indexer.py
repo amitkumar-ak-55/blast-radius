@@ -25,6 +25,8 @@ from blastradius.extractors.models import (
     HttpClientDef,
     JsxPropRef,
     MockRef,
+    MountHelperCall,
+    MountHelperDef,
     NextRewrite,
     PydanticModelInfo,
     RouteDeclaration,
@@ -178,6 +180,8 @@ class FileFacts:
     depends_refs: list[DependsRef] = field(default_factory=list)
     router_inits: list[RouterInit] = field(default_factory=list)
     router_mounts: list[RouterMount] = field(default_factory=list)
+    mount_helpers: list[MountHelperDef] = field(default_factory=list)
+    mount_helper_calls: list[MountHelperCall] = field(default_factory=list)
     route_declarations: list[RouteDeclaration] = field(default_factory=list)
     factory_returns: list[FactoryReturn] = field(default_factory=list)
     pydantic_models: list[PydanticModelInfo] = field(default_factory=list)
@@ -1113,6 +1117,19 @@ class _FactExtractor(ast.NodeVisitor):
             ann_name = _annotated_type_name(node.annotation)
             if ann_name:
                 self._current_locals[node.target.id] = ann_name
+            if not self._scope_stack and node.value is not None:
+                try:
+                    value_src = ast.unparse(node.value)
+                except (ValueError, SyntaxError, RecursionError, TypeError):
+                    value_src = "<complex>"
+                self.facts.assignments.append(
+                    Assignment(
+                        name=node.target.id,
+                        file=self.file,
+                        line=node.lineno,
+                        value_source=value_src,
+                    )
+                )
         self._record_type_refs(node.annotation, node.lineno)
         self.generic_visit(node)
 
@@ -1386,6 +1403,8 @@ def parse_python_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     extractor.facts.depends_refs.extend(fp.depends_refs)
     extractor.facts.router_inits.extend(fp.router_inits)
     extractor.facts.router_mounts.extend(fp.router_mounts)
+    extractor.facts.mount_helpers.extend(fp.mount_helpers)
+    extractor.facts.mount_helper_calls.extend(fp.mount_helper_calls)
     extractor.facts.route_declarations.extend(fp.route_declarations)
     extractor.facts.factory_returns.extend(fp.factory_returns)
     extractor.facts.pydantic_models.extend(fp.pydantic_models)
@@ -1419,7 +1438,7 @@ def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
 
         return parse_prisma_schema(posix, source, lines)
 
-    if lang == "typescript" or posix.endswith(".mjs"):
+    if lang == "typescript" or posix.endswith((".mjs", ".cjs")):
         from blastradius.ts_parser import parse_ts_source
 
         return parse_ts_source(posix, source, lines)

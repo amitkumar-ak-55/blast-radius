@@ -698,3 +698,344 @@ def test_empty_contract_scope_is_not_applicable() -> None:
     assert result["overall_status"] == "not_applicable"
     assert result["applicable"] is False
     assert result["checks_summary"]["contract_checks"] == "not_applicable"
+
+
+def test_template_literal_path_slot_lowering_and_soundness(tmp_path: Path) -> None:
+    """Parameterized fetch/wrapper template literals match FastAPI routes and abstain safely."""
+    from blastradius.verify_checks import run_repo_contract_checks
+
+    repo = tmp_path / "repo"
+    _write(repo, "pyproject.toml", '[project]\nname = "tpl"\n')
+    _write(repo, "frontend/package.json", '{"name": "web"}\n')
+    _write(
+        repo,
+        "frontend/src/client.ts",
+        (
+            "export async function request(method: string, path: string) {\n"
+            '  return fetch("/api" + path, { method });\n'
+            "}\n"
+            "export const api = {\n"
+            '  get: (path: string) => request("GET", path),\n'
+            '  getPat: (id: string) => request("GET", `/user/${id}/pats`),\n'
+            "};\n"
+        ),
+    )
+    _write(
+        repo,
+        "frontend/src/pats.ts",
+        (
+            'import { api } from "./client";\n'
+            "export function loadPats(id: string) {\n"
+            "  return fetch(`/api/user/${id}/pats`);\n"
+            "}\n"
+            "export function loadItems(item: { id: string }, n: number) {\n"
+            "  return fetch(`/api/items/${item.id}?limit=${n}`);\n"
+            "}\n"
+            "export function viaWrapper(id: string, patId: string) {\n"
+            "  void api.get(`/user/${id}/pats`);\n"
+            "  return api.getPat(patId);\n"
+            "}\n"
+        ),
+    )
+    old_backend = (
+        "from fastapi import APIRouter, FastAPI\n"
+        "router = APIRouter()\n"
+        '@router.get("/api/user/{user_id}/pats")\n'
+        "def get_pats(user_id: str):\n    return []\n"
+        '@router.get("/api/items/{item_id}")\n'
+        "def get_item(item_id: str):\n    return {}\n"
+        "app = FastAPI()\n"
+        "app.include_router(router)\n"
+    )
+    _write(repo, "backend/app.py", old_backend)
+
+    # Baseline match: graph links api_contract edges and blast radius reaches pats.ts
+    facts = index_repo(repo)
+    res = resolve_references(facts, repo_root=repo)
+    graph = build_graph(res, facts, repo_root=repo)
+    blast = compute_blast_radius("backend/app.py", [4], graph, repo_root=repo)
+    assert any(a["file"] == "frontend/src/pats.ts" for a in blast.get("affected", []))
+
+    compat = run_repo_contract_checks(
+        repo, persist_cache=False, baseline_sources={"backend/app.py": old_backend}
+    )
+    assert compat["overall_status"] == "compatible", compat
+
+    # Rename /api/user/{user_id}/pats -> /api/v2/user/{user_id}/pats -> catches exact line
+    new_backend = old_backend.replace("/api/user/{user_id}/pats", "/api/v2/user/{user_id}/pats")
+    _write(repo, "backend/app.py", new_backend)
+    broken = run_repo_contract_checks(
+        repo, persist_cache=False, baseline_sources={"backend/app.py": old_backend}
+    )
+    assert broken["overall_status"] == "confirmed_break", broken
+    break_lines = {
+        (f["file"], f["line"])
+        for f in broken["findings"]
+        if f["status"] == "confirmed_break"
+    }
+    assert ("frontend/src/pats.ts", 3) in break_lines
+    assert ("frontend/src/pats.ts", 9) in break_lines
+    assert ("frontend/src/pats.ts", 10) in break_lines
+    assert ("frontend/src/pats.ts", 6) not in break_lines
+
+    # Soundness controls: dynamic leading origin, multi-segment / un-delimited slots,
+    # dynamic method, unknown spreads, and non-literal URL stay indeterminate (0 false breaks).
+    _write(
+        repo,
+        "frontend/src/unsafe.ts",
+        (
+            "declare function chooseMethod(): string;\n"
+            "export function run(\n"
+            "  baseUrl: string, seg: string, a: string, b: string, rest: string,\n"
+            "  url: string, unknownOpts: Record<string, unknown>, id: string,\n"
+            ") {\n"
+            "  void fetch(`${baseUrl}/user/pats`);\n"
+            "  void fetch(`/${seg}/pats`);\n"
+            "  void fetch(`/api/${a}${b}/pats`);\n"
+            "  void fetch(`/api${rest}`);\n"
+            "  void fetch(url);\n"
+            "  void fetch(`/api/items/${id}`, { method: chooseMethod() });\n"
+            '  void fetch("/api/items", { method: "GET", ...unknownOpts });\n'
+            "}\n"
+        ),
+    )
+    unsafe_res = run_repo_contract_checks(
+        repo, persist_cache=False, baseline_sources={"backend/app.py": old_backend}
+    )
+    unsafe_findings = [f for f in unsafe_res["findings"] if f["file"] == "frontend/src/unsafe.ts"]
+    assert len(unsafe_findings) == 7
+    assert all(f["status"] == "indeterminate" for f in unsafe_findings)
+
+
+def test_next_config_rewrite_prefix_stripping_app_scoped_and_evidence(tmp_path: Path) -> None:
+    """next.config.* /api/:path* -> /:path* links and breaks cleanly while staying app-scoped."""
+    from blastradius.verify_checks import run_repo_contract_checks
+
+    repo = tmp_path / "repo"
+    _write(repo, "pyproject.toml", '[project]\nname = "rw"\n')
+    _write(repo, "web/package.json", '{"name": "web"}\n')
+    _write(
+        repo,
+        "web/next.config.js",
+        (
+            "module.exports = {\n"
+            "  async rewrites() {\n"
+            "    return [\n"
+            '      { source: "/api/:path*", destination: "/:path*" },\n'
+            "    ];\n"
+            "  },\n"
+            "};\n"
+        ),
+    )
+    _write(
+        repo,
+        "web/src/pats.tsx",
+        (
+            "export async function listPats(id: string) {\n"
+            '  const a = await fetch("/api/user/pats");\n'
+            "  const b = await fetch(`/api/user/${id}/pats`);\n"
+            "  return [a, b];\n"
+            "}\n"
+        ),
+    )
+    _write(repo, "web_other/package.json", '{"name": "web_other"}\n')
+    _write(
+        repo,
+        "web_other/next.config.ts",
+        (
+            "const INTERNAL_URL = process.env.INTERNAL_URL;\n"
+            "export default {\n"
+            "  async rewrites() {\n"
+            "    return [\n"
+            '      { source: "/proxy/:path*", destination: `${INTERNAL_URL}/:path*` },\n'
+            "    ];\n"
+            "  },\n"
+            "};\n"
+        ),
+    )
+    _write(
+        repo,
+        "web_other/src/other.ts",
+        (
+            "export function other() {\n"
+            '  void fetch("/api/user/pats");\n'
+            '  return fetch("/proxy/user/pats");\n'
+            "}\n"
+        ),
+    )
+
+    old_backend = (
+        "from fastapi import APIRouter, FastAPI\n"
+        "router = APIRouter()\n"
+        '@router.get("/user/pats")\n'
+        "def list_pats():\n    return []\n"
+        '@router.get("/user/{user_id}/pats")\n'
+        "def get_pat(user_id: str):\n    return {}\n"
+        "app = FastAPI()\n"
+        "app.include_router(router)\n"
+    )
+    _write(repo, "backend/app.py", old_backend)
+
+    facts = index_repo(repo)
+    res = resolve_references(facts, repo_root=repo)
+    # web_other must NOT receive web's /api/:path* -> /:path* rewrite
+    other_paths = {
+        e.path for e in res.extra_client_endpoints if e.file == "web_other/src/other.ts"
+    }
+    assert "/user/pats" in other_paths  # from web_other's own /proxy/:path* -> /:path*
+    # Verify /api/user/pats in web_other was NOT rewritten to /user/pats
+    other_lines = {
+        (e.line, e.path) for e in res.extra_client_endpoints if e.file == "web_other/src/other.ts"
+    }
+    assert (2, "/user/pats") not in other_lines
+    assert (3, "/user/pats") in other_lines
+
+    graph = build_graph(res, facts, repo_root=repo)
+    blast = compute_blast_radius("backend/app.py", [4], graph, repo_root=repo)
+    assert any(a["file"] == "web/src/pats.tsx" for a in blast.get("affected", []))
+
+    # Rename /user/pats -> /user/pats-v2 -> catches web/src/pats.tsx:2 with next.config.js evidence
+    new_backend = old_backend.replace('"/user/pats"', '"/user/pats-v2"')
+    _write(repo, "backend/app.py", new_backend)
+    broken = run_repo_contract_checks(
+        repo, persist_cache=False, baseline_sources={"backend/app.py": old_backend}
+    )
+    assert broken["overall_status"] == "confirmed_break", broken
+    web_break = next(
+        f
+        for f in broken["findings"]
+        if f["file"] == "web/src/pats.tsx" and f["line"] == 2 and f["status"] == "confirmed_break"
+    )
+    rw_ev = web_break["evidence"]["rewrite"]
+    assert rw_ev["config_file"] == "web/next.config.js"
+    assert rw_ev["source"] == "/api/:path*"
+    assert rw_ev["destination"] == "/:path*"
+    assert rw_ev["original_path"] == "/api/user/pats"
+
+
+def test_fastapi_static_prefix_and_1hop_mount_helper(tmp_path: Path) -> None:
+    """1-hop FastAPI mount helper + static prefix constants mount routes in baseline & current."""
+    from blastradius.verify_checks import run_repo_contract_checks
+
+    repo = tmp_path / "repo"
+    _write(repo, "pyproject.toml", '[project]\nname = "mh"\n')
+    _write(repo, "backend/config.py", 'GLOBAL_PREFIX = "/api"\n')
+    _write(
+        repo,
+        "backend/routing.py",
+        (
+            "from fastapi import APIRouter, FastAPI\n"
+            "from backend.config import GLOBAL_PREFIX\n"
+            'def register_router(app: FastAPI, router: APIRouter, prefix: str = "") -> None:\n'
+            "    app.include_router(router, prefix=GLOBAL_PREFIX + prefix)\n"
+        ),
+    )
+    old_pat = (
+        "from fastapi import APIRouter\n"
+        'router = APIRouter(prefix="/user")\n'
+        '@router.get("/pats")\n'
+        "def list_pats():\n    return []\n"
+    )
+    _write(repo, "backend/pat_api.py", old_pat)
+    _write(
+        repo,
+        "backend/main.py",
+        (
+            "from fastapi import FastAPI\n"
+            "from backend.pat_api import router as pat_router\n"
+            "from backend.routing import register_router\n"
+            "app = FastAPI()\n"
+            "register_router(app, pat_router)\n"
+        ),
+    )
+    _write(repo, "frontend/package.json", '{"name": "web"}\n')
+    _write(
+        repo,
+        "frontend/src/page.tsx",
+        'export function load() { return fetch("/api/user/pats"); }\n',
+    )
+
+    facts = index_repo(repo)
+    res = resolve_references(facts, repo_root=repo)
+    route_paths = {
+        ep.path for eps in res.resolved_routes.values() for ep in eps
+    }
+    assert "/api/user/pats" in route_paths
+
+    compat = run_repo_contract_checks(
+        repo, persist_cache=False, baseline_sources={"backend/pat_api.py": old_pat}
+    )
+    assert compat["overall_status"] == "compatible", compat
+
+    new_pat = old_pat.replace('"/pats"', '"/pats-v2"')
+    _write(repo, "backend/pat_api.py", new_pat)
+    broken = run_repo_contract_checks(
+        repo, persist_cache=False, baseline_sources={"backend/pat_api.py": old_pat}
+    )
+    assert broken["overall_status"] == "confirmed_break", broken
+    assert any(
+        f["file"] == "frontend/src/page.tsx"
+        and f["line"] == 1
+        and f["status"] == "confirmed_break"
+        for f in broken["findings"]
+    )
+
+    # os.getenv without static default OR with conflicting env writes must abstain cleanly
+    env_repo = tmp_path / "env_repo"
+    _write(env_repo, "pyproject.toml", '[project]\nname = "env"\n')
+    _write(
+        env_repo,
+        "app.py",
+        (
+            "import os\n"
+            "from fastapi import APIRouter, FastAPI\n"
+            'DYN = os.getenv("NO_DEFAULT")\n'
+            "r1 = APIRouter(prefix=DYN)\n"
+            '@r1.get("/items")\n'
+            "def items():\n    return []\n"
+            "app = FastAPI()\n"
+            "app.include_router(r1)\n"
+        ),
+    )
+    env_res = resolve_references(index_repo(env_repo), repo_root=env_repo)
+    assert env_res.resolved_routes.get(("app.py", 6, "app.items")) == []
+    assert any("unresolved dynamic prefix" in w for w in env_res.warnings)
+
+
+def test_env_default_assumption_conflicting_env_and_next_config_limits(tmp_path: Path) -> None:
+    """Static os.getenv default emits assumption; conflicting write abstains; >1MiB ignored."""
+    from blastradius.config_io import MAX_CONFIG_BYTES
+    from blastradius.extractors.nextjs_helpers import load_contained_next_rewrites
+
+    repo = tmp_path / "repo"
+    _write(repo, "pyproject.toml", '[project]\nname = "env2"\n')
+    _write(
+        repo,
+        "app.py",
+        (
+            "import os\n"
+            "from fastapi import APIRouter, FastAPI\n"
+            'API_PREFIX = os.getenv("API_PREFIX", "")\n'
+            'def mount_with_prefix(a: FastAPI, r: APIRouter, prefix: str = "") -> None:\n'
+            "    a.include_router(r, prefix=API_PREFIX + prefix)\n"
+            "r1 = APIRouter()\n"
+            '@r1.get("/user/pats")\n'
+            "def pats():\n    return []\n"
+            "app = FastAPI()\n"
+            "mount_with_prefix(app, r1)\n"
+        ),
+    )
+    res = resolve_references(index_repo(repo), repo_root=repo)
+    assert {ep.path for eps in res.resolved_routes.values() for ep in eps} == {"/user/pats"}
+    assert any("assumed static default" in w and "API_PREFIX" in w for w in res.warnings)
+
+    # Conflicting env write -> abstains instead of fabricating certainty
+    _write(repo, "override.py", 'import os\nos.environ["API_PREFIX"] = "/admin"\n')
+    res_conflict = resolve_references(index_repo(repo), repo_root=repo)
+    assert res_conflict.resolved_routes.get(("app.py", 8, "app.pats")) == []
+
+    # Oversized next.config.js (> 1 MiB) is rejected cleanly by config_io containment/size check
+    big_cfg = repo / "web" / "next.config.js"
+    big_cfg.parent.mkdir(parents=True, exist_ok=True)
+    big_cfg.write_bytes(b"export default {};\n" + b" " * MAX_CONFIG_BYTES)
+    assert load_contained_next_rewrites(repo, big_cfg) == []

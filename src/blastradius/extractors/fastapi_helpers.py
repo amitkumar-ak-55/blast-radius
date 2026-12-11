@@ -11,6 +11,8 @@ from blastradius.extractors.models import (
     AttrAccessRef,
     DependsRef,
     FactoryReturn,
+    MountHelperCall,
+    MountHelperDef,
     PydanticFieldInfo,
     PydanticModelInfo,
     RouteDeclaration,
@@ -47,6 +49,8 @@ class FastApiExtraction:
     factory_returns: tuple[FactoryReturn, ...]
     pydantic_models: tuple[PydanticModelInfo, ...]
     attr_accesses: tuple[AttrAccessRef, ...]
+    mount_helpers: tuple[MountHelperDef, ...] = ()
+    mount_helper_calls: tuple[MountHelperCall, ...] = ()
 
 
 def _expr_name(node: ast.expr) -> str | None:

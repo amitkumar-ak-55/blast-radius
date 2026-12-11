@@ -37,7 +37,16 @@ class TracedHttpCall:
 @dataclass(frozen=True)
 class _ParamSlot:
     name: str
-_ExprPart = str | _ParamSlot
+    from_template: bool = False
+
+
+@dataclass(frozen=True)
+class _WildcardSlot:
+    pass
+
+
+_ExprPart = str | _ParamSlot | _WildcardSlot
+_SAFE_SLOT_CALLEES: frozenset[str] = frozenset({"encodeURIComponent", "String", "Number"})
 @dataclass(frozen=True)
 class _TransportSpec:
     file: str
@@ -47,6 +56,7 @@ class _TransportSpec:
     options: tree_sitter.Node | None
     dynamic_reason: str = ""
     invalid_params: frozenset[str] = frozenset()
+    fetch_line: int = 0
 @dataclass(frozen=True)
 class _AdapterMethod:
     file: str
@@ -101,8 +111,36 @@ def _extract_params(fn_node: tree_sitter.Node, src: bytes) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _is_safe_slot_expr(node: tree_sitter.Node, src: bytes) -> bool:
+    """Allow single-segment identifier/member/subscript/scalar-encoder interpolations."""
+    cur = node
+    while cur.type in (
+        "parenthesized_expression",
+        "non_null_expression",
+        "as_expression",
+        "type_assertion",
+    ):
+        if not cur.named_children:
+            return False
+        cur = cur.named_children[0]
+    if cur.type in ("identifier", "member_expression", "subscript_expression"):
+        return True
+    if cur.type == "call_expression":
+        fn = cur.child_by_field_name("function")
+        if fn is None:
+            return False
+        fn_txt = _text(fn, src)
+        return fn_txt in _SAFE_SLOT_CALLEES or fn_txt.endswith(".toString")
+    return False
+
+
 def _eval_expr_parts(
-    node: tree_sitter.Node, src: bytes, consts: dict[str, str], params: set[str]
+    node: tree_sitter.Node,
+    src: bytes,
+    consts: dict[str, str],
+    params: set[str],
+    *,
+    allow_template_slots: bool = False,
 ) -> tuple[tuple[_ExprPart, ...] | None, str]:
     ntype = node.type
     if ntype == "string":
@@ -123,15 +161,42 @@ def _eval_expr_parts(
         parts: list[_ExprPart] = []
         for ch in node.children:
             if ch.type == "string_fragment":
-                parts.append(_text(ch, src))
+                frag = _text(ch, src)
+                if allow_template_slots:
+                    q_idx = min(
+                        (i for i in (frag.find("?"), frag.find("#")) if i != -1),
+                        default=-1,
+                    )
+                    if q_idx != -1:
+                        if q_idx > 0:
+                            parts.append(frag[:q_idx])
+                        break
+                parts.append(frag)
             elif ch.type == "template_substitution":
                 inner = ch.named_children[0] if ch.named_children else None
                 if inner is None:
                     return None, "dynamic_url"
                 sp, sr = _eval_expr_parts(inner, src, consts, params)
-                if sp is None:
+                if sp is not None:
+                    for p in sp:
+                        parts.append(
+                            _ParamSlot(p.name, from_template=True)
+                            if isinstance(p, _ParamSlot)
+                            else p
+                        )
+                elif allow_template_slots and _is_safe_slot_expr(inner, src):
+                    parts.append(_WildcardSlot())
+                else:
                     return None, sr or "dynamic_url"
-                parts.extend(sp)
+        if (
+            allow_template_slots
+            and any(isinstance(p, _WildcardSlot) for p in parts)
+            and not any(isinstance(p, _ParamSlot) for p in parts)
+        ):
+            lowered = _lower_template_parts(tuple(parts))
+            if lowered is None:
+                return None, "dynamic_url"
+            return (lowered[0],), ""
         return tuple(parts), ""
     return None, "dynamic_url"
 
@@ -170,26 +235,79 @@ def _extract_fetch(
             fn, args = n.child_by_field_name("function"), n.child_by_field_name("arguments")
             if fn is not None and _text(fn, src) == "fetch" and args and args.named_children:
                 nargs = args.named_children
-                url_parts, dyn = _eval_expr_parts(nargs[0], src, consts, param_set)
+                url_parts, dyn = _eval_expr_parts(
+                    nargs[0], src, consts, param_set, allow_template_slots=True
+                )
                 options = nargs[1] if len(nargs) > 1 else None
                 invalid = _invalid_params(body, n, param_set, src)
                 if url_parts and any(isinstance(p, _ParamSlot) and p.name in invalid
                                      for p in url_parts):
                     url_parts, dyn = None, "invalidated_path"
                 return _TransportSpec(
-                    rel, name, params, url_parts, options, dyn, frozenset(invalid)
+                    rel, name, params, url_parts, options, dyn, frozenset(invalid),
+                    n.start_point[0] + 1,
                 )
         stack.extend(reversed(n.children))
     return None
 
 
-def _join_url_parts(parts: tuple[_ExprPart, ...]) -> str | None:
-    if not all(isinstance(p, str) for p in parts):
+def _lower_template_parts(parts: tuple[_ExprPart, ...]) -> tuple[str, bool] | None:
+    """Validate and lower bounded path-segment slots to ``{param}``, stripping query strings."""
+    if any(isinstance(p, _ParamSlot) for p in parts):
         return None
-    joined = "".join(p for p in parts if isinstance(p, str)).strip().split("?", 1)[0]
+    collapsed: list[str | _WildcardSlot] = []
+    for p in parts:
+        if isinstance(p, _WildcardSlot):
+            collapsed.append(p)
+            continue
+        if not isinstance(p, str):
+            return None
+        q_idx = min((i for i in (p.find("?"), p.find("#")) if i != -1), default=-1)
+        if q_idx != -1:
+            chunk = p[:q_idx]
+            if chunk:
+                if collapsed and isinstance(collapsed[-1], str):
+                    collapsed[-1] += chunk
+                else:
+                    collapsed.append(chunk)
+            break
+        if p:
+            if collapsed and isinstance(collapsed[-1], str):
+                collapsed[-1] += p
+            else:
+                collapsed.append(p)
+    if not collapsed or not isinstance(collapsed[0], str):
+        return None
+    collapsed[0] = collapsed[0].lstrip()
+    if isinstance(collapsed[-1], str):
+        collapsed[-1] = collapsed[-1].rstrip()
+    if not collapsed[0].startswith("/"):
+        return None
+    has_wildcard = any(isinstance(p, _WildcardSlot) for p in collapsed)
+    if has_wildcard:
+        if not collapsed[0].strip("/"):
+            return None
+        for idx, p in enumerate(collapsed):
+            if not isinstance(p, _WildcardSlot):
+                continue
+            prev = collapsed[idx - 1]
+            if not isinstance(prev, str) or not prev.endswith("/"):
+                return None
+            if idx + 1 < len(collapsed):
+                nxt = collapsed[idx + 1]
+                if not isinstance(nxt, str) or not nxt.startswith("/"):
+                    return None
+    joined = "".join("{param}" if isinstance(p, _WildcardSlot) else p for p in collapsed)
     while "//" in joined and not joined.startswith(("http://", "https://")):
         joined = joined.replace("//", "/")
-    return joined if joined.startswith("/") else None
+    if len(joined) > 1 and joined.endswith("/"):
+        joined = joined[:-1]
+    return (joined, has_wildcard) if joined.startswith("/") else None
+
+
+def _join_url_parts(parts: tuple[_ExprPart, ...]) -> str | None:
+    lowered = _lower_template_parts(parts)
+    return lowered[0] if lowered is not None else None
 
 
 def _find_first_call(node: tree_sitter.Node) -> tree_sitter.Node | None:
@@ -240,7 +358,9 @@ def _collect_file_defs(
                 if fe is not None and fe.type == "identifier" and an is not None:
                     invalid = _invalid_params(body, cn, set(params), src)
                     abind = tuple(
-                        _eval_expr_parts(a, src, consts, set(params) - invalid)[0]
+                        _eval_expr_parts(
+                            a, src, consts, set(params) - invalid, allow_template_slots=True
+                        )[0]
                         for a in an.named_children
                     )
                     methods[mname] = _AdapterMethod(
@@ -273,6 +393,69 @@ def _collect_file_defs(
                     elif vn.type == "object":
                         _rec_obj(vname, vn)
     return consts, transports, adapters, default_exp
+
+
+def _symbol_for_line(
+    rel_file: str, line: int, mod_prefix: str, file_facts: dict[str, FileFacts]
+) -> str:
+    """Return innermost enclosing Definition.qualified_name for ``line``, else module path."""
+    facts = file_facts.get(rel_file)
+    if facts is None:
+        return mod_prefix
+    best_qn = mod_prefix
+    best_span: int | None = None
+    for d in facts.definitions:
+        if d.kind == "module":
+            continue
+        if d.line_start <= line <= d.line_end:
+            span = d.line_end - d.line_start
+            if best_span is None or span < best_span:
+                best_span = span
+                best_qn = d.qualified_name
+    return best_qn
+
+
+def _trace_direct_fetch(
+    nargs: list[tree_sitter.Node],
+    src: bytes,
+    consts: dict[str, str],
+    rel_file: str,
+    ln: int,
+    sym_qn: str,
+) -> TracedHttpCall | None:
+    """Evaluate a direct ``fetch(url, options?)`` call with bounded template slot lowering."""
+    arg0 = nargs[0]
+    options = nargs[1] if len(nargs) > 1 else None
+    if arg0.type == "string":
+        if options is not None:
+            prop = lookup(options, "method", {}, {})
+            if prop.state in ("unknown", "invalidated"):
+                return _indet(rel_file, ln, "", "dynamic_method", "fetch", sym_qn)
+        return None
+    if arg0.type == "template_string":
+        has_sub = any(ch.type == "template_substitution" for ch in arg0.children)
+        ep, _ = _eval_expr_parts(arg0, src, consts, set(), allow_template_slots=True)
+        lowered = _lower_template_parts(ep) if ep is not None else None
+        if lowered is None:
+            return _indet(rel_file, ln, "GET", "dynamic_url", "fetch", sym_qn)
+        path_str, had_wildcard = lowered
+        prop = lookup(options, "method", {}, {})
+        method = "GET" if prop.state == "absent" else _HTTP_METHODS.get(prop.value.lower())
+        if method is None:
+            return _indet(rel_file, ln, "", "dynamic_method", "fetch", sym_qn)
+        if had_wildcard or has_sub:
+            return TracedHttpCall(rel_file, ln, method, path_str, "resolved", "", "fetch", sym_qn)
+        return None
+    ep, _ = _eval_expr_parts(arg0, src, consts, set(), allow_template_slots=False)
+    lowered = _lower_template_parts(ep) if ep is not None else None
+    if lowered is None:
+        return _indet(rel_file, ln, "GET", "dynamic_url", "fetch", sym_qn)
+    path_str, _ = lowered
+    prop = lookup(options, "method", {}, {})
+    method = "GET" if prop.state == "absent" else _HTTP_METHODS.get(prop.value.lower())
+    if method is None:
+        return _indet(rel_file, ln, "", "dynamic_method", "fetch", sym_qn)
+    return TracedHttpCall(rel_file, ln, method, path_str, "resolved", "", "fetch", sym_qn)
 
 
 def trace_http_wrapper_calls(
@@ -337,6 +520,21 @@ def trace_http_wrapper_calls(
                 out.update(_binding_names(ch, src))
         return out
 
+    bound_transport_fetches: set[tuple[str, int]] = set()
+    for file_adapters in adapters_by_file.values():
+        for method_map in file_adapters.values():
+            for am in method_map.values():
+                tr = (
+                    am.direct_transport
+                    or transports_by_file.get(am.target_file, {}).get(am.target_fn)
+                )
+                if tr is None:
+                    it = _resolve_import(am.target_file, am.target_fn)
+                    if it is not None:
+                        tr = transports_by_file.get(it[0], {}).get(it[1])
+                if tr is not None and tr.url_parts is not None and tr.fetch_line > 0:
+                    bound_transport_fetches.add((tr.file, tr.fetch_line))
+
     results: list[TracedHttpCall] = []
     for rel_file, (tree, src) in sorted(trees.items()):
         consts, mod_prefix = consts_by_file[rel_file], module_path_for_file(rel_file)
@@ -369,12 +567,16 @@ def trace_http_wrapper_calls(
                 if fn_n is not None and args_n is not None:
                     ln, fn_txt = node.start_point[0] + 1, _text(fn_n, src)
                     nargs = args_n.named_children
-                    if fn_txt == "fetch" and nargs and nargs[0].type != "string":
-                        ep, _ = _eval_expr_parts(nargs[0], src, consts, set())
-                        if ep is None or _join_url_parts(ep) is None:
-                            results.append(
-                                _indet(rel_file, ln, "GET", "dynamic_url", "fetch", mod_prefix)
+                    if fn_txt == "fetch" and nargs:
+                        if (rel_file, ln) in bound_transport_fetches:
+                            pass
+                        else:
+                            sym_qn = _symbol_for_line(rel_file, ln, mod_prefix, file_facts)
+                            traced_fetch = _trace_direct_fetch(
+                                nargs, src, consts, rel_file, ln, sym_qn
                             )
+                            if traced_fetch is not None:
+                                results.append(traced_fetch)
                     elif fn_n.type == "member_expression":
                         obj_n = fn_n.child_by_field_name("object")
                         prop_n = fn_n.child_by_field_name("property")
@@ -387,9 +589,10 @@ def trace_http_wrapper_calls(
                                     if it is not None:
                                         amap = adapters_by_file.get(it[0], {}).get(it[1])
                                 if amap is not None and mname in amap:
+                                    sym_qn = _symbol_for_line(rel_file, ln, mod_prefix, file_facts)
                                     traced = _resolve_call(
                                         amap[mname], args_n, src, consts, rel_file, ln,
-                                        mod_prefix, rvar, transports_by_file, _resolve_import,
+                                        sym_qn, rvar, transports_by_file, _resolve_import,
                                     )
                                     if traced is not None:
                                         results.append(traced)
@@ -409,7 +612,9 @@ def _resolve_call(
     call_env: dict[str, tuple[_ExprPart, ...]] = {}
     for idx, pname in enumerate(am.params):
         if idx < len(args_node.named_children):
-            ep, _ = _eval_expr_parts(args_node.named_children[idx], src, consts, set())
+            ep, _ = _eval_expr_parts(
+                args_node.named_children[idx], src, consts, set(), allow_template_slots=True
+            )
             if ep is not None:
                 call_env[pname] = ep
     tr = am.direct_transport or transports_by_file.get(am.target_file, {}).get(am.target_fn)
@@ -426,20 +631,29 @@ def _resolve_call(
     if am.direct_transport is None:
         for idx, tpname in enumerate(tr.params):
             if idx < len(am.arg_bindings) and (b := am.arg_bindings[idx]) is not None:
-                if all(not isinstance(p, _ParamSlot) or p.name in call_env for p in b):
+                if all(
+                    not isinstance(p, _ParamSlot) or p.name in call_env or p.from_template
+                    for p in b
+                ):
                     t_env[tpname] = tuple(
                         x for p in b
-                        for x in (call_env[p.name] if isinstance(p, _ParamSlot) else (p,))
+                        for x in (
+                            call_env[p.name]
+                            if isinstance(p, _ParamSlot) and p.name in call_env
+                            else ((_WildcardSlot(),) if isinstance(p, _ParamSlot) else (p,))
+                        )
                     )
 
     final_parts: list[_ExprPart] = []
     for part in tr.url_parts:
         if not isinstance(part, _ParamSlot):
             final_parts.append(part)
-        elif part.name not in t_env:
-            return _indet(call_file, line, "", "dynamic_url", recv, symbol)
-        else:
+        elif part.name in t_env:
             final_parts.extend(t_env[part.name])
+        elif part.from_template:
+            final_parts.append(_WildcardSlot())
+        else:
+            return _indet(call_file, line, "", "dynamic_url", recv, symbol)
     if (final_path := _join_url_parts(tuple(final_parts))) is None:
         return _indet(call_file, line, "", "dynamic_url", recv, symbol)
 

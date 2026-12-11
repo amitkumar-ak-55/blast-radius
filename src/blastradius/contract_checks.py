@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -18,7 +19,7 @@ from blastradius.service_ownership import (
 )
 
 ContractStatus = Literal["compatible", "confirmed_break", "indeterminate"]
-_PARAM_SEG_RE = re.compile(r"\{[^}]+\}|:[A-Za-z_][A-Za-z0-9_]*")
+_PARAM_SEG_RE = re.compile(r"\$\{[^}]+\}|\{[^}]+\}|:[A-Za-z_][A-Za-z0-9_]*")
 
 __all__ = [
     "ContractFinding",
@@ -390,6 +391,7 @@ def check_http_contract_diffs(
     ownership_index: OwnershipIndex,
     traced_calls: list[TracedHttpCall] | None = None,
     baseline_ownership_index: OwnershipIndex | None = None,
+    rewrite_evidence: Mapping[tuple[str, int, str, str], Mapping[str, Any]] | None = None,
 ) -> list[ContractFinding]:
     """Compare pre/post HTTP server routes against all current client calls."""
     base_own = baseline_ownership_index or ownership_index
@@ -455,7 +457,10 @@ def check_http_contract_diffs(
             base_evid = base_own.frontend_service_hint.get(base_froot)
         base_fcall = FrontendCall(ep.path, key[2], base_froot, base_evid)
         base_dec = match_http_service_ownership(base_fcall, tuple(bcands), base_own)
-        ev = {"method": key[2], "path": ep.path}
+        ev: dict[str, Any] = {"method": key[2], "path": ep.path}
+        rw_ev = (rewrite_evidence or {}).get((ep.file, ep.line, key[2], ep.path))
+        if rw_ev is not None:
+            ev["rewrite"] = dict(rw_ev)
         if curr_dec.status == "owned":
             if base_dec.status == "ambiguous" and evid is None:
                 findings.append(

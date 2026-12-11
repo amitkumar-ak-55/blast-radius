@@ -1004,6 +1004,9 @@ class BlastGraph:
         route_map = resolved_routes or {}
         client_override_keys = {(ep.file, ep.line, ep.symbol) for ep in extra_client_endpoints}
 
+        suppressed_sites: frozenset[tuple[str, int]] = getattr(
+            self.resolution, "suppressed_client_sites", frozenset()
+        )
         for posix_file, facts in file_facts.items():
             for env_ref in facts.env_refs:
                 self._env_by_key.setdefault(env_ref.key, []).append(env_ref)
@@ -1027,7 +1030,9 @@ class BlastGraph:
 
             for ep in facts.contract_endpoints:
                 rkey = (ep.file, ep.line, ep.symbol)
-                if ep.role == "client" and ep.protocol == "http" and rkey in client_override_keys:
+                if ep.role == "client" and ep.protocol == "http" and (
+                    rkey in client_override_keys or (ep.file, ep.line) in suppressed_sites
+                ):
                     continue
                 if ep.role == "server":
                     continue

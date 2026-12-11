@@ -107,6 +107,10 @@ class ResolutionResult:
     component_props_by_key: dict[str, ComponentPropSpec] = field(default_factory=dict)
     structured_types_by_key: dict[str, StructuredTypeInfo] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    suppressed_client_sites: frozenset[tuple[str, int]] = frozenset()
+    client_rewrite_evidence: dict[tuple[str, int, str, str], dict[str, object]] = field(
+        default_factory=dict
+    )
 
 
 def _resolve_relative_import(from_file: str, module_str: str) -> str | None:
@@ -1653,4 +1657,6 @@ def resolve_references(
         component_props_by_key=component_props_by_key,
         structured_types_by_key=structured_types_by_key,
         warnings=resolution_warnings,
+        suppressed_client_sites=nj_res.suppressed_client_sites,
+        client_rewrite_evidence=nj_res.client_rewrite_evidence,
     )

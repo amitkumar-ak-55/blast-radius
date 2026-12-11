@@ -222,10 +222,28 @@ def run_repo_contract_checks(
                 base_facts = cand_facts
 
     curr_server_eps = mounted_server_endpoints(curr_facts.values(), curr_res.resolved_routes)
+    traced_calls = trace_http_wrapper_calls(
+        curr_facts,
+        lambda sf, mod: _resolve_ts_module_file(sf, mod, curr_facts, []),
+        repo_root=repo_root,
+    )
+    client_override_keys = {
+        (ep.file, ep.line, ep.symbol) for ep in curr_res.extra_client_endpoints
+    }
+    suppressed_sites = set(getattr(curr_res, "suppressed_client_sites", ()))
+    for tc in traced_calls:
+        if tc.receiver == "fetch" and tc.status == "indeterminate":
+            suppressed_sites.add((tc.file, tc.line))
     curr_client_eps: list[ContractEndpoint] = list(curr_res.extra_client_endpoints)
     for facts in curr_facts.values():
         for ep in facts.contract_endpoints:
-            if ep.role == "client":
+            if ep.role == "client" and (
+                ep.protocol != "http"
+                or (
+                    (ep.file, ep.line, ep.symbol) not in client_override_keys
+                    and (ep.file, ep.line) not in suppressed_sites
+                )
+            ):
                 curr_client_eps.append(ep)
 
     base_server_eps: tuple[ContractEndpoint, ...] | None = None
@@ -235,12 +253,6 @@ def run_repo_contract_checks(
         base_res = resolve_references(base_facts, repo_root=base_root)
         base_ownership = build_ownership_index(base_facts, base_root)
         base_server_eps = mounted_server_endpoints(base_facts.values(), base_res.resolved_routes)
-
-    traced_calls = trace_http_wrapper_calls(
-        curr_facts,
-        lambda sf, mod: _resolve_ts_module_file(sf, mod, curr_facts, []),
-        repo_root=repo_root,
-    )
 
     findings: list[ContractFinding] = list(unreadable_findings)
     if discovery_failed:
@@ -255,6 +267,7 @@ def run_repo_contract_checks(
             ownership,
             traced_calls,
             baseline_ownership_index=base_ownership,
+            rewrite_evidence=getattr(curr_res, "client_rewrite_evidence", None),
         )
     )
 
