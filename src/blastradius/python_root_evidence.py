@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import ast
 import importlib
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import ModuleType
 
 from blastradius.config_io import read_contained_config_bytes
+from blastradius.extractors.models import SysPathMutation
 
 try:
     tomllib: ModuleType | None = importlib.import_module("tomllib")
@@ -138,52 +139,94 @@ def _sys_path_mutations(tree: ast.Module) -> Iterator[tuple[str, ast.expr, int, 
             yield ("sys.path.append", call.args[0], call.lineno, None)
 
 
-def _resolve_contained_dir(repo_root: Path, raw_rel: str) -> str | None:
+def _resolve_contained_dir(
+    repo_root: Path,
+    raw_rel: str,
+    dir_cache: dict[str, str | None] | None = None,
+    root_resolved: Path | None = None,
+) -> str | None:
     """Resolve ``raw_rel`` inside ``repo_root`` and return POSIX path or None if escaping."""
-    root_resolved = repo_root.resolve()
+    if dir_cache is not None and raw_rel in dir_cache:
+        return dir_cache[raw_rel]
+    base_root = root_resolved if root_resolved is not None else repo_root.resolve()
     try:
-        resolved = (repo_root / raw_rel).resolve()
+        resolved = (base_root / raw_rel).resolve()
     except OSError:
+        if dir_cache is not None:
+            dir_cache[raw_rel] = None
         return None
-    if not resolved.is_relative_to(root_resolved):
+    if not resolved.is_relative_to(base_root):
+        if dir_cache is not None:
+            dir_cache[raw_rel] = None
         return None
-    return resolved.relative_to(root_resolved).as_posix() or "."
+    result = resolved.relative_to(base_root).as_posix() or "."
+    if dir_cache is not None:
+        dir_cache[raw_rel] = result
+    return result
 
 
-def _discover_sys_path_evidence(
-    posix_file: str, source: str, repo_root: Path
+def extract_sys_path_mutations(tree: ast.Module, posix_file: str) -> list[SysPathMutation]:
+    """Extract top-level ``sys.path.insert`` / ``sys.path.append`` facts from an AST."""
+    out: list[SysPathMutation] = []
+    for kind, expr, line, index in _sys_path_mutations(tree):
+        root = _eval_path_expr(expr, posix_file)
+        if root is None:
+            out.append(SysPathMutation(kind=kind, target_path="", line=line, evaluatable=False))
+            continue
+        insert_idx = (
+            int(index.value)
+            if kind == "sys.path.insert"
+            and isinstance(index, ast.Constant)
+            and isinstance(index.value, int)
+            else None
+        )
+        out.append(
+            SysPathMutation(
+                kind=kind,
+                target_path=str(PurePosixPath(root)),
+                line=line,
+                insert_index=insert_idx,
+                evaluatable=True,
+            )
+        )
+    return out
+
+
+def resolve_sys_path_evidence(
+    posix_file: str,
+    mutations: Sequence[SysPathMutation],
+    repo_root: Path,
+    *,
+    dir_cache: dict[str, str | None] | None = None,
+    root_resolved: Path | None = None,
 ) -> tuple[tuple[RootEvidence, ...], tuple[str, ...], tuple[str, ...]]:
-    """Discover ``sys.path`` mutation evidence for one Python file."""
-    try:
-        tree = ast.parse(source, filename=posix_file)
-    except SyntaxError:
+    """Resolve pre-extracted ``sys.path`` mutations against ``repo_root`` containment."""
+    if not mutations:
         return (), (), ()
-
     scope_dir = str(PurePosixPath(posix_file).parent)
     evidences: list[RootEvidence] = []
     warnings: list[str] = []
     order: list[str] = []
 
-    for kind, expr, line, index in _sys_path_mutations(tree):
-        root = _eval_path_expr(expr, posix_file)
-        if root is None:
+    for mut in mutations:
+        if not mut.evaluatable:
             warnings.append(
-                f"{posix_file}:{line}: cannot statically evaluate {kind} argument; "
+                f"{posix_file}:{mut.line}: cannot statically evaluate {mut.kind} argument; "
                 "ignoring sys.path mutation"
             )
             continue
-        root = str(PurePosixPath(root))
-        root_rel = _resolve_contained_dir(repo_root, root)
+        root_rel = _resolve_contained_dir(
+            repo_root, mut.target_path, dir_cache=dir_cache, root_resolved=root_resolved
+        )
         if root_rel is None:
             warnings.append(
-                f"{posix_file}:{line}: {kind} target {root} escapes repo_root; ignoring"
+                f"{posix_file}:{mut.line}: {mut.kind} target {mut.target_path} "
+                "escapes repo_root; ignoring"
             )
             continue
-        evidence = RootEvidence(root_rel, scope_dir, kind, posix_file, line, 0)
-        if kind == "sys.path.insert":
-            idx = 0
-            if isinstance(index, ast.Constant) and isinstance(index.value, int):
-                idx = max(0, min(index.value, len(order)))
+        evidence = RootEvidence(root_rel, scope_dir, mut.kind, posix_file, mut.line, 0)
+        if mut.kind == "sys.path.insert":
+            idx = 0 if mut.insert_index is None else max(0, min(mut.insert_index, len(order)))
             order.insert(idx, root_rel)
         else:
             order.append(root_rel)
@@ -202,6 +245,19 @@ def _discover_sys_path_evidence(
         key=lambda e: (-e.priority, e.source_file, e.line),
     )
     return tuple(final_evidences), ordered_roots, tuple(warnings)
+
+
+def _discover_sys_path_evidence(
+    posix_file: str, source: str, repo_root: Path
+) -> tuple[tuple[RootEvidence, ...], tuple[str, ...], tuple[str, ...]]:
+    """Discover ``sys.path`` mutation evidence for one Python file."""
+    try:
+        tree = ast.parse(source, filename=posix_file)
+    except SyntaxError:
+        return (), (), ()
+    return resolve_sys_path_evidence(
+        posix_file, extract_sys_path_mutations(tree, posix_file), repo_root
+    )
 
 
 def _parse_pythonpath_py310(text: str) -> object:

@@ -213,13 +213,17 @@ class BlastGraph:
         resolution: ResolutionResult,
         file_facts: dict[str, FileFacts],
         repo_root: Path | None = None,
+        *,
+        ownership_index: OwnershipIndex | None = None,
     ) -> None:
         self._graph: nx.MultiDiGraph = nx.MultiDiGraph()
         self.resolution = resolution
         self._file_facts = file_facts
         self._identity = DeclarationIndex(file_facts)
-        self._ownership_index: OwnershipIndex = build_ownership_index(
-            file_facts, repo_root
+        self._ownership_index: OwnershipIndex = (
+            ownership_index
+            if ownership_index is not None
+            else build_ownership_index(file_facts, repo_root)
         )
         self._reexport_aliases = resolution.reexport_aliases
         self._pydantic_models: dict[str, PydanticModelInfo] = dict(resolution.pydantic_models)
@@ -1414,6 +1418,8 @@ def build_graph(
     resolution: ResolutionResult,
     file_facts: dict[str, FileFacts],
     repo_root: Path | None = None,
+    *,
+    ownership_index: OwnershipIndex | None = None,
 ) -> BlastGraph:
     """Build a BlastGraph from resolution output and file facts."""
-    return BlastGraph(resolution, file_facts, repo_root)
+    return BlastGraph(resolution, file_facts, repo_root, ownership_index=ownership_index)

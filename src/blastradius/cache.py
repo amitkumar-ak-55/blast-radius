@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import atexit
-import base64
 import hashlib
 import json
 import os
@@ -11,55 +10,36 @@ import sys
 import tempfile
 import time
 import uuid
-import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict
 from pathlib import Path
 from threading import Lock
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any
 
-from blastradius.extractors.models import (
-    AttrAccessRef,
-    BlindSpot,
-    FactoryReturn,
-    HttpClientCall,
-    HttpClientDef,
-    JsxPropRef,
-    MockRef,
-    NextRewrite,
-    deserialize_component_prop_spec,
-    deserialize_db_table_def,
-    deserialize_db_table_ref,
-    deserialize_depends_ref,
-    deserialize_mount_helper_call,
-    deserialize_mount_helper_def,
-    deserialize_pydantic_model,
-    deserialize_route_declaration,
-    deserialize_router_init,
-    deserialize_router_mount,
-    deserialize_server_action_def,
-    deserialize_server_action_ref,
-    deserialize_structured_type,
-    deserialize_structured_usage,
+from blastradius.cache_codec import (
+    CACHE_MAGIC,
+    compact_serialize_file_facts,
+    decode_binary_payload,
+    deserialize_compact_file_facts,
+    encode_binary_payload,
+)
+from blastradius.resolved_codec import (
+    RESOLVED_MAGIC,
+    deserialize_resolved_snapshot,
+    serialize_resolved_snapshot,
 )
 from blastradius.graph import AffectedInfo, TestFileInfo
-from blastradius.indexer import (
-    Assignment,
-    CallSite,
-    ContractEndpoint,
-    Definition,
-    EnvKeyRef,
-    FileFacts,
-    ImportInfo,
-    StateAccess,
-    TypeRef,
-)
+from blastradius.indexer import FileFacts
+
+if TYPE_CHECKING:
+    from blastradius.resolver import ResolutionResult
+    from blastradius.service_ownership import OwnershipIndex
 
 _CACHE_DIR_NAME = ".blastradius"
-_CACHE_FILE_NAME = "cache.json"
-_CACHE_VERSION = 11
+_CACHE_FILE_NAME = "cache.bin"
+_RESOLVED_FILE_NAME = "resolved.bin"
+_CACHE_VERSION = 12
 _CALIBRATION_FILE_NAME = "calibration.json"
 _CALIBRATION_VERSION = 1
 _ACTIVE_SESSION_FILE_NAME = "active_session.json"
@@ -103,27 +83,20 @@ def compute_file_hash(filepath: Path) -> str:
 
 
 def load_cache(repo_root: Path) -> dict[str, Any]:
-    """Load cached per-file entries from ``.blastradius/cache.json``."""
+    """Load cached per-file entries from ``.blastradius/cache.bin``."""
     try:
         cache_path = contained_cache_path(repo_root, _CACHE_FILE_NAME)
         if not cache_path.is_file():
             return {}
-        data = json.loads(cache_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return {}
-        if data.get("_version") != _CACHE_VERSION:
-            return {}
-        files = data.get("files")
-        if data.get("encoding") == "zlib-base64":
-            files = json.loads(zlib.decompress(base64.b64decode(data["payload"])))
-        return files if isinstance(files, dict) else {}
-    except (OSError, ValueError, KeyError, TypeError, zlib.error) as exc:
+        data = decode_binary_payload(cache_path.read_bytes(), CACHE_MAGIC, _CACHE_VERSION)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"[blastradius] warning: cannot read cache: {exc}", file=sys.stderr)
         return {}
 
 
-def _atomic_write_text(target: Path, text: str) -> None:
-    """Atomically write text via a same-directory temp file and os.replace."""
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Atomically write raw bytes via a same-directory temp file and os.replace."""
     for directory in target.parents:
         if directory.name == _CACHE_DIR_NAME:
             contained_cache_path(directory.parent, *target.relative_to(directory).parts)
@@ -132,15 +105,13 @@ def _atomic_write_text(target: Path, text: str) -> None:
     retry_delays = (0.02, 0.06, 0.18)
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
+            mode="wb",
             dir=target.parent,
             prefix=f".{target.name}.",
             suffix=".tmp",
             delete=False,
         ) as tmp_file:
-            tmp_file.write(text)
+            tmp_file.write(data)
             tmp_path = Path(tmp_file.name)
         for attempt in range(len(retry_delays) + 1):
             try:
@@ -161,6 +132,11 @@ def _atomic_write_text(target: Path, text: str) -> None:
                     file=sys.stderr,
                 )
         raise
+
+
+def _atomic_write_text(target: Path, text: str) -> None:
+    """Atomically write UTF-8 text via a same-directory temp file and os.replace."""
+    _atomic_write_bytes(target, text.encode("utf-8"))
 
 
 def contained_cache_path(repo_root: Path, *parts: str) -> Path:
@@ -189,25 +165,55 @@ def _ensure_cache_dir(repo_root: Path) -> Path:
 
 
 def save_cache(repo_root: Path, file_entries: dict[str, Any]) -> bool:
-    """Atomically save cached per-file entries to ``.blastradius/cache.json``.
+    """Atomically save cached per-file entries to ``.blastradius/cache.bin``.
 
     Returns True on success, False if the filesystem is read-only or write fails.
     """
     try:
         cache_dir = _ensure_cache_dir(repo_root)
-        packed = json.dumps(file_entries, separators=(",", ":"), sort_keys=True).encode("utf-8")
-        payload = {
-            "_version": _CACHE_VERSION,
-            "encoding": "zlib-base64",
-            "payload": base64.b64encode(zlib.compress(packed, level=1)).decode("ascii"),
-        }
         cache_path = cache_dir / _CACHE_FILE_NAME
-        _atomic_write_text(
-            cache_path, json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n"
-        )
+        payload = encode_binary_payload(CACHE_MAGIC, _CACHE_VERSION, file_entries)
+        _atomic_write_bytes(cache_path, payload)
         return True
     except OSError as exc:
         print(f"[blastradius] warning: cannot write cache: {exc}", file=sys.stderr)
+        return False
+
+
+def load_resolved_snapshot(
+    repo_root: Path, facts_digest: str, config_digest: str
+) -> tuple[ResolutionResult, OwnershipIndex] | None:
+    """Load persisted ``ResolutionResult`` + ``OwnershipIndex`` when digests match."""
+    try:
+        res_path = contained_cache_path(repo_root, _RESOLVED_FILE_NAME)
+        if not res_path.is_file():
+            return None
+        data = decode_binary_payload(res_path.read_bytes(), RESOLVED_MAGIC, _CACHE_VERSION)
+        if not isinstance(data, dict):
+            return None
+        return deserialize_resolved_snapshot(data, facts_digest, config_digest)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        print(f"[blastradius] warning: cannot read resolved cache: {exc}", file=sys.stderr)
+        return None
+
+
+def save_resolved_snapshot(
+    repo_root: Path,
+    facts_digest: str,
+    config_digest: str,
+    resolution: ResolutionResult,
+    ownership: OwnershipIndex,
+) -> bool:
+    """Atomically persist compact ``ResolutionResult`` + ``OwnershipIndex`` to ``resolved.bin``."""
+    try:
+        cache_dir = _ensure_cache_dir(repo_root)
+        payload = serialize_resolved_snapshot(facts_digest, config_digest, resolution, ownership)
+        res_path = cache_dir / _RESOLVED_FILE_NAME
+        encoded = encode_binary_payload(RESOLVED_MAGIC, _CACHE_VERSION, payload)
+        _atomic_write_bytes(res_path, encoded)
+        return True
+    except OSError as exc:
+        print(f"[blastradius] warning: cannot write resolved cache: {exc}", file=sys.stderr)
         return False
 
 
@@ -360,119 +366,31 @@ def get_stale_files(
 
 
 def serialize_file_facts(facts: FileFacts) -> dict[str, Any]:
-    """Serialize a FileFacts instance to a JSON-compatible dict."""
-    return asdict(facts)
+    """Serialize a FileFacts instance to a compact JSON-compatible dict."""
+    return compact_serialize_file_facts(facts)
 
 
 def deserialize_file_facts(data: dict[str, Any]) -> FileFacts:
     """Deserialize a dict back to a FileFacts instance."""
-    return FileFacts(
-        file=str(data["file"]),
-        language=str(data.get("language", "python")),
-        line_count=int(data.get("line_count", 0)),
-        definitions=[Definition(**d) for d in data.get("definitions", [])],
-        imports=[
-            ImportInfo(
-                module=str(i["module"]),
-                names=[
-                    (str(n[0]), None if n[1] is None else str(n[1]))
-                    for n in i["names"]
-                ],
-                file=str(i["file"]),
-                line=int(i["line"]),
-                is_from=bool(i["is_from"]),
-            )
-            for i in data.get("imports", [])
-        ],
-        calls=[CallSite(**c) for c in data.get("calls", [])],
-        type_refs=[TypeRef(**t) for t in data.get("type_refs", [])],
-        assignments=[Assignment(**a) for a in data.get("assignments", [])],
-        env_refs=[EnvKeyRef(**e) for e in data.get("env_refs", [])],
-        state_accesses=[StateAccess(**s) for s in data.get("state_accesses", [])],
-        contract_endpoints=[
-            ContractEndpoint(**c) for c in data.get("contract_endpoints", [])
-        ],
-        string_refs=[
-            (str(s[0]), int(s[1]), str(s[2]))
-            for s in data.get("string_refs", [])
-        ],
-        exported_names=[str(e) for e in data.get("exported_names", [])],
-        default_export=str(data.get("default_export", "")),
-        reexports=[
-            ImportInfo(
-                module=str(i["module"]),
-                names=[
-                    (str(n[0]), None if n[1] is None else str(n[1]))
-                    for n in i["names"]
-                ],
-                file=str(i["file"]),
-                line=int(i["line"]),
-                is_from=bool(i["is_from"]),
-            )
-            for i in data.get("reexports", [])
-        ],
-        parse_status=_parse_status_value(data.get("parse_status")),
-        parse_error=None if data.get("parse_error") is None else str(data.get("parse_error")),
-        depends_refs=[deserialize_depends_ref(d) for d in data.get("depends_refs", [])],
-        router_inits=[deserialize_router_init(r) for r in data.get("router_inits", [])],
-        router_mounts=[deserialize_router_mount(m) for m in data.get("router_mounts", [])],
-        mount_helpers=[deserialize_mount_helper_def(mh) for mh in data.get("mount_helpers", [])],
-        mount_helper_calls=[
-            deserialize_mount_helper_call(mc) for mc in data.get("mount_helper_calls", [])
-        ],
-        route_declarations=[
-            deserialize_route_declaration(rd) for rd in data.get("route_declarations", [])
-        ],
-        factory_returns=[FactoryReturn(**fr) for fr in data.get("factory_returns", [])],
-        pydantic_models=[
-            deserialize_pydantic_model(pm) for pm in data.get("pydantic_models", [])
-        ],
-        attr_accesses=[AttrAccessRef(**a) for a in data.get("attr_accesses", [])],
-        db_table_defs=[
-            deserialize_db_table_def(d) for d in data.get("db_table_defs", [])
-        ],
-        db_table_refs=[
-            deserialize_db_table_ref(d) for d in data.get("db_table_refs", [])
-        ],
-        structured_types=[
-            deserialize_structured_type(st) for st in data.get("structured_types", [])
-        ],
-        structured_usages=[
-            deserialize_structured_usage(su) for su in data.get("structured_usages", [])
-        ],
-        is_client_component=bool(data.get("is_client_component", False)),
-        is_server_module=bool(data.get("is_server_module", False)),
-        has_use_server=bool(data.get("has_use_server", False)),
-        app_router_role=str(data.get("app_router_role", "")),
-        server_action_defs=[
-            deserialize_server_action_def(sd) for sd in data.get("server_action_defs", [])
-        ],
-        server_action_refs=[
-            deserialize_server_action_ref(sr) for sr in data.get("server_action_refs", [])
-        ],
-        jsx_props=[JsxPropRef(**j) for j in data.get("jsx_props", [])],
-        component_props=[
-            deserialize_component_prop_spec(cp) for cp in data.get("component_props", [])
-        ],
-        http_client_defs=[HttpClientDef(**hd) for hd in data.get("http_client_defs", [])],
-        http_client_calls=[HttpClientCall(**hc) for hc in data.get("http_client_calls", [])],
-        mock_refs=[MockRef(**m) for m in data.get("mock_refs", [])],
-        next_rewrites=[NextRewrite(**nr) for nr in data.get("next_rewrites", [])],
-        blind_spots=[BlindSpot(**bs) for bs in data.get("blind_spots", [])],
-        warnings=[str(w) for w in data.get("warnings", [])],
-    )
+    return deserialize_compact_file_facts(data)
 
 
-def _parse_status_value(raw: Any) -> Literal["ok", "parse_error_stale"]:
-    return "parse_error_stale" if raw == "parse_error_stale" else "ok"
-
-
-def build_cache_entry(file_hash: str, facts: FileFacts) -> dict[str, Any]:
+def build_cache_entry(
+    file_hash: str,
+    facts: FileFacts,
+    *,
+    mtime_ns: int | None = None,
+    size: int | None = None,
+) -> dict[str, Any]:
     """Create a cache entry for a single file."""
-    return {
+    entry: dict[str, Any] = {
         "hash": file_hash,
         "facts": serialize_file_facts(facts),
     }
+    if mtime_ns is not None and size is not None:
+        entry["mtime_ns"] = int(mtime_ns)
+        entry["size"] = int(size)
+    return entry
 
 
 def _cleanup_all_sessions() -> None:
@@ -633,9 +551,9 @@ def _overlaps_intent(snap: dict[str, Any], spans: list[tuple[int, int]]) -> bool
     intervals = [(n, n) for n in snap["modified_lines"]]
     intervals.extend(
         (definition["line_start"], definition["line_end"])
-        for definition in snap["facts"]["definitions"]
-        if definition["qualified_name"] in snap["target_symbols"]
-        and definition["kind"] != "module"
+        for definition in snap["facts"].get("definitions", ())
+        if definition.get("qualified_name") in snap["target_symbols"]
+        and definition.get("kind") != "module"
     )
     return any(a <= end and start <= b for a, b in intervals for start, end in spans)
 

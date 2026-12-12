@@ -17,11 +17,13 @@ from blastradius.extractors.nextjs_helpers import (
     load_contained_next_rewrites,
 )
 from blastradius.extractors.nextjs_server_actions import resolve_server_actions
-from blastradius.http_wrapper_trace import trace_http_wrapper_calls
+from blastradius.http_wrapper_trace import TracedHttpCall, trace_http_wrapper_calls
 from blastradius.indexer import ContractEndpoint, FileFacts, module_path_for_file
 from blastradius.service_ownership import (
-    _enclosing_config_dir,
+    _config_rel_dirs,
     _find_app_configs,
+    _infer_proxy_app_roots,
+    _match_enclosing_dir,
 )
 
 if TYPE_CHECKING:
@@ -56,6 +58,7 @@ class NextJsResolution:
     client_rewrite_evidence: dict[tuple[str, int, str, str], dict[str, object]] = field(
         default_factory=dict
     )
+    traced_http_calls: tuple[TracedHttpCall, ...] = ()
 
 
 def resolve_nextjs_react(
@@ -76,9 +79,15 @@ def resolve_nextjs_react(
 
     repo_root_resolved = repo_root.resolve() if repo_root is not None else None
     config_files = _find_app_configs(repo_root_resolved) if repo_root_resolved else []
+    cfg_dirs = _config_rel_dirs(config_files, repo_root_resolved) if repo_root_resolved else []
+    inferred_roots = _infer_proxy_app_roots(file_facts, cfg_dirs)
+    all_cfg_dirs = sorted(
+        set(cfg_dirs) | set(inferred_roots),
+        key=lambda d: (-d.count("/") - 1 if d != "." else 0, d),
+    )
 
     def _frontend_root(posix_file: str) -> str | None:
-        return _enclosing_config_dir(posix_file, config_files, repo_root_resolved)
+        return _match_enclosing_dir(posix_file, all_cfg_dirs)
 
     frontend_root_of_file: dict[str, str] = {}
     for posix_file in file_facts:
@@ -87,7 +96,7 @@ def resolve_nextjs_react(
             if root is not None:
                 frontend_root_of_file[posix_file] = root
 
-    # Rewrites are scoped to the frontend app (next.config.*) that defines them.
+    # Rewrites are scoped to the frontend app (next.config.* / proxy route) that defines them.
     # Never pool rewrites globally across two separate frontend apps.
     rewrites_by_frontend: dict[str, list[NextRewrite]] = {}
     seen_rewrite_files: set[str] = set()
@@ -107,12 +116,12 @@ def resolve_nextjs_react(
             if not cfg.name.startswith("next.config."):
                 continue
             try:
-                rel_cfg = cfg.resolve().relative_to(repo_root_resolved).as_posix()
+                rel_cfg = cfg.relative_to(repo_root_resolved).as_posix()
             except ValueError:
                 continue
             if rel_cfg in seen_rewrite_files:
                 continue
-            frontend_root = _enclosing_config_dir(rel_cfg, config_files, repo_root_resolved)
+            frontend_root = _match_enclosing_dir(rel_cfg, all_cfg_dirs)
             if frontend_root is None:
                 continue
             for rewrite in load_contained_next_rewrites(repo_root_resolved, cfg):
@@ -404,9 +413,12 @@ def resolve_nextjs_react(
                     )
 
     # 4b. Bounded adapter -> transport -> fetch HTTP wrapper tracing
-    for traced in trace_http_wrapper_calls(
-        file_facts, resolve_ts_file, repo_root=repo_root_resolved
-    ):
+    traced_calls = tuple(
+        trace_http_wrapper_calls(
+            file_facts, resolve_ts_file, repo_root=repo_root_resolved
+        )
+    )
+    for traced in traced_calls:
         if traced.receiver == "fetch" and traced.status == "indeterminate":
             suppressed_client_sites.add((traced.file, traced.line))
             continue
@@ -483,4 +495,5 @@ def resolve_nextjs_react(
         component_props_by_file=component_props_by_file,
         suppressed_client_sites=frozenset(suppressed_client_sites),
         client_rewrite_evidence=client_rewrite_evidence,
+        traced_http_calls=traced_calls,
     )

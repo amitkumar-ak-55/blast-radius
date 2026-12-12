@@ -36,6 +36,7 @@ from blastradius.extractors.models import (
     ServerActionRef,
     StructuredTypeInfo,
     StructuredTypeUsage,
+    SysPathMutation,
 )
 
 PYTHON_EXTENSIONS: tuple[str, ...] = (".py",)
@@ -203,6 +204,7 @@ class FileFacts:
     mock_refs: list[MockRef] = field(default_factory=list)
     next_rewrites: list[NextRewrite] = field(default_factory=list)
     blind_spots: list[BlindSpot] = field(default_factory=list)
+    sys_path_mutations: list[SysPathMutation] = field(default_factory=list)
 
 
 def posix_rel(path: Path, root: Path) -> str:
@@ -318,6 +320,14 @@ def _pure_name(rel_posix: str) -> str:
     return rel_posix if idx == -1 else rel_posix[idx + 1 :]
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or Windows directory junction."""
+    if path.is_symlink():
+        return True
+    is_junc = getattr(os.path, "isjunction", None)
+    return bool(is_junc(path)) if is_junc is not None else False
+
+
 def _iter_files_git(
     repo_root: Path, extensions: tuple[str, ...]
 ) -> list[Path] | None:
@@ -361,6 +371,49 @@ def _iter_files_git(
 
     files: list[Path] = []
     seen_files: set[str] = set()
+    dir_cache: dict[str, Path | None] = {"": repo_root}
+
+    def _resolve_parent_dir(parts: list[str]) -> Path | None:
+        if len(parts) <= 1:
+            return repo_root
+        parent_key = "/".join(parts[:-1])
+        if parent_key in dir_cache:
+            return dir_cache[parent_key]
+        cur = repo_root
+        prefix_parts: list[str] = []
+        for seg in parts[:-1]:
+            prefix_parts.append(seg)
+            key = "/".join(prefix_parts)
+            if key in dir_cache:
+                cached = dir_cache[key]
+                if cached is None:
+                    dir_cache[parent_key] = None
+                    return None
+                cur = cached
+                continue
+            cand = cur / seg
+            if _is_link_or_junction(cand):
+                try:
+                    resolved_dir = cand.resolve()
+                except OSError as exc:
+                    print(f"[blastradius] warning: cannot resolve {key}: {exc}", file=sys.stderr)
+                    dir_cache[key] = None
+                    dir_cache[parent_key] = None
+                    return None
+                if not resolved_dir.is_relative_to(repo_root):
+                    print(
+                        f"[blastradius] warning: skipping symlink outside repo_root: {key}",
+                        file=sys.stderr,
+                    )
+                    dir_cache[key] = None
+                    dir_cache[parent_key] = None
+                    return None
+                cur = resolved_dir
+            else:
+                cur = cand
+            dir_cache[key] = cur
+        return cur
+
     for raw_entry in proc.stdout.split(b"\x00"):
         if not raw_entry:
             continue
@@ -375,23 +428,33 @@ def _iter_files_git(
         if not _matches_extensions(rel_posix, extensions):
             continue
         parts = rel_posix.split("/")
+        if any(seg in ("", ".", "..") for seg in parts):
+            continue
         if any(should_skip_dir(seg) for seg in parts[:-1]):
             continue
+        resolved_parent = _resolve_parent_dir(parts)
+        if resolved_parent is None:
+            continue
         fpath = repo_root.joinpath(*parts)
-        try:
-            resolved = fpath.resolve()
-        except OSError as exc:
-            print(f"[blastradius] warning: cannot resolve {rel_posix}: {exc}", file=sys.stderr)
-            continue
-        if not resolved.is_relative_to(repo_root):
-            print(
-                f"[blastradius] warning: skipping symlink outside repo_root: {rel_posix}",
-                file=sys.stderr,
-            )
-            continue
-        if not fpath.is_file():
-            continue
-        real_key = str(resolved)
+        if _is_link_or_junction(fpath):
+            try:
+                resolved = fpath.resolve()
+            except OSError as exc:
+                print(f"[blastradius] warning: cannot resolve {rel_posix}: {exc}", file=sys.stderr)
+                continue
+            if not resolved.is_relative_to(repo_root):
+                print(
+                    f"[blastradius] warning: skipping symlink outside repo_root: {rel_posix}",
+                    file=sys.stderr,
+                )
+                continue
+            if not resolved.is_file():
+                continue
+            real_key = str(resolved)
+        else:
+            if not fpath.is_file():
+                continue
+            real_key = str(resolved_parent / parts[-1])
         if real_key in seen_files:
             continue
         seen_files.add(real_key)
@@ -1397,8 +1460,10 @@ def parse_python_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     from blastradius.extractors.fastapi_pydantic import extract_fastapi_pydantic
     from blastradius.extractors.models import finalize_blind_spots
     from blastradius.extractors.structured_types import extract_structured_types
+    from blastradius.python_root_evidence import extract_sys_path_mutations
 
     mod_prefix = module_path_for_file(posix)
+    extractor.facts.sys_path_mutations = extract_sys_path_mutations(tree, posix)
     fp = extract_fastapi_pydantic(tree, posix, mod_prefix, lines)
     extractor.facts.depends_refs.extend(fp.depends_refs)
     extractor.facts.router_inits.extend(fp.router_inits)

@@ -1164,3 +1164,263 @@ def test_tsx_idiomatic_closed_props_and_external_extends_abstention(tmp_path: Pa
         out = check_jsx_prop_contracts("Card.tsx", o_src, n_src, {"P.tsx": c_src}, imps)
         assert len(out) == 1 and out[0].status == "indeterminate"
 
+
+def test_nextjs_redirects_ignored_and_app_router_catchall_proxy_stripping(
+    tmp_path: Path,
+) -> None:
+    """redirects() stay ignored; App Router [...path]/route.ts links & stays indeterminate."""
+    import contextlib
+    import io
+    import json
+    import subprocess
+
+    from blastradius import cli, snapshot_service as snapshots
+    from blastradius.extractors.nextjs_helpers import load_contained_next_rewrites
+    from blastradius.server import run_verify_edit_impact
+
+    repo = tmp_path / "proxy_repo"
+    cfg_path = _write(
+        repo,
+        "web/next.config.js",
+        (
+            "module.exports = {\n"
+            "  async redirects() {\n"
+            "    return [\n"
+            '      { source: "/legacy/:path*", destination: "/:path*", permanent: true },\n'
+            "    ];\n"
+            "  },\n"
+            "  async rewrites() {\n"
+            "    return [\n"
+            '      { source: "/v1/:path*", destination: "/:path*" },\n'
+            "    ];\n"
+            "  },\n"
+            "};\n"
+        ),
+    )
+    loaded_rw = load_contained_next_rewrites(repo, cfg_path)
+    assert [(rw.source, rw.destination) for rw in loaded_rw] == [
+        ("/v1/:path*", "/:path*")
+    ]
+
+    _write(repo, "pyproject.toml", '[project]\nname = "proxy_app"\n')
+    _write(repo, "web/package.json", '{"name": "web"}\n')
+    proxy_route = _write(
+        repo,
+        "web/src/app/api/[...path]/route.ts",
+        (
+            "export async function GET(\n"
+            "  req: Request, { params }: { params: { path: string[] } }\n"
+            ") {\n"
+            "  const target = process.env.SERVICE_BASE_URL;\n"
+            "  return fetch(`${target}/${params.path.join('/')}`);\n"
+            "}\n"
+            "export async function DELETE(\n"
+            "  req: Request, { params }: { params: { path: string[] } }\n"
+            ") {\n"
+            "  const target = process.env.SERVICE_BASE_URL;\n"
+            "  return fetch(`${target}/${params.path.join('/')}`, { method: 'DELETE' });\n"
+            "}\n"
+        ),
+    )
+    _write(
+        repo,
+        "web/src/components/TokenPanel.tsx",
+        (
+            "export async function manageTokens(tokenId: string) {\n"
+            '  await fetch("/api/access/tokens");\n'
+            "  await fetch(`/api/access/tokens/${tokenId}`, { method: 'DELETE' });\n"
+            "}\n"
+        ),
+    )
+    old_tokens = (
+        "from fastapi import APIRouter\n"
+        "router = APIRouter()\n"
+        '@router.get("/access/tokens")\n'
+        "def list_tokens():\n    return []\n"
+        '@router.delete("/access/tokens/{token_id}")\n'
+        "def revoke_token(token_id: str):\n    return {}\n"
+    )
+    _write(repo, "backend/tokens.py", old_tokens)
+    _write(
+        repo,
+        "backend/main.py",
+        (
+            "from fastapi import FastAPI\n"
+            "from backend.tokens import router\n"
+            "app = FastAPI()\n"
+            "app.include_router(router)\n"
+        ),
+    )
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "ci@example.com"],
+        ["git", "config", "user.name", "CI"],
+        ["git", "add", "."],
+        ["git", "commit", "-m", "baseline"],
+    ):
+        subprocess.run(cmd, cwd=repo, check=True, capture_output=True)
+
+    # Confirm static linking & blast reach without Dockerfile EXPOSE.
+    assert proxy_route.is_file()
+    facts = index_repo(repo)
+    res = resolve_references(facts, repo_root=repo)
+    proxy_rws = [
+        rw for rw in facts["web/src/app/api/[...path]/route.ts"].next_rewrites
+    ]
+    assert any(
+        rw.source == "/api/:path*"
+        and rw.destination == "/:path*"
+        and rw.file == "web/src/app/api/[...path]/route.ts"
+        for rw in proxy_rws
+    )
+    graph = build_graph(res, facts, repo_root=repo)
+    blast = compute_blast_radius("backend/tokens.py", [4], graph, repo_root=repo)
+    assert any(a["file"] == "web/src/components/TokenPanel.tsx" for a in blast.get("affected", []))
+
+    # Break both routes and check full, compact, and CLI.
+    _write(
+        repo,
+        "backend/tokens.py",
+        old_tokens.replace('"/access/tokens"', '"/access/tokens_v2"').replace(
+            '"/access/tokens/{token_id}"', '"/access/tokens_v2/{token_id}"'
+        ),
+    )
+    snapshots._graph_cache.clear()
+    snapshots._disk_entries_cache.clear()
+    snapshots._stat_cache.clear()
+    full_v = run_verify_edit_impact(
+        filepath="backend/tokens.py", modified_lines=[3, 5], run_typecheck=False,
+        repo_path=str(repo), output_profile="full",
+    )
+    compact_v = run_verify_edit_impact(
+        filepath="backend/tokens.py", modified_lines=[3, 5], run_typecheck=False,
+        repo_path=str(repo), output_profile="compact",
+    )
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = cli.main(["check", "--repo", str(repo), "--json"])
+    cli_v = json.loads(buf.getvalue())
+    assert rc == 1
+    for payload in (full_v["contract_checks"], compact_v["contract_checks"], cli_v):
+        assert payload["overall_status"] == "confirmed_break"
+        panel_breaks = [
+            f
+            for f in payload["findings"]
+            if f["file"] == "web/src/components/TokenPanel.tsx"
+            and f["status"] == "confirmed_break"
+        ]
+        assert {f["line"] for f in panel_breaks} == {2, 3}
+        assert all(
+            f["evidence"]["rewrite"]["config_file"] == "web/src/app/api/[...path]/route.ts"
+            for f in panel_breaks
+        )
+
+    # Repair consumer paths -> confirmed breaks clear.
+    _write(
+        repo,
+        "web/src/components/TokenPanel.tsx",
+        (
+            "export async function manageTokens(tokenId: string) {\n"
+            '  await fetch("/api/access/tokens_v2");\n'
+            "  await fetch(`/api/access/tokens_v2/${tokenId}`, { method: 'DELETE' });\n"
+            "}\n"
+        ),
+    )
+    snapshots._graph_cache.clear()
+    snapshots._disk_entries_cache.clear()
+    snapshots._stat_cache.clear()
+    buf_ok = io.StringIO()
+    with contextlib.redirect_stdout(buf_ok):
+        rc_ok = cli.main(["check", "--repo", str(repo), "--json"])
+    cli_ok = json.loads(buf_ok.getvalue())
+    assert rc_ok == 0, cli_ok
+    assert cli_ok["overall_status"] == "compatible", cli_ok
+
+    # Competing backend services without Dockerfile EXPOSE keep ambiguous path indeterminate.
+    alt_repo = tmp_path / "ambig_proxy_repo"
+    _write(alt_repo, "pyproject.toml", '[project]\nname = "ambig"\n')
+    _write(alt_repo, "web/package.json", '{"name": "web"}\n')
+    _write(
+        alt_repo,
+        "web/src/app/api/[...path]/route.ts",
+        (
+            "export async function GET(\n"
+            "  req: Request, { params }: { params: { path: string[] } }\n"
+            ") {\n"
+            "  const target = process.env.SERVICE_BASE_URL;\n"
+            "  return fetch(`${target}/${params.path.join('/')}`);\n"
+            "}\n"
+        ),
+    )
+    _write(
+        alt_repo,
+        "web/src/panel.ts",
+        'export function getTokens() { return fetch("/api/access/tokens"); }\n',
+    )
+    old_svc_a = (
+        "from fastapi import FastAPI\napp = FastAPI()\n"
+        '@app.get("/access/tokens")\ndef get_a():\n    return []\n'
+    )
+    old_svc_b = (
+        "from fastapi import FastAPI\napp = FastAPI()\n"
+        '@app.get("/access/tokens")\ndef get_b():\n    return []\n'
+    )
+    _write(alt_repo, "svc_a/app.py", old_svc_a)
+    _write(alt_repo, "svc_b/app.py", old_svc_b)
+    from blastradius.verify_checks import run_repo_contract_checks
+
+    # Rename svc_a's route while svc_b still exposes /access/tokens: zero false confirmed breaks.
+    _write(
+        alt_repo,
+        "svc_a/app.py",
+        old_svc_a.replace('"/access/tokens"', '"/access/tokens_moved"'),
+    )
+    ambig = run_repo_contract_checks(
+        alt_repo, persist_cache=False, baseline_sources={"svc_a/app.py": old_svc_a}
+    )
+    assert ambig["overall_status"] != "confirmed_break"
+    assert ambig["overall_status"] == "indeterminate"
+
+
+def test_nextjs_proxy_rejects_intervening_dynamic_segments() -> None:
+    """Intervening dynamic segments before path.join('/') must abstain rather than strip."""
+    from blastradius.ts_parser import parse_ts_source
+
+    rel = "web/src/app/api/[...path]/route.ts"
+
+    def _extract(body: str) -> list[tuple[str, str]]:
+        src = (
+            "export async function GET(\n"
+            "  req: Request, { params }: { params: { path: string[]; tenant: string } }\n"
+            ") {\n"
+            "  const BACKEND = process.env.SERVICE_BASE_URL || '';\n"
+            "  const tenant = params.tenant;\n"
+            f"  {body}\n"
+            "}\n"
+        )
+        facts = parse_ts_source(rel, src, src.splitlines())
+        return [(rw.source, rw.destination) for rw in facts.next_rewrites]
+
+    # Intervening dynamic expressions or dynamic path segments must abstain (0 strip rules).
+    assert _extract("return fetch(`${BACKEND}/${tenant}/${params.path.join('/')}`);") == []
+    assert (
+        _extract("return fetch(`http://localhost:8080/${tenant}/${params.path.join('/')}`);")
+        == []
+    )
+    assert _extract("return fetch(`/prefix/${tenant}/${params.path.join('/')}`);") == []
+    assert (
+        _extract('return fetch("http://localhost:8080/" + tenant + "/" + params.path.join("/"));')
+        == []
+    )
+
+    # Valid leading dynamic origin or static origin before join('/') emits rewrite rules.
+    assert _extract("return fetch(`${BACKEND}/${params.path.join('/')}`);") == [
+        ("/api/:path*", "/:path*")
+    ]
+    assert _extract("return fetch(`${BACKEND}/v1/${params.path.join('/')}`);") == [
+        ("/api/:path*", "/v1/:path*")
+    ]
+    assert _extract('return fetch("http://localhost:8080/" + params.path.join("/"));') == [
+        ("/api/:path*", "/:path*")
+    ]
+

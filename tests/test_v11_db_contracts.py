@@ -511,17 +511,21 @@ def test_cache_round_trip_and_version(tmp_path: Path) -> None:
     _fresh(repo)
     graph, _, _ = ensure_graph_state(repo)
 
-    cache_raw = json.loads((repo / ".blastradius" / "cache.json").read_text(encoding="utf-8"))
     from blastradius.cache import load_cache
+    from blastradius.cache_codec import CACHE_MAGIC, decode_binary_payload
 
-    cache_raw["files"] = load_cache(repo)
-    assert cache_raw["_version"] == _CACHE_VERSION == 11
-    assert len(cache_raw["files"]) >= 2
+    raw_bytes = (repo / ".blastradius" / "cache.bin").read_bytes()
+    cache_raw = decode_binary_payload(raw_bytes, CACHE_MAGIC, _CACHE_VERSION)
+    assert cache_raw is not None
+    assert _CACHE_VERSION == 12
+    assert len(load_cache(repo)) >= 2
 
     # serialize_file_facts / deserialize_file_facts symmetry on a DB-carrying file.
     facts = graph._file_facts["app/models.py"]
     payload = serialize_file_facts(facts)
-    assert "db_table_defs" in payload and "db_table_refs" in payload
+    assert "db_table_defs" in payload
+    queries_payload = serialize_file_facts(graph._file_facts["app/queries.py"])
+    assert "db_table_refs" in queries_payload
     roundtrip = deserialize_file_facts(payload)
     assert roundtrip.file == facts.file
     assert len(roundtrip.db_table_defs) == len(facts.db_table_defs)
@@ -529,14 +533,14 @@ def test_cache_round_trip_and_version(tmp_path: Path) -> None:
     assert roundtrip.db_table_refs == facts.db_table_refs
 
     # Deterministic: a second index of the same repo yields byte-identical cache.
-    cached_text = (repo / ".blastradius" / "cache.json").read_text(encoding="utf-8")
+    cached_bytes = (repo / ".blastradius" / "cache.bin").read_bytes()
     _fresh(repo)
     ensure_graph_state(repo)
-    cached_text_again = (repo / ".blastradius" / "cache.json").read_text(encoding="utf-8")
-    assert cached_text == cached_text_again
+    cached_bytes_again = (repo / ".blastradius" / "cache.bin").read_bytes()
+    assert cached_bytes == cached_bytes_again
 
     # Stored file keys use POSIX forward slashes on every OS.
-    assert all("\\" not in key for key in cache_raw["files"])
+    assert all("\\" not in key for key in cache_raw)
 
 
 # ---------------------------------------------------------------------------

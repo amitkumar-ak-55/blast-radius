@@ -110,6 +110,49 @@ def _collect_import_aliases(
     return aliases
 
 
+def _collect_git_status_targets(git_bin: str, repo_root: Path) -> tuple[bool, set[str]]:
+    """Return ``(ok, dirty_or_untracked_paths)`` ignoring ``.blastradius/``."""
+    found: set[str] = set()
+    try:
+        proc = subprocess.run(
+            [git_bin, "--no-optional-locks", "-C", str(repo_root), "status", "--porcelain", "-z"],
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            return False, set()
+        entries = iter(proc.stdout.decode("utf-8").split("\0"))
+        for entry in entries:
+            if not entry:
+                continue
+            path_str = entry[3:]
+            if path_str != ".blastradius" and not path_str.startswith(".blastradius/"):
+                found.add(path_str)
+            if "R" in entry[:2] or "C" in entry[:2]:
+                extra = next(entries)
+                if extra and extra != ".blastradius" and not extra.startswith(".blastradius/"):
+                    found.add(extra)
+        return True, found
+    except (OSError, subprocess.SubprocessError, UnicodeError, StopIteration):
+        return False, set()
+
+
+def _git_commit_exists(git_bin: str, repo_root: Path, rev: str = "HEAD") -> bool:
+    """Return True only when ``rev`` resolves to a real commit object in ``repo_root``."""
+    try:
+        proc = subprocess.run(
+            [git_bin, "--no-optional-locks", "-C", str(repo_root),
+             "rev-parse", "--verify", f"{rev}^{{commit}}"],
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def run_repo_contract_checks(
     repo_root: Path,
     *,
@@ -134,15 +177,31 @@ def run_repo_contract_checks(
 
     from blastradius.snapshot_service import ensure_graph_state
 
+    targets = set(changed_files or ())
+    pre_git_checked = False
+    pre_git_discovery_failed = False
+    if baseline_dir is None and baseline_sources is None and not targets:
+        git_bin = shutil.which("git")
+        if git_bin is not None:
+            pre_git_checked = True
+            status_ok, status_targets = _collect_git_status_targets(git_bin, repo_root)
+            if status_ok:
+                targets.update(status_targets)
+                head_ok = _git_commit_exists(git_bin, repo_root)
+                if not targets and head_ok:
+                    return summarize_contract_findings([], unknown_scope_count=0)
+                pre_git_discovery_failed = not head_ok
+            else:
+                pre_git_discovery_failed = True
+
     graph, _, stale = ensure_graph_state(repo_root, persist_cache=persist_cache)
     curr_facts = graph._file_facts
     curr_res = graph.resolution
-    ownership = build_ownership_index(curr_facts, repo_root)
+    ownership = graph._ownership_index
 
     base_sources: dict[str, str] = {}
     base_facts: dict[str, FileFacts] | None = None
     base_root = repo_root
-    targets = set(changed_files or ())
     unknown_scope = len(stale)
     unreadable_findings: list[ContractFinding] = []
     discovery_failed = baseline_dir is not None and not baseline_dir.is_dir()
@@ -186,25 +245,19 @@ def run_repo_contract_checks(
             base_facts[rel] = _parse_text_facts(rel, txt)
     elif baseline_dir is None:
         git_bin = shutil.which("git")
-        discovery_failed = not targets and git_bin is None
-        if not targets and git_bin is not None:
-            try:
-                proc = subprocess.run(
-                    [git_bin, "--no-optional-locks", "-C", str(repo_root),
-                     "status", "--porcelain", "-z"],
-                    capture_output=True, check=False, timeout=10,
-                )
-                discovery_failed = proc.returncode != 0
-                if not discovery_failed:
-                    entries = iter(proc.stdout.decode("utf-8").split("\0"))
-                    for entry in entries:
-                        if entry:
-                            targets.add(entry[3:])
-                            if "R" in entry[:2] or "C" in entry[:2]:
-                                targets.add(next(entries))
-            except (OSError, subprocess.SubprocessError, UnicodeError, StopIteration):
-                discovery_failed = True
-        if not discovery_failed and not targets:
+        if pre_git_checked:
+            discovery_failed = pre_git_discovery_failed and not targets
+        else:
+            discovery_failed = not targets and git_bin is None
+            if not targets and git_bin is not None:
+                status_ok, status_targets = _collect_git_status_targets(git_bin, repo_root)
+                if status_ok:
+                    targets.update(status_targets)
+                    if not targets:
+                        discovery_failed = not _git_commit_exists(git_bin, repo_root)
+                else:
+                    discovery_failed = True
+        if not discovery_failed and not pre_git_discovery_failed and not targets:
             base_facts = curr_facts
         if targets:
             cand_facts = dict(curr_facts)
@@ -220,13 +273,18 @@ def run_repo_contract_checks(
                     found_any = True
             if found_any:
                 base_facts = cand_facts
+        if pre_git_discovery_failed and base_facts is None:
+            discovery_failed = True
 
     curr_server_eps = mounted_server_endpoints(curr_facts.values(), curr_res.resolved_routes)
-    traced_calls = trace_http_wrapper_calls(
-        curr_facts,
-        lambda sf, mod: _resolve_ts_module_file(sf, mod, curr_facts, []),
-        repo_root=repo_root,
-    )
+    if getattr(curr_res, "has_traced_http_calls", False):
+        traced_calls = list(curr_res.traced_http_calls)
+    else:
+        traced_calls = trace_http_wrapper_calls(
+            curr_facts,
+            lambda sf, mod: _resolve_ts_module_file(sf, mod, curr_facts, []),
+            repo_root=repo_root,
+        )
     client_override_keys = {
         (ep.file, ep.line, ep.symbol) for ep in curr_res.extra_client_endpoints
     }
@@ -249,7 +307,11 @@ def run_repo_contract_checks(
     base_server_eps: tuple[ContractEndpoint, ...] | None = None
     base_ownership = None
     base_res = None
-    if base_facts is not None:
+    if base_facts is curr_facts:
+        base_res = curr_res
+        base_ownership = ownership
+        base_server_eps = curr_server_eps
+    elif base_facts is not None:
         base_res = resolve_references(base_facts, repo_root=base_root)
         base_ownership = build_ownership_index(base_facts, base_root)
         base_server_eps = mounted_server_endpoints(base_facts.values(), base_res.resolved_routes)
@@ -280,32 +342,86 @@ def run_repo_contract_checks(
                     )
                 )
 
-    py_consumers: dict[str, str] = {}
-    ts_consumers: dict[str, str] = {}
-    ts_all_sources: dict[str, str] = {}
-    for rel in sorted(curr_facts):
-        p = repo_root / rel
-        if not p.is_file():
-            continue
-        try:
-            txt = p.read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeDecodeError):
-            unknown_scope += 1
-            continue
-        if rel.endswith(".py"):
-            py_consumers[rel] = txt
-        elif rel.endswith((".ts", ".tsx", ".jsx", ".js")):
-            ts_all_sources[rel] = txt
-            if rel.endswith((".tsx", ".jsx")):
-                ts_consumers[rel] = txt
-
     deleted_files = set(base_sources) - set(curr_facts)
     aliases_by_file = _collect_import_aliases(curr_facts, curr_res, deleted_files)
     if base_facts is not None and base_res is not None:
-        base_aliases = _collect_import_aliases(base_facts, base_res, deleted_files)
-        for cf, mp in base_aliases.items():
-            for loc, tgt_pair in mp.items():
-                aliases_by_file.setdefault(cf, {}).setdefault(loc, tgt_pair)
+        base_aliases = (
+            aliases_by_file
+            if base_res is curr_res
+            else _collect_import_aliases(base_facts, base_res, deleted_files)
+        )
+        if base_aliases is not aliases_by_file:
+            for cf, mp in base_aliases.items():
+                for loc, tgt_pair in mp.items():
+                    aliases_by_file.setdefault(cf, {}).setdefault(loc, tgt_pair)
+
+    py_consumers: dict[str, str] = {}
+    ts_consumers: dict[str, str] = {}
+    ts_all_sources: dict[str, str] = {}
+    base_ts_targets = {f for f in base_sources if f.endswith((".ts", ".tsx", ".d.ts"))}
+    extra_jsx_producers: set[str] = set()
+    if base_sources:
+        changed_py = {r for r in base_sources if r.endswith(".py")}
+        changed_jsx = {r for r in base_sources if r.endswith((".tsx", ".jsx"))}
+        if base_ts_targets:
+            for prod, cfacts in curr_facts.items():
+                if not prod.endswith((".tsx", ".jsx")) or prod in changed_jsx:
+                    continue
+                if any(
+                    (tgt := _resolve_ts_module_file(prod, imp.module, curr_facts, [])) is not None
+                    and tgt in base_ts_targets
+                    for imp in cfacts.imports
+                ):
+                    extra_jsx_producers.add(prod)
+        all_jsx_producers = changed_jsx | extra_jsx_producers
+
+        needed_py: set[str] = set(changed_py)
+        needed_ts_consumers: set[str] = set(all_jsx_producers)
+        for cfile, mp in aliases_by_file.items():
+            if cfile not in curr_facts:
+                continue
+            if cfile.endswith(".py") and any(tgt in changed_py for _, (tgt, _) in mp.items()):
+                needed_py.add(cfile)
+            elif cfile.endswith((".tsx", ".jsx")) and any(
+                tgt in all_jsx_producers for _, (tgt, _) in mp.items()
+            ):
+                needed_ts_consumers.add(cfile)
+
+        needed_ts_types: set[str] = set(all_jsx_producers) | {
+            f for f in base_ts_targets if f in curr_facts
+        }
+        frontier = list(needed_ts_types)
+        for _ in range(2):
+            nxt: list[str] = []
+            for tf in frontier:
+                for facts_map in (curr_facts, base_facts):
+                    if facts_map is None:
+                        continue
+                    tfacts = facts_map.get(tf)
+                    if tfacts is None:
+                        continue
+                    for imp in tfacts.imports:
+                        tgt = _resolve_ts_module_file(tf, imp.module, curr_facts, [])
+                        if tgt is not None and tgt in curr_facts and tgt not in needed_ts_types:
+                            needed_ts_types.add(tgt)
+                            nxt.append(tgt)
+            frontier = nxt
+
+        for rel in sorted(needed_py | needed_ts_consumers | needed_ts_types):
+            p = repo_root / rel
+            if not p.is_file():
+                continue
+            try:
+                txt = p.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                unknown_scope += 1
+                continue
+            if rel in needed_py:
+                py_consumers[rel] = txt
+            if rel in needed_ts_types or rel in needed_ts_consumers:
+                ts_all_sources[rel] = txt
+            if rel in needed_ts_consumers:
+                ts_consumers[rel] = txt
 
     old_type_sources = {**ts_all_sources, **base_sources}
     checked_jsx: set[str] = set()
@@ -334,29 +450,19 @@ def run_repo_contract_checks(
                     )
                 )
 
-    base_ts_targets = {f for f in base_sources if f.endswith((".ts", ".tsx", ".d.ts"))}
-    if base_ts_targets:
-        for prod in sorted(ts_consumers):
-            if prod in checked_jsx:
-                continue
-            cfacts = curr_facts.get(prod)
-            if cfacts is None:
-                continue
-            if any(
-                (tgt := _resolve_ts_module_file(prod, imp.module, curr_facts, [])) is not None
-                and tgt in base_ts_targets
-                for imp in cfacts.imports
-            ):
-                findings.extend(
-                    check_jsx_prop_contracts(
-                        prod,
-                        ts_consumers[prod],
-                        ts_consumers[prod],
-                        ts_consumers,
-                        aliases_by_file,
-                        old_type_sources=old_type_sources,
-                        new_type_sources=ts_all_sources,
-                    )
-                )
+    for prod in sorted(extra_jsx_producers):
+        if prod in checked_jsx or prod not in ts_consumers:
+            continue
+        findings.extend(
+            check_jsx_prop_contracts(
+                prod,
+                ts_consumers[prod],
+                ts_consumers[prod],
+                ts_consumers,
+                aliases_by_file,
+                old_type_sources=old_type_sources,
+                new_type_sources=ts_all_sources,
+            )
+        )
 
     return summarize_contract_findings(findings, unknown_scope_count=unknown_scope)
