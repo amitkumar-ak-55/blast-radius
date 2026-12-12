@@ -85,7 +85,7 @@ def _normalize_numstat_path(raw_path: str) -> str:
     return norm if norm != "." else ""
 
 
-def _run_git(repo_root: Path, args: list[str], *, timeout: float = 5.0) -> str | None:
+def _run_git(repo_root: Path, args: list[str], *, timeout: float = 30.0) -> str | None:
     """Run a read-only git subcommand cleanly without shell or throwing on failure."""
     if shutil.which("git") is None:
         return None
@@ -100,6 +100,13 @@ def _run_git(repo_root: Path, args: list[str], *, timeout: float = 5.0) -> str |
             timeout=timeout,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        print(
+            f"[blastradius] warning: git {args[0] if args else ''} timed out after "
+            f"{timeout:.0f}s; co-change hints omitted",
+            file=sys.stderr,
+        )
+        return None
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:

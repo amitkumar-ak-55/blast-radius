@@ -154,6 +154,8 @@ def _has_unsafe_binding(tree: ast.Module, local_name: str) -> str | None:
     imp_count = 0
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
+                return "star_import"
             imp_count += sum(
                 1 for a in node.names if (a.asname or a.name.split(".")[0]) == local_name
             )
@@ -166,19 +168,17 @@ def _has_unsafe_binding(tree: ast.Module, local_name: str) -> str | None:
             ):
                 return "shadowed_by_parameter"
         elif isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == local_name for t in node.targets
+            local_name in _target_names(t) for t in node.targets
         ):
             return "rebound_name"
         elif (
             isinstance(node, ast.AugAssign)
-            and isinstance(node.target, ast.Name)
-            and node.target.id == local_name
+            and local_name in _target_names(node.target)
         ):
             return "rebound_name"
         elif (
             isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and node.target.id == local_name
+            and local_name in _target_names(node.target)
             and node.value is not None
         ):
             return "rebound_name"
@@ -437,8 +437,6 @@ def check_http_contract_diffs(
         seen_calls.add(key)
         froot = ownership_index.frontend_root_of_file.get(ep.file)
         evid = corroborated_service_for_request(froot, ep.path, ownership_index)
-        if evid is None and froot is not None:
-            evid = ownership_index.frontend_service_hint.get(froot)
         fcall = FrontendCall(ep.path, key[2], froot, evid)
         ccands = (
             curr_by_path.get(key[3], [])
@@ -453,8 +451,6 @@ def check_http_contract_diffs(
         )
         base_froot = base_own.frontend_root_of_file.get(ep.file)
         base_evid = corroborated_service_for_request(base_froot, ep.path, base_own)
-        if base_evid is None and base_froot is not None:
-            base_evid = base_own.frontend_service_hint.get(base_froot)
         base_fcall = FrontendCall(ep.path, key[2], base_froot, base_evid)
         base_dec = match_http_service_ownership(base_fcall, tuple(bcands), base_own)
         ev: dict[str, Any] = {"method": key[2], "path": ep.path}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import ast
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -76,7 +77,15 @@ class TestOutcomeSummary:
 
 
 def _clean_diff_path(raw: str, prefix: str) -> str:
-    cleaned = raw.split("\t", 1)[0].strip().strip('"')
+    cleaned = raw.split("\t", 1)[0].strip()
+    if cleaned.startswith('"') and cleaned.endswith('"'):
+        try:
+            decoded = ast.literal_eval(cleaned)
+            if re.search(r"\\[0-7]{3}", cleaned):
+                decoded = decoded.encode("latin-1").decode("utf-8")
+            cleaned = decoded
+        except (SyntaxError, ValueError, UnicodeError):
+            return ""
     if cleaned.startswith(prefix):
         cleaned = cleaned[len(prefix) :]
     return cleaned
@@ -105,9 +114,24 @@ def parse_unified_diff(
 
     pending_minus: str | None = None
     current_file: str | None = None
+    old_remaining = 0
+    new_remaining = 0
 
     normalized = diff_text.replace("\r\n", "\n").replace("\r", "\n")
     for raw_line in normalized.splitlines():
+        if raw_line.startswith("diff --git "):
+            old_remaining = 0
+            new_remaining = 0
+            continue
+        if old_remaining or new_remaining:
+            if raw_line.startswith("+"):
+                new_remaining -= 1
+            elif raw_line.startswith("-"):
+                old_remaining -= 1
+            elif raw_line.startswith(" "):
+                old_remaining -= 1
+                new_remaining -= 1
+            continue
         minus_m = _DIFF_MINUS_RE.match(raw_line)
         if minus_m:
             raw_minus = minus_m.group("path").strip()
@@ -149,6 +173,8 @@ def parse_unified_diff(
             start = max(1, int(hunk_m.group("start")))
             count_str = hunk_m.group("count")
             count = 1 if count_str is None else int(count_str)
+            old_remaining = length
+            new_remaining = count
             bucket = lines_by_file.setdefault(current_file, set())
             if count == 0:
                 bucket.add(start)
@@ -174,8 +200,10 @@ def collect_git_diff(repo_root: Path) -> tuple[str, list[str]]:
         return "", ["git executable not found; provide diff_text explicitly"]
 
     for args in (
-        [git_bin, "-C", str(repo_root), "diff", "--unified=0", "HEAD"],
-        [git_bin, "-C", str(repo_root), "diff", "--unified=0"],
+        [git_bin, "-c", "core.quotepath=false", "-C", str(repo_root),
+         "diff", "--relative", "--unified=0", "HEAD", "--", "."],
+        [git_bin, "-c", "core.quotepath=false", "-C", str(repo_root),
+         "diff", "--relative", "--unified=0", "--", "."],
     ):
         try:
             proc = subprocess.run(
@@ -184,7 +212,7 @@ def collect_git_diff(repo_root: Path) -> tuple[str, list[str]]:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=10,
+                timeout=60,
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:

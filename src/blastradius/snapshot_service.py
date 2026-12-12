@@ -1,9 +1,11 @@
 """Shared repository snapshots for verification and graph queries."""
 import hashlib
+import os
 import sys
 import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from blastradius.cache import (
@@ -21,12 +23,14 @@ from blastradius.cache import (
 from blastradius.config_io import read_contained_config_bytes
 from blastradius.graph import BlastGraph, build_graph
 from blastradius.indexer import MAX_FILE_BYTES, SKIP_DIRS, FileFacts, index_repo, iter_source_files
-from blastradius.indexer import parse_file, posix_rel
+from blastradius.indexer import _is_link_or_junction, parse_file, posix_rel
 from blastradius.resolver import iter_ts_config_files, resolve_references
 from blastradius.service_ownership import _find_app_configs
 
 # In-memory cache keyed by resolved repo_root string.
 # Value: (graph, file facts, source hashes, tsconfig/jsconfig hashes).
+_GRAPH_CACHE_MAX_REPOS = 4
+_CACHE_LOCK = RLock()
 _graph_cache: dict[
     str, tuple[BlastGraph, dict[str, FileFacts], dict[str, str], dict[str, str]]
 ] = {}
@@ -34,6 +38,31 @@ _stat_cache: dict[str, tuple[int, dict[str, tuple[int, int, str]]]] = {}
 _stale_files_cache: dict[str, list[dict[str, str]]] = {}
 _disk_entries_cache: dict[str, dict[str, Any]] = {}
 _RACY_STAT_WINDOW_NS = 1_000_000_000
+
+
+def _remember_repo_state(
+    root_key: str,
+    state: tuple[BlastGraph, dict[str, FileFacts], dict[str, str], dict[str, str]],
+) -> None:
+    """Store one repo snapshot and evict the least-recently-added repo past the cap."""
+    with _CACHE_LOCK:
+        _graph_cache.pop(root_key, None)
+        _graph_cache[root_key] = state
+        while len(_graph_cache) > _GRAPH_CACHE_MAX_REPOS:
+            oldest = next(iter(_graph_cache))
+            _graph_cache.pop(oldest, None)
+            _stat_cache.pop(oldest, None)
+            _stale_files_cache.pop(oldest, None)
+            _disk_entries_cache.pop(oldest, None)
+
+
+def cached_graph_state(
+    repo_root: Path,
+) -> tuple[BlastGraph, dict[str, FileFacts], dict[str, str], dict[str, str]] | None:
+    """Return the in-memory snapshot for repo_root, if this process has one."""
+    with _CACHE_LOCK:
+        return _graph_cache.get(str(repo_root.resolve()))
+
 
 
 def _hash_indexable_file(fpath: Path) -> str:
@@ -49,8 +78,9 @@ def _collect_current_file_states(
     *,
     prior_stats: dict[str, tuple[int, int, str]] | None = None,
     racy_cutoff_ns: int = 0,
+    bytes_out: dict[str, bytes] | None = None,
 ) -> tuple[dict[str, str], dict[str, Path], dict[str, tuple[int, int, str]]]:
-    """Collect hashes/paths, reusing cached SHA-256 when ``(mtime_ns, size)`` is unchanged."""
+    """Collect exact content hashes and paths for every indexable source file."""
     hashes: dict[str, str] = {}
     paths: dict[str, Path] = {}
     stats: dict[str, tuple[int, int, str]] = {}
@@ -62,16 +92,11 @@ def _collect_current_file_states(
             size = int(st.st_size)
             if size > MAX_FILE_BYTES:
                 file_hash = f"oversized:{size}"
-            elif (
-                prior_stats is not None
-                and (cached := prior_stats.get(rel)) is not None
-                and cached[0] == mtime_ns
-                and cached[1] == size
-                and mtime_ns < racy_cutoff_ns
-            ):
-                file_hash = cached[2]
             else:
-                file_hash = compute_file_hash(fpath)
+                raw = fpath.read_bytes()
+                file_hash = hashlib.sha256(raw).hexdigest()
+                if bytes_out is not None:
+                    bytes_out[rel] = raw
             hashes[rel] = file_hash
             paths[rel] = fpath
             stats[rel] = (mtime_ns, size, file_hash)
@@ -130,9 +155,12 @@ def _collect_config_hashes(repo_root: Path) -> dict[str, str]:
     # pyproject.toml drives pytest pythonpath (Python execution roots).
     _hash_file(repo_root / "pyproject.toml")
     # Dockerfile launch roots corroborate service ownership.
-    _hash_file(repo_root / "Dockerfile")
-    for sub in sorted(p for p in repo_root.iterdir() if p.is_dir() and p.name not in SKIP_DIRS):
-        _hash_file(sub / "Dockerfile")
+    for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS
+                             and not _is_link_or_junction(Path(dirpath) / d))
+        for filename in sorted(filenames):
+            if filename == "Dockerfile" or filename.startswith("Dockerfile."):
+                _hash_file(Path(dirpath) / filename)
 
     # vite.config.* / next.config.* at repo root (also catches root configs directly).
     for pattern in ("vite.config.", "next.config."):
@@ -191,23 +219,28 @@ def ensure_graph_state(
     now_ns = time.time_ns()
     current_config_hashes = _collect_config_hashes(repo_root)
     config_digest = _digest_pairs(current_config_hashes.items())
+    raw_sources: dict[str, bytes] = {}
 
     if root_key in _graph_cache:
-        mem_graph, mem_facts, mem_hashes, mem_config_hashes = _graph_cache[root_key]
-        mem_check_ns, mem_stats = _stat_cache.get(root_key, (0, {}))
+        with _CACHE_LOCK:
+            mem_graph, mem_facts, mem_hashes, mem_config_hashes = _graph_cache[root_key]
+            mem_check_ns, mem_stats = _stat_cache.get(root_key, (0, {}))
         current_hashes, path_map, cur_stats = _collect_current_file_states(
             repo_root,
             prior_stats=mem_stats,
             racy_cutoff_ns=mem_check_ns - _RACY_STAT_WINDOW_NS,
+            bytes_out=raw_sources,
         )
         changed, deleted = get_stale_files(mem_hashes, current_hashes)
         config_changed = mem_config_hashes != current_config_hashes
         if not changed and not deleted and not config_changed:
-            _stat_cache[root_key] = (now_ns, cur_stats)
+            with _CACHE_LOCK:
+                _stat_cache[root_key] = (now_ns, cur_stats)
+                stale = list(_stale_files_cache.get(root_key, []))
             return (
                 mem_graph,
                 _collect_warnings(mem_facts) + list(mem_graph.warnings),
-                list(_stale_files_cache.get(root_key, [])),
+                stale,
             )
         if not changed and not deleted:
             # Config-only change: facts are unchanged, so only re-resolve and rebuild.
@@ -217,18 +250,19 @@ def ensure_graph_state(
             save_resolved_snapshot(
                 repo_root, facts_digest, config_digest, resolution, graph._ownership_index
             )
-            _graph_cache[root_key] = (
-                graph,
-                mem_facts,
-                dict(mem_hashes),
-                current_config_hashes,
+            _remember_repo_state(
+                root_key,
+                (graph, mem_facts, dict(mem_hashes), current_config_hashes),
             )
-            _stat_cache[root_key] = (now_ns, cur_stats)
+            with _CACHE_LOCK:
+                _stat_cache[root_key] = (now_ns, cur_stats)
+                stale = list(_stale_files_cache.get(root_key, []))
             warnings = _collect_warnings(mem_facts) + list(graph.warnings)
-            return graph, warnings, list(_stale_files_cache.get(root_key, []))
+            return graph, warnings, stale
         base_facts = dict(mem_facts)
         prior_hashes = dict(mem_hashes)
-        disk_entries = _disk_entries_cache.get(root_key, {})
+        with _CACHE_LOCK:
+            disk_entries = _disk_entries_cache.get(root_key, {})
     else:
         disk_entries = load_cache(repo_root)
         cache_path = contained_cache_path(repo_root, _CACHE_FILE_NAME)
@@ -248,6 +282,7 @@ def ensure_graph_state(
             repo_root,
             prior_stats=disk_stats,
             racy_cutoff_ns=cache_mtime_ns - _RACY_STAT_WINDOW_NS,
+            bytes_out=raw_sources,
         )
         prior_hashes = {
             p: entry["hash"]
@@ -313,7 +348,7 @@ def ensure_graph_state(
             fpath = path_map.get(posix_path)
             if fpath is None:
                 continue
-            facts = parse_file(fpath, repo_root)
+            facts = parse_file(fpath, repo_root, raw_bytes=raw_sources.get(posix_path))
             if facts.parse_status == "parse_error_stale":
                 prior_facts, prior_hash = _prior_valid_facts(
                     posix_path, base_facts, disk_entries, prior_hashes
@@ -356,15 +391,14 @@ def ensure_graph_state(
                 repo_root, facts_digest, config_digest, resolution, graph._ownership_index
             )
     warnings = _collect_warnings(file_facts) + lkg_warnings + list(graph.warnings)
-    _graph_cache[root_key] = (
-        graph,
-        file_facts,
-        effective_hashes,
-        current_config_hashes,
+    _remember_repo_state(
+        root_key,
+        (graph, file_facts, effective_hashes, current_config_hashes),
     )
-    _stat_cache[root_key] = (now_ns, cur_stats)
-    _stale_files_cache[root_key] = list(stale_files)
-    _disk_entries_cache[root_key] = new_cache_entries
+    with _CACHE_LOCK:
+        _stat_cache[root_key] = (now_ns, cur_stats)
+        _stale_files_cache[root_key] = list(stale_files)
+        _disk_entries_cache[root_key] = new_cache_entries
     return graph, warnings, stale_files
 
 

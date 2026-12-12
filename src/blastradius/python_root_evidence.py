@@ -265,15 +265,28 @@ def _parse_pythonpath_py310(text: str) -> object:
     import ast as _ast
 
     in_section = False
+    pending: list[str] = []
     for raw in text.splitlines():
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
+        if pending:
+            pending.append(line)
+            rhs = "\n".join(pending)
+            if rhs.count("[") > rhs.count("]"):
+                continue
+            try:
+                return _ast.literal_eval(rhs)
+            except (SyntaxError, ValueError):
+                return None
         if line.startswith("["):
             in_section = line == "[tool.pytest.ini_options]"
             continue
         if in_section and line.startswith("pythonpath") and "=" in line:
             rhs = line.split("=", 1)[1].strip()
+            if rhs.count("[") > rhs.count("]"):
+                pending = [rhs]
+                continue
             try:
                 return _ast.literal_eval(rhs)
             except (SyntaxError, ValueError):

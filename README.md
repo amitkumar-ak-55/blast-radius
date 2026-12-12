@@ -231,7 +231,8 @@ When the target is a git repository and `git` is installed, BlastRadius prefers 
 
 - Blank lines and `#` comments
 - Directory rules ending in `/`
-- Relative path globs containing `/` (`fnmatchcase`)
+- Root-anchored rules beginning with `/`
+- Relative path globs containing `/` (single `*` stays within one path segment)
 - Filename or path-segment globs without `/` (`fnmatchcase`)
 - Negated patterns prefixed with `!`
 

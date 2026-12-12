@@ -800,11 +800,11 @@ class BlastGraph:
             display_fn = _display_name_in_file(
                 self.display_name(node), file_path, kind
             )
-            mdepth = max(1, min_depth.get(node, rec.depth))
+            mdepth = min_depth.get(node, rec.depth)
             sites = [
                 site
                 for site in merge_call_sites(site_records.get(node, []))
-                if site.depth == mdepth
+                if site.depth == rec.depth and site.confidence == rec.confidence
             ]
             result.append(
                 AffectedInfo(

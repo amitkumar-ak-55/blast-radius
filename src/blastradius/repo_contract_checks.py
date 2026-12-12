@@ -19,7 +19,7 @@ def _load_git_head_source(repo_root: Path, rel_file: str) -> str | None:
         return None
     try:
         proc = subprocess.run(
-            [git_bin, "-C", str(repo_root), "show", f"HEAD:{rel_file}"],
+            [git_bin, "-C", str(repo_root), "show", f"HEAD:{_git_show_path(repo_root, rel_file)}"],
             capture_output=True,
             check=False,
             timeout=10,
@@ -42,6 +42,19 @@ def _parse_text_facts(rel_file: str, text: str) -> FileFacts:
 
         return parse_ts_source(rel_file, norm, lines)
     return parse_python_source(rel_file, norm, lines)
+
+
+def _git_show_path(repo_root: Path, rel_file: str) -> str:
+    """Map a selected subdirectory's relative path to the git tree root."""
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--show-prefix"],
+        capture_output=True, check=False, timeout=10,
+    )
+    prefix = (
+        proc.stdout.decode("utf-8", errors="replace").rstrip("\r\n")
+        if proc.returncode == 0 else ""
+    )
+    return prefix + rel_file
 
 
 def _collect_import_aliases(
@@ -110,27 +123,72 @@ def _collect_import_aliases(
     return aliases
 
 
+def _baseline_needs_ownership(
+    base_facts: dict[str, Any], targets: set[str]
+) -> bool:
+    """Return True when pre-edit target facts can change service boundaries."""
+    config_names = {
+        "pyproject.toml",
+        "package.json",
+        "Dockerfile",
+    }
+    config_prefixes = (
+        "next.config.",
+        "vite.config.",
+        "tsconfig.",
+        "jsconfig.",
+    )
+    for rel in targets:
+        name = rel.rsplit("/", 1)[-1]
+        if name in config_names or name.startswith(config_prefixes):
+            return True
+        facts = base_facts.get(rel)
+        if facts is None:
+            continue
+        if (
+            facts.route_declarations
+            or facts.router_inits
+            or facts.router_mounts
+            or facts.mount_helpers
+            or facts.mount_helper_calls
+            or facts.next_rewrites
+        ):
+            return True
+        if any(
+            ep.protocol == "http" and ep.role == "server"
+            for ep in facts.contract_endpoints
+        ):
+            return True
+    return False
+
+
 def _collect_git_status_targets(git_bin: str, repo_root: Path) -> tuple[bool, set[str]]:
     """Return ``(ok, dirty_or_untracked_paths)`` ignoring ``.blastradius/``."""
     found: set[str] = set()
     try:
         proc = subprocess.run(
-            [git_bin, "--no-optional-locks", "-C", str(repo_root), "status", "--porcelain", "-z"],
+            [git_bin, "-c", "core.quotepath=false", "--no-optional-locks", "-C", str(repo_root),
+             "status", "--porcelain", "-z", "--untracked-files=all", "--", "."],
             capture_output=True,
             check=False,
             timeout=10,
         )
         if proc.returncode != 0:
             return False, set()
+        prefix = _git_show_path(repo_root, "")
         entries = iter(proc.stdout.decode("utf-8").split("\0"))
         for entry in entries:
             if not entry:
                 continue
             path_str = entry[3:]
+            if prefix and path_str.startswith(prefix):
+                path_str = path_str[len(prefix):]
             if path_str != ".blastradius" and not path_str.startswith(".blastradius/"):
                 found.add(path_str)
             if "R" in entry[:2] or "C" in entry[:2]:
                 extra = next(entries)
+                if prefix and extra.startswith(prefix):
+                    extra = extra[len(prefix):]
                 if extra and extra != ".blastradius" and not extra.startswith(".blastradius/"):
                     found.add(extra)
         return True, found
@@ -270,6 +328,11 @@ def run_repo_contract_checks(
                     found_any = True
                 elif (snap := load_pre_edit_snapshot(repo_root, rel)) is not None:
                     cand_facts[rel] = snap["facts"]
+                    if isinstance(snap.get("source"), str):
+                        base_sources[rel] = snap["source"]
+                    found_any = True
+                elif _git_commit_exists(git_bin, repo_root) if git_bin is not None else False:
+                    cand_facts.pop(rel, None)
                     found_any = True
             if found_any:
                 base_facts = cand_facts
@@ -307,13 +370,29 @@ def run_repo_contract_checks(
     base_server_eps: tuple[ContractEndpoint, ...] | None = None
     base_ownership = None
     base_res = None
+    scoped_baseline = (
+        set(targets)
+        if targets and baseline_dir is None and baseline_sources is None
+        else None
+    )
     if base_facts is curr_facts:
         base_res = curr_res
         base_ownership = ownership
         base_server_eps = curr_server_eps
     elif base_facts is not None:
-        base_res = resolve_references(base_facts, repo_root=base_root)
-        base_ownership = build_ownership_index(base_facts, base_root)
+        base_res = resolve_references(
+            base_facts,
+            repo_root=base_root,
+            restrict_call_sources=scoped_baseline,
+        )
+        if scoped_baseline is not None and not _baseline_needs_ownership(
+            base_facts, scoped_baseline
+        ):
+            # Ordinary source edits leave every service boundary unchanged, so the
+            # current ownership index is also the pre-edit index.
+            base_ownership = ownership
+        else:
+            base_ownership = build_ownership_index(base_facts, base_root)
         base_server_eps = mounted_server_endpoints(base_facts.values(), base_res.resolved_routes)
 
     findings: list[ContractFinding] = list(unreadable_findings)
@@ -344,16 +423,6 @@ def run_repo_contract_checks(
 
     deleted_files = set(base_sources) - set(curr_facts)
     aliases_by_file = _collect_import_aliases(curr_facts, curr_res, deleted_files)
-    if base_facts is not None and base_res is not None:
-        base_aliases = (
-            aliases_by_file
-            if base_res is curr_res
-            else _collect_import_aliases(base_facts, base_res, deleted_files)
-        )
-        if base_aliases is not aliases_by_file:
-            for cf, mp in base_aliases.items():
-                for loc, tgt_pair in mp.items():
-                    aliases_by_file.setdefault(cf, {}).setdefault(loc, tgt_pair)
 
     py_consumers: dict[str, str] = {}
     ts_consumers: dict[str, str] = {}

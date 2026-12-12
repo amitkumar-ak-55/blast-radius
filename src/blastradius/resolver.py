@@ -761,9 +761,11 @@ def _build_reverse_importers(
     file_facts: dict[str, FileFacts],
     module_index: dict[str, str],
     ts_configs: list[tuple[str, str, dict[str, list[str]]]],
+    contexts: dict[str, PythonExecutionContext] | None = None,
 ) -> dict[str, set[str]]:
     """Map each file to the files that import or re-export from it."""
     dependents: dict[str, set[str]] = {f: set() for f in file_facts}
+    contexts = contexts or {}
     for posix_file, facts in sorted(file_facts.items()):
         targets: set[str] = set()
         if facts.language == "typescript":
@@ -777,7 +779,13 @@ def _build_reverse_importers(
             for imp in facts.imports:
                 if imp.is_from:
                     resolved_module = _resolve_relative_import(posix_file, imp.module)
-                    target = module_index.get(resolved_module) if resolved_module else None
+                    context = contexts.get(posix_file)
+                    target = (
+                        _resolve_module_in_context(context, resolved_module, file_facts,
+                                                   module_index)
+                        if resolved_module and context is not None
+                        else module_index.get(resolved_module) if resolved_module else None
+                    )
                     if target is not None:
                         targets.add(target)
                     continue
@@ -785,7 +793,12 @@ def _build_reverse_importers(
                     target_mod = (
                         mod_name if mod_name in module_index else mod_name.split(".")[0]
                     )
-                    target = module_index.get(target_mod)
+                    context = contexts.get(posix_file)
+                    target = (
+                        _resolve_module_in_context(context, target_mod, file_facts,
+                                                   module_index)
+                        if context is not None else module_index.get(target_mod)
+                    )
                     if target is not None:
                         targets.add(target)
         for target in targets:
@@ -800,6 +813,7 @@ def _build_import_map(
     qualified_index: dict[str, list[tuple[str, str]]],
     repo_root: Path | None = None,
     contexts: dict[str, PythonExecutionContext] | None = None,
+    ts_configs: list[tuple[str, str, dict[str, list[str]]]] | None = None,
 ) -> tuple[dict[str, dict[str, tuple[str, str]]], dict[str, str], list[str]]:
     """Resolve Python and TS/JS imports & re-exports with a deterministic work queue.
 
@@ -808,10 +822,11 @@ def _build_import_map(
     import_map: dict[str, dict[str, tuple[str, str]]] = {f: {} for f in file_facts}
     reexport_aliases: dict[str, str] = {}
     has_src_pkg = "src/__init__.py" in file_facts
-    ts_configs = _load_ts_path_config(repo_root)
+    if ts_configs is None:
+        ts_configs = _load_ts_path_config(repo_root)
     ts_exports = _init_ts_exports(file_facts)
-    dependents = _build_reverse_importers(file_facts, module_index, ts_configs)
     contexts = contexts or {}
+    dependents = _build_reverse_importers(file_facts, module_index, ts_configs, contexts)
 
     queue: deque[str] = deque(sorted(file_facts))
     queued: set[str] = set(queue)
@@ -1136,8 +1151,16 @@ def _lookup_string_ref_targets(
 def resolve_references(
     file_facts: dict[str, FileFacts],
     repo_root: Path | None = None,
+    *,
+    restrict_call_sources: set[str] | None = None,
 ) -> ResolutionResult:
-    """Resolve imports, calls, type annotations, and inheritance across a repo."""
+    """Resolve imports, calls, type annotations, and inheritance across a repo.
+
+    ``restrict_call_sources`` keeps full import/route/contract resolution but only
+    emits call, inheritance, and string-reference edges from the given files. It
+    is used for pre-edit baselines on small diffs, where every other file's
+    ordinary edges are already known from the current resolution.
+    """
     edges: list[ResolvedEdge] = []
     module_index, qualified_index, bare_index = _build_indexes(file_facts)
     qualified_suffix_index = _build_qualified_suffix_index(qualified_index)
@@ -1147,16 +1170,17 @@ def resolve_references(
             group = f"{_language_family(file, file_facts)}:{name}"
             candidate_targets.setdefault(group, []).append((qname, file))
     contexts = build_contexts(repo_root, file_facts) if repo_root is not None else {}
+    ts_configs = _load_ts_path_config(repo_root)
     import_map, reexport_aliases, resolution_warnings = _build_import_map(
         file_facts,
         module_index,
         qualified_index,
         repo_root=repo_root,
         contexts=contexts,
+        ts_configs=ts_configs,
     )
     for ctx in contexts.values():
         resolution_warnings.extend(ctx.warnings)
-    ts_configs = _load_ts_path_config(repo_root)
 
     # Pre-compute class metadata for inheritance and method lookup.
     class_bases: dict[str, list[str]] = {}
@@ -1313,6 +1337,8 @@ def resolve_references(
                     )
 
         # 2. Inheritance edges & decorator dependency edges
+        if restrict_call_sources is not None and posix_file not in restrict_call_sources:
+            continue
         for defn in facts.definitions:
             if defn.kind in ("class", "interface"):
                 for base in defn.base_classes:

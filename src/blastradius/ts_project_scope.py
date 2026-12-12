@@ -93,7 +93,9 @@ def _resolve_ref_path(config_dir: str, ref: object, repo_root: Path) -> str | No
     return resolved
 
 
-def _extend_chain(config_rel: str, configs: dict[str, dict]) -> tuple[list[str], bool]:
+def _extend_chain(
+    config_rel: str, configs: dict[str, dict], repo_root: Path
+) -> tuple[list[str], bool]:
     """Walk ``extends`` from base to extending config; flag unresolved bases."""
     chain: list[str] = []
     cur: str | None = config_rel
@@ -108,7 +110,7 @@ def _extend_chain(config_rel: str, configs: dict[str, dict]) -> tuple[list[str],
         if not isinstance(extends, str):
             unresolved = True
             break
-        nxt = _resolve_ref_path(_config_dir(cur), extends, Path("."))
+        nxt = _resolve_ref_path(_config_dir(cur), extends, repo_root)
         if nxt is None or nxt not in configs:
             unresolved = True
             break
@@ -212,7 +214,7 @@ def _config_matches_file(
     repo_root: Path,
 ) -> bool:
     """True when ``config_rel`` (or an ``extends`` ancestor) owns ``target_file``."""
-    chain, unresolved = _extend_chain(config_rel, configs)
+    chain, unresolved = _extend_chain(config_rel, configs, repo_root)
     if unresolved or any(configs.get(cfg, {}).get("__malformed__") for cfg in chain):
         return False
     visited: set[str] = set()
@@ -225,7 +227,7 @@ def _config_matches_file(
     return False
 
 
-def _detect_reference_cycles(configs: dict[str, dict]) -> list[str]:
+def _detect_reference_cycles(configs: dict[str, dict], repo_root: Path) -> list[str]:
     """Detect directory-based ``references`` cycles and emit explicit warnings."""
     warnings: list[str] = []
     WHITE, GRAY, BLACK = 0, 1, 2
@@ -237,7 +239,7 @@ def _detect_reference_cycles(configs: dict[str, dict]) -> list[str]:
             if not isinstance(ref, dict):
                 continue
             base = _resolve_ref_path(
-                _config_dir(node), str(ref.get("path", "")), Path(".")
+                _config_dir(node), str(ref.get("path", "")), repo_root
             )
             if base is None:
                 continue
@@ -277,7 +279,7 @@ def resolve_ts_projects_for_files(
     """
     repo_root = repo_root.resolve()
     configs = _load_configs(repo_root)
-    cycle_warnings = _detect_reference_cycles(configs)
+    cycle_warnings = _detect_reference_cycles(configs, repo_root)
 
     matched_leaves: set[str] = set()
     per_file: dict[str, list[str]] = {}

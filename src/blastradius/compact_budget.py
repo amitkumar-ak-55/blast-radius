@@ -47,13 +47,39 @@ def fit_compact_budget(
         counts[key] = len(out.pop(key))
         summary["omitted_by_category"] = counts
         summary.pop(key)
-    for key in sorted(sites, reverse=True):
-        if estimate_tokens(out) <= limit:
-            return out
-        removed = sites.pop(key)
-        out["omitted_direct_sites"] = out.get("omitted_direct_sites", 0) + sum(
-            s["conf"] != "name-match-only" for s in removed
-        )
+    if estimate_tokens(out) <= limit:
+        return out
+    removed_counts = {
+        key: sum(s["conf"] != "name-match-only" for s in rows)
+        for key, rows in sites.items()
+    }
+    ordered = sorted(sites, reverse=True)
+    suffix = [0] * (len(ordered) + 1)
+    for index in range(len(ordered) - 1, -1, -1):
+        suffix[index] = suffix[index + 1] + removed_counts[ordered[index]]
+    base_omitted = out.get("omitted_direct_sites", 0)
+
+    def _candidate(kept: int) -> dict[str, Any]:
+        probe = dict(out)
+        probe["sites_by_file"] = {key: sites[key] for key in ordered[:kept]}
+        probe["omitted_direct_sites"] = base_omitted + suffix[kept]
+        return probe
+
+    # A monotonic prefix of the sorted site rows fits: binary search the cut
+    # instead of re-serializing the whole payload once per removed file.
+    low, high = 0, len(ordered)
+    best = -1
+    while low <= high:
+        mid = (low + high) // 2
+        if estimate_tokens(_candidate(mid)) <= limit:
+            best = mid
+            low = mid + 1
+        else:
+            high = mid - 1
+    if best >= 0:
+        for key in ordered[best:]:
+            sites.pop(key)
+        out["omitted_direct_sites"] = base_omitted + suffix[best]
     if not sites:
         out.pop("col_encoding", None)
     if estimate_tokens(out) > limit:

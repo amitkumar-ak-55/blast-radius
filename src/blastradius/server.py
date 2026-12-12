@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import inspect
 import json
 import logging
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypeVar, cast
 from urllib.parse import unquote, urlparse
 
 try:
@@ -51,6 +54,7 @@ from blastradius.cache import (
 from blastradius.coverage_map import merge_runtime_coverage_tests
 from blastradius.git_cochange import get_cochange_suggestions
 from blastradius.graph import BlastGraph
+from blastradius.indexer import read_source_file
 from blastradius.response_budget import enforce_response_budget
 from blastradius.risk import (
     assess_change_risk_result,
@@ -67,7 +71,14 @@ from blastradius.compact_format import (
     project_verify_compact,
 )
 
+_anyio_to_thread: Any
+try:
+    from anyio import to_thread as _anyio_to_thread
+except ImportError:  # pragma: no cover — stdlib fallback below
+    _anyio_to_thread = None
+
 logger = logging.getLogger("blastradius")
+_T = TypeVar("_T")
 VALID_PROFILES: tuple[str, ...] = ("full", "core")
 VALID_OUTPUT_PROFILES: tuple[str, ...] = ("full", "compact")
 _READ_ONLY_TOOL = (
@@ -94,8 +105,6 @@ _CALIBRATION_WRITE_TOOL = (
     if ToolAnnotations is not None
     else None
 )
-
-
 
 
 def _configure_logging() -> None:
@@ -158,10 +167,16 @@ def resolve_repo_root(
         raise ValueError(f"repo_path is not a directory: {repo_path}")
 
     if mcp_roots:
-        for root in mcp_roots:
-            resolved = root.resolve()
-            if resolved.is_dir():
-                return resolved
+        valid = sorted({root.resolve() for root in mcp_roots if root.resolve().is_dir()},
+                       key=lambda p: str(p))
+        if hint_filepath and Path(hint_filepath).is_absolute():
+            matching = [p for p in valid if Path(hint_filepath).resolve().is_relative_to(p)]
+            if matching:
+                return max(matching, key=lambda p: len(p.parts))
+        if len(valid) == 1:
+            return valid[0]
+        if len(valid) > 1:
+            raise ValueError("Multiple MCP roots available; pass repo_path")
 
     env_root = os.environ.get("BLASTRADIUS_REPO_ROOT")
     if env_root:
@@ -207,7 +222,7 @@ async def _extract_mcp_roots(ctx: Any | None) -> list[Path]:
             return []
         result = await session.list_roots()
     except Exception as exc:
-        logger.debug("MCP session list_roots unavailable: %s", exc)
+        logger.warning("MCP session list_roots unavailable; using configured root: %s", exc)
         return []
 
     paths: list[Path] = []
@@ -247,7 +262,7 @@ def run_get_symbol_callers(
         result = get_symbol_callers_result(
             symbol_name, graph, scope=norm_scope, cap=cap, repo_root=repo_root
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "ambiguous": False,
             "callers": [],
@@ -278,12 +293,12 @@ def run_get_blast_radius(
     view: str = "summary",
 ) -> dict[str, Any]:
     """Synchronous implementation of consolidated ``get_blast_radius``."""
-    if view not in ("summary", "evidence", "patch"):
-        return {"error": "view must be summary, evidence, or patch", "truncated": False}
     compact_view = cast(Literal["summary", "evidence", "patch"], view)
     repo_root_resolved: Path | None = None
     prediction_objs: list[Any] | None = None
     try:
+        if view not in ("summary", "evidence", "patch"):
+            raise ValueError("view must be summary, evidence, or patch")
         repo_root = resolve_repo_root(
             repo_path, mcp_roots=mcp_roots, hint_filepath=filepath
         )
@@ -292,7 +307,12 @@ def run_get_blast_radius(
         parsed_lines = parse_modified_lines(modified_lines)
         graph, warnings, stale_files = ensure_graph_state(repo_root)
         validate_risk_target(rel_filepath, parsed_lines, graph)
-        _, mem_facts, mem_hashes, _ = _graph_cache[str(repo_root.resolve())]
+        cached = snapshot_service.cached_graph_state(repo_root)
+        mem_facts = cached[1] if cached is not None else {}
+        mem_hashes = cached[2] if cached is not None else {}
+        prediction = _compute_blast_radius_full(
+            rel_filepath, parsed_lines, graph, repo_root, change_type, mutation_kind
+        )
         result = compute_blast_radius(
             rel_filepath,
             parsed_lines,
@@ -303,8 +323,14 @@ def run_get_blast_radius(
             mutation_kind=mutation_kind,
             max_tokens=max_tokens,
             file_facts=mem_facts,
+            full_result=prediction,
         )
-        breaking = _compute_blast_radius_full(rel_filepath, parsed_lines, graph, repo_root)
+        is_breaking_default = (change_type, mutation_kind) == ("signature", "breaking_change")
+        breaking = (
+            prediction
+            if is_breaking_default
+            else _compute_blast_radius_full(rel_filepath, parsed_lines, graph, repo_root)
+        )
         risk_res = score_prediction(breaking, graph, cap, repo_root, calibrated)
         static_affected_files = {
             str(entry.get("file", ""))
@@ -330,11 +356,6 @@ def run_get_blast_radius(
         if any(item["file"] == rel_filepath for item in stale_files):
             warnings.append("pre-edit baseline unavailable for an unparseable target")
         else:
-            prediction = breaking
-            if (change_type, mutation_kind) != ("signature", "breaking_change"):
-                prediction = _compute_blast_radius_full(
-                    rel_filepath, parsed_lines, graph, repo_root, change_type, mutation_kind
-                )
             _, symbols, _, sites, static_tests = prediction
             prediction_objs = list(sites)
             tests = result["test_files"]
@@ -351,11 +372,16 @@ def run_get_blast_radius(
                     )
                 ]
             high_fan_in = graph.high_fan_in_files()
-            if not record_pre_edit_snapshot(
+            target_hash = mem_hashes.get(rel_filepath)
+            target_facts = mem_facts.get(rel_filepath)
+            if target_hash is None or target_facts is None:
+                warnings.append("pre-edit baseline unavailable for an unindexed target")
+            elif not record_pre_edit_snapshot(
                 repo_root,
                 rel_filepath,
-                mem_hashes[rel_filepath],
-                mem_facts[rel_filepath],
+                target_hash,
+                target_facts,
+                source=read_source_file(repo_root / rel_filepath, repo_root)[1],
                 modified_lines=parsed_lines,
                 change_type=change_type,
                 mutation_kind=mutation_kind,
@@ -368,7 +394,7 @@ def run_get_blast_radius(
                 high_fan_in_files=high_fan_in,
             ):
                 warnings.append("could not persist pre-edit baseline")
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         error_payload: dict[str, Any] = {
             "affected": [],
             "blind_spots": [],
@@ -447,7 +473,7 @@ def run_get_symbol_context(
             cap=cap,
             repo_root=repo_root,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "ambiguous": False,
             "callers": [],
@@ -478,7 +504,7 @@ def run_get_type_definition(
             raise ValueError("symbol must not be empty")
         graph, warnings = ensure_graph(repo_root)
         result = get_type_definition_result(symbol, graph, cap=cap)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "definitions": [],
             "error": str(exc),
@@ -501,7 +527,7 @@ def run_trace_error(
         repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
         graph, graph_warnings = ensure_graph(repo_root)
         result = trace_error_result(traceback_text, graph, repo_root=repo_root, cap=cap)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "callers": [],
             "error": str(exc),
@@ -539,7 +565,7 @@ def run_get_architecture_view(
             cap=cap,
             layer_rules=layer_rules,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "error": str(exc),
             "items": [],
@@ -577,7 +603,7 @@ def run_assess_change_risk(
             repo_root=repo_root,
             calibrated=calibrated,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "affected": [],
             "calibrated": False,
@@ -633,7 +659,7 @@ def run_verify_edit_impact(
             cap=cap,
         )
         result["stale_files"] = stale_files
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "actual_changed_files": [],
             "actual_failed_files": [],
@@ -682,7 +708,7 @@ def run_get_calibration_status(
     try:
         repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
         result = get_calibration_status_result(repo_root)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "active": False,
             "calibrated_weights": {},
@@ -717,7 +743,7 @@ def run_get_hidden_contracts(
             repo_root=repo_root,
             cap=cap,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "contracts": [],
             "error": str(exc),
@@ -740,6 +766,31 @@ def _supports_structured_output_kwarg(server_obj: MCPServer) -> bool:
 
 def _compact_json(payload: dict[str, Any]) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _has_running_loop() -> bool:
+    """Return True when this thread is driving an asyncio event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+async def _offload(
+    fn: Callable[..., _T], /, **kwargs: Any
+) -> _T:
+    """Run a synchronous tool body off the MCP event loop.
+
+    When no loop is running (a caller driving the coroutine by hand), the body
+    runs inline so synchronous test harnesses keep working exactly as before.
+    """
+    if not _has_running_loop():
+        return fn(**kwargs)
+    bound = functools.partial(fn, **kwargs)
+    if _anyio_to_thread is not None:
+        return cast(_T, await _anyio_to_thread.run_sync(bound))
+    return cast(_T, await asyncio.to_thread(bound))
 
 
 def _resolve_profile_env() -> tuple[Literal["full", "core"], Literal["full", "compact"]]:
@@ -783,7 +834,8 @@ def create_mcp_server(
             """Impact and safety. Compact view: summary, evidence, patch."""
             roots = await _extract_mcp_roots(ctx) if repo_path is None else []
             return _compact_json(
-                run_get_blast_radius(
+                await _offload(
+                    run_get_blast_radius,
                     filepath=filepath,
                     modified_lines=modified_lines,
                     change_type=change_type,
@@ -814,7 +866,8 @@ def create_mcp_server(
             """Verify diff containment, AST change type, typecheck diagnostics, and test impact."""
             roots = await _extract_mcp_roots(ctx) if repo_path is None else []
             return _compact_json(
-                run_verify_edit_impact(
+                await _offload(
+                    run_verify_edit_impact,
                     filepath=filepath,
                     modified_lines=modified_lines,
                     diff_text=diff_text,
@@ -842,7 +895,8 @@ def create_mcp_server(
                 """Symbol signature, props, body, and callers."""
                 roots = await _extract_mcp_roots(ctx) if repo_path is None else []
                 return _compact_json(
-                    run_get_symbol_context(
+                    await _offload(
+                        run_get_symbol_context,
                         symbol=symbol,
                         scope=scope,
                         include_body=include_body,
@@ -861,8 +915,11 @@ def create_mcp_server(
                 """Explore stack frames, callers, and tests."""
                 roots = await _extract_mcp_roots(ctx) if repo_path is None else []
                 return _compact_json(
-                    run_trace_error(
-                        traceback_text=traceback_text, repo_path=repo_path, mcp_roots=roots
+                    await _offload(
+                        run_trace_error,
+                        traceback_text=traceback_text,
+                        repo_path=repo_path,
+                        mcp_roots=roots,
                     )
                 )
 
@@ -877,7 +934,8 @@ def create_mcp_server(
                 """Explore architecture or calibration."""
                 roots = await _extract_mcp_roots(ctx) if repo_path is None else []
                 return _compact_json(
-                    run_get_architecture_view(
+                    await _offload(
+                        run_get_architecture_view,
                         view=view,
                         scope=scope,
                         repo_path=repo_path,
@@ -902,7 +960,8 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Impact and safety. Compact view: summary, evidence, patch."""
         roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-        return run_get_blast_radius(
+        return await _offload(
+            run_get_blast_radius,
             filepath=filepath,
             modified_lines=modified_lines,
             change_type=change_type,
@@ -931,7 +990,8 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Verify diff containment, AST change type, typecheck diagnostics, and test impact."""
         roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-        return run_verify_edit_impact(
+        return await _offload(
+            run_verify_edit_impact,
             filepath=filepath,
             modified_lines=modified_lines,
             diff_text=diff_text,
@@ -957,7 +1017,8 @@ def create_mcp_server(
         ) -> dict[str, Any]:
             """Symbol signature, props, body, and callers."""
             roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-            return run_get_symbol_context(
+            return await _offload(
+                run_get_symbol_context,
                 symbol=symbol,
                 scope=scope,
                 include_body=include_body,
@@ -974,7 +1035,8 @@ def create_mcp_server(
         ) -> dict[str, Any]:
             """Explore stack frames, callers, and tests."""
             roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-            return run_trace_error(
+            return await _offload(
+                run_trace_error,
                 traceback_text=traceback_text,
                 repo_path=repo_path,
                 mcp_roots=roots,
@@ -990,7 +1052,8 @@ def create_mcp_server(
         ) -> dict[str, Any]:
             """Return read-only graph architecture or calibration views across the repository."""
             roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-            return run_get_architecture_view(
+            return await _offload(
+                run_get_architecture_view,
                 view=view,
                 scope=scope,
                 repo_path=repo_path,
@@ -1017,7 +1080,8 @@ async def get_blast_radius(
 ) -> dict[str, Any]:
     """Return impact, tests, risk score, contracts, blind spots, and edit scope."""
     roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-    return run_get_blast_radius(
+    return await _offload(
+        run_get_blast_radius,
         filepath=filepath,
         modified_lines=modified_lines,
         change_type=change_type,
@@ -1043,7 +1107,8 @@ async def verify_edit_impact(
 ) -> dict[str, Any]:
     """Verify diff containment, AST change type, typecheck diagnostics, and test impact."""
     roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-    return run_verify_edit_impact(
+    return await _offload(
+        run_verify_edit_impact,
         filepath=filepath,
         modified_lines=modified_lines,
         diff_text=diff_text,
@@ -1066,7 +1131,8 @@ async def get_symbol_context(
 ) -> dict[str, Any]:
     """Return signature, schema/JSX props, optional body, and callers for a symbol."""
     roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-    return run_get_symbol_context(
+    return await _offload(
+        run_get_symbol_context,
         symbol=symbol,
         scope=scope,
         include_body=include_body,
@@ -1082,7 +1148,8 @@ async def trace_error(
 ) -> dict[str, Any]:
     """Map pasted stack frames to definitions, direct callers, and affected tests."""
     roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-    return run_trace_error(
+    return await _offload(
+        run_trace_error,
         traceback_text=traceback_text,
         repo_path=repo_path,
         mcp_roots=roots,
@@ -1098,7 +1165,8 @@ async def get_architecture_view(
 ) -> dict[str, Any]:
     """Return read-only graph architecture or calibration views across the repository."""
     roots = await _extract_mcp_roots(ctx) if repo_path is None else []
-    return run_get_architecture_view(
+    return await _offload(
+        run_get_architecture_view,
         view=view,
         scope=scope,
         repo_path=repo_path,

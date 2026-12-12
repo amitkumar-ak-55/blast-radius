@@ -655,7 +655,7 @@ def test_ts_drizzle_no_false_positives_and_prisma_field_map(tmp_path: Path) -> N
     _write(
         repo,
         "app/api.ts",
-        'import { tx } from "./db"\n\n'
+        'import { PrismaClient } from "@prisma/client"; const tx = new PrismaClient();\n\n'
         "export const fetchUsers = async () => {\n"
         "  return tx.user.findMany()\n"
         "}\n\n"
