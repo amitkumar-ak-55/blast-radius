@@ -517,3 +517,39 @@ def test_resolved_snapshot_warm_parity_invalidation_and_readonly(
         assert warm_g.resolution.edges == cold_g.resolution.edges
         assert warm_g.resolution.resolved_routes == cold_g.resolution.resolved_routes
         assert warm_g.resolution.extra_client_endpoints == cold_g.resolution.extra_client_endpoints
+
+
+def test_unborn_head_git_init_repo_is_indeterminate_and_strict_fails(tmp_path: Path) -> None:
+    """Fresh `git init` repo with zero commits must not take clean-HEAD not_applicable shortcut."""
+    import contextlib
+    import io
+    import json
+    import subprocess
+
+    from blastradius import cli
+
+    repo = tmp_path / "unborn_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+
+    for strict in (False, True):
+        buf = io.StringIO()
+        argv = ["check", "--repo", str(repo), "--json"] + (["--strict"] if strict else [])
+        with contextlib.redirect_stdout(buf):
+            rc = cli.main(argv)
+        payload = json.loads(buf.getvalue())
+        assert payload["overall_status"] == "indeterminate", payload
+        assert payload["unknown_scope_count"] >= 1, payload
+        assert rc == (1 if strict else 0)
+
+    # Even with an uncommitted .ts file in an unborn repo, missing HEAD stays indeterminate.
+    (repo / "handler.ts").write_text(
+        'export function load() { return fetch("/api/health"); }\n', encoding="utf-8"
+    )
+    buf_dirty = io.StringIO()
+    with contextlib.redirect_stdout(buf_dirty):
+        rc_dirty = cli.main(["check", "--repo", str(repo), "--json", "--strict"])
+    dirty_payload = json.loads(buf_dirty.getvalue())
+    assert rc_dirty == 1
+    assert dirty_payload["overall_status"] == "indeterminate", dirty_payload
+    assert dirty_payload["unknown_scope_count"] >= 1, dirty_payload

@@ -1381,3 +1381,46 @@ def test_nextjs_redirects_ignored_and_app_router_catchall_proxy_stripping(
     assert ambig["overall_status"] != "confirmed_break"
     assert ambig["overall_status"] == "indeterminate"
 
+
+def test_nextjs_proxy_rejects_intervening_dynamic_segments() -> None:
+    """Intervening dynamic segments before path.join('/') must abstain rather than strip."""
+    from blastradius.ts_parser import parse_ts_source
+
+    rel = "web/src/app/api/[...path]/route.ts"
+
+    def _extract(body: str) -> list[tuple[str, str]]:
+        src = (
+            "export async function GET(\n"
+            "  req: Request, { params }: { params: { path: string[]; tenant: string } }\n"
+            ") {\n"
+            "  const BACKEND = process.env.SERVICE_BASE_URL || '';\n"
+            "  const tenant = params.tenant;\n"
+            f"  {body}\n"
+            "}\n"
+        )
+        facts = parse_ts_source(rel, src, src.splitlines())
+        return [(rw.source, rw.destination) for rw in facts.next_rewrites]
+
+    # Intervening dynamic expressions or dynamic path segments must abstain (0 strip rules).
+    assert _extract("return fetch(`${BACKEND}/${tenant}/${params.path.join('/')}`);") == []
+    assert (
+        _extract("return fetch(`http://localhost:8080/${tenant}/${params.path.join('/')}`);")
+        == []
+    )
+    assert _extract("return fetch(`/prefix/${tenant}/${params.path.join('/')}`);") == []
+    assert (
+        _extract('return fetch("http://localhost:8080/" + tenant + "/" + params.path.join("/"));')
+        == []
+    )
+
+    # Valid leading dynamic origin or static origin before join('/') emits rewrite rules.
+    assert _extract("return fetch(`${BACKEND}/${params.path.join('/')}`);") == [
+        ("/api/:path*", "/:path*")
+    ]
+    assert _extract("return fetch(`${BACKEND}/v1/${params.path.join('/')}`);") == [
+        ("/api/:path*", "/v1/:path*")
+    ]
+    assert _extract('return fetch("http://localhost:8080/" + params.path.join("/"));') == [
+        ("/api/:path*", "/:path*")
+    ]
+

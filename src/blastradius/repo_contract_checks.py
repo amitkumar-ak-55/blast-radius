@@ -110,6 +110,49 @@ def _collect_import_aliases(
     return aliases
 
 
+def _collect_git_status_targets(git_bin: str, repo_root: Path) -> tuple[bool, set[str]]:
+    """Return ``(ok, dirty_or_untracked_paths)`` ignoring ``.blastradius/``."""
+    found: set[str] = set()
+    try:
+        proc = subprocess.run(
+            [git_bin, "--no-optional-locks", "-C", str(repo_root), "status", "--porcelain", "-z"],
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            return False, set()
+        entries = iter(proc.stdout.decode("utf-8").split("\0"))
+        for entry in entries:
+            if not entry:
+                continue
+            path_str = entry[3:]
+            if path_str != ".blastradius" and not path_str.startswith(".blastradius/"):
+                found.add(path_str)
+            if "R" in entry[:2] or "C" in entry[:2]:
+                extra = next(entries)
+                if extra and extra != ".blastradius" and not extra.startswith(".blastradius/"):
+                    found.add(extra)
+        return True, found
+    except (OSError, subprocess.SubprocessError, UnicodeError, StopIteration):
+        return False, set()
+
+
+def _git_commit_exists(git_bin: str, repo_root: Path, rev: str = "HEAD") -> bool:
+    """Return True only when ``rev`` resolves to a real commit object in ``repo_root``."""
+    try:
+        proc = subprocess.run(
+            [git_bin, "--no-optional-locks", "-C", str(repo_root),
+             "rev-parse", "--verify", f"{rev}^{{commit}}"],
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def run_repo_contract_checks(
     repo_root: Path,
     *,
@@ -135,37 +178,21 @@ def run_repo_contract_checks(
     from blastradius.snapshot_service import ensure_graph_state
 
     targets = set(changed_files or ())
-    git_targets_precollected = False
+    pre_git_checked = False
+    pre_git_discovery_failed = False
     if baseline_dir is None and baseline_sources is None and not targets:
         git_bin = shutil.which("git")
         if git_bin is not None:
-            try:
-                proc = subprocess.run(
-                    [git_bin, "--no-optional-locks", "-C", str(repo_root),
-                     "status", "--porcelain", "-z"],
-                    capture_output=True, check=False, timeout=10,
-                )
-                if proc.returncode == 0:
-                    entries = iter(proc.stdout.decode("utf-8").split("\0"))
-                    for entry in entries:
-                        if not entry:
-                            continue
-                        path_str = entry[3:]
-                        if path_str != ".blastradius" and not path_str.startswith(".blastradius/"):
-                            targets.add(path_str)
-                        if "R" in entry[:2] or "C" in entry[:2]:
-                            extra = next(entries)
-                            if (
-                                extra
-                                and extra != ".blastradius"
-                                and not extra.startswith(".blastradius/")
-                            ):
-                                targets.add(extra)
-                    if not targets:
-                        return summarize_contract_findings([], unknown_scope_count=0)
-                    git_targets_precollected = True
-            except (OSError, subprocess.SubprocessError, UnicodeError, StopIteration):
-                pass
+            pre_git_checked = True
+            status_ok, status_targets = _collect_git_status_targets(git_bin, repo_root)
+            if status_ok:
+                targets.update(status_targets)
+                head_ok = _git_commit_exists(git_bin, repo_root)
+                if not targets and head_ok:
+                    return summarize_contract_findings([], unknown_scope_count=0)
+                pre_git_discovery_failed = not head_ok
+            else:
+                pre_git_discovery_failed = True
 
     graph, _, stale = ensure_graph_state(repo_root, persist_cache=persist_cache)
     curr_facts = graph._file_facts
@@ -218,36 +245,19 @@ def run_repo_contract_checks(
             base_facts[rel] = _parse_text_facts(rel, txt)
     elif baseline_dir is None:
         git_bin = shutil.which("git")
-        discovery_failed = not targets and git_bin is None
-        if not targets and not git_targets_precollected and git_bin is not None:
-            try:
-                proc = subprocess.run(
-                    [git_bin, "--no-optional-locks", "-C", str(repo_root),
-                     "status", "--porcelain", "-z"],
-                    capture_output=True, check=False, timeout=10,
-                )
-                discovery_failed = proc.returncode != 0
-                if not discovery_failed:
-                    entries = iter(proc.stdout.decode("utf-8").split("\0"))
-                    for entry in entries:
-                        if entry:
-                            path_str = entry[3:]
-                            if (
-                                path_str != ".blastradius"
-                                and not path_str.startswith(".blastradius/")
-                            ):
-                                targets.add(path_str)
-                            if "R" in entry[:2] or "C" in entry[:2]:
-                                extra = next(entries)
-                                if (
-                                    extra
-                                    and extra != ".blastradius"
-                                    and not extra.startswith(".blastradius/")
-                                ):
-                                    targets.add(extra)
-            except (OSError, subprocess.SubprocessError, UnicodeError, StopIteration):
-                discovery_failed = True
-        if not discovery_failed and not targets:
+        if pre_git_checked:
+            discovery_failed = pre_git_discovery_failed and not targets
+        else:
+            discovery_failed = not targets and git_bin is None
+            if not targets and git_bin is not None:
+                status_ok, status_targets = _collect_git_status_targets(git_bin, repo_root)
+                if status_ok:
+                    targets.update(status_targets)
+                    if not targets:
+                        discovery_failed = not _git_commit_exists(git_bin, repo_root)
+                else:
+                    discovery_failed = True
+        if not discovery_failed and not pre_git_discovery_failed and not targets:
             base_facts = curr_facts
         if targets:
             cand_facts = dict(curr_facts)
@@ -263,6 +273,8 @@ def run_repo_contract_checks(
                     found_any = True
             if found_any:
                 base_facts = cand_facts
+        if pre_git_discovery_failed and base_facts is None:
+            discovery_failed = True
 
     curr_server_eps = mounted_server_endpoints(curr_facts.values(), curr_res.resolved_routes)
     if getattr(curr_res, "has_traced_http_calls", False):

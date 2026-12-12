@@ -158,18 +158,27 @@ def _is_param_join(
 
 def _dest_prefix_from_parts(parts: list[str | None], prefix_path: str) -> str | None:
     """Inspect parts before `<param>.join("/")` and return stripped dest prefix or None."""
-    last_dyn = -1
-    for i, part in enumerate(parts):
-        if part is None:
-            last_dyn = i
-    static_after_origin = "".join(p for p in parts[last_dyn + 1 :] if p is not None)
-    if last_dyn == -1:
-        static_after_origin = _SCHEME_ORIGIN_RE.sub("", static_after_origin)
+    dyn_indices = [i for i, part in enumerate(parts) if part is None]
+    if len(dyn_indices) > 1:
+        return None
+    if not dyn_indices:
+        static_after_origin = _SCHEME_ORIGIN_RE.sub(
+            "", "".join(p for p in parts if p is not None)
+        )
     else:
+        dyn_idx = dyn_indices[0]
+        leading = "".join(p for p in parts[:dyn_idx] if p is not None).strip()
+        if leading not in ("", "http://", "https://"):
+            return None
+        static_after_origin = "".join(p for p in parts[dyn_idx + 1 :] if p is not None)
+        if leading == "" and not static_after_origin.startswith("/"):
+            return None
         slash_idx = static_after_origin.find("/")
         if slash_idx == -1:
             return None
         static_after_origin = static_after_origin[slash_idx:]
+    if "?" in static_after_origin or "#" in static_after_origin:
+        return None
     if not static_after_origin.endswith("/"):
         return None
     dest_prefix = static_after_origin.rstrip("/")
