@@ -176,7 +176,7 @@ def find_definitions_at_lines(
 
 def _estimate_tokens(payload: Any) -> int:
     """Estimate JSON token count deterministically using ceil(chars / 3.8)."""
-    raw = json.dumps(payload, sort_keys=True)
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return math.ceil(len(raw) / 3.8)
 
 
@@ -777,13 +777,29 @@ def _pack_two_tier_affected(
         }
         for mod, items in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
     ]
-    while layer_2_modules and _estimate_tokens(
-        {**base_payload, "affected": packed, "layer_2_modules": layer_2_modules}
-    ) > max_tokens:
-        if len(layer_2_modules) > 1:
-            layer_2_modules.pop()
-        else:
-            break
+    if layer_2_modules:
+
+        def _modules_fit(kept: int) -> bool:
+            return _estimate_tokens(
+                {
+                    **base_payload,
+                    "affected": packed,
+                    "layer_2_modules": layer_2_modules[:kept],
+                }
+            ) <= max_tokens
+
+        # Group tokens only grow as modules are appended, so the largest fitting
+        # prefix is a binary search rather than one full re-estimate per drop.
+        low, high = 0, len(layer_2_modules)
+        best = 0
+        while low <= high:
+            mid = (low + high) // 2
+            if _modules_fit(mid):
+                best = mid
+                low = mid + 1
+            else:
+                high = mid - 1
+        layer_2_modules = layer_2_modules[: max(best, 1)]
 
     truncated = bool(
         omitted_direct_sites
@@ -803,6 +819,9 @@ def compute_blast_radius(
     mutation_kind: str = "breaking_change",
     max_tokens: int = DEFAULT_MAX_TOKENS,
     file_facts: dict[str, Any] | None = None,
+    full_result: tuple[
+        str, list[str], list[dict[str, Any]], list[Any], list[Any]
+    ] | None = None,
 ) -> dict[str, Any]:
     """Compute the transitive blast radius with change routing, edit_scope, and 2-tier packing."""
     if cap < 1:
@@ -810,8 +829,8 @@ def compute_blast_radius(
     if max_tokens < 1:
         raise ValueError(f"max_tokens must be >= 1, got {max_tokens}")
 
-    posix_file, source_defs, source_definitions, affected_objs, test_files = (
-        _compute_blast_radius_full(
+    if full_result is None:
+        full_result = _compute_blast_radius_full(
             file_path,
             modified_lines,
             graph,
@@ -819,7 +838,7 @@ def compute_blast_radius(
             change_type=change_type,
             mutation_kind=mutation_kind,
         )
-    )
+    posix_file, source_defs, source_definitions, affected_objs, test_files = full_result
 
     if repo_root is not None and file_facts is not None:
         from blastradius.coverage_map import merge_runtime_coverage_tests

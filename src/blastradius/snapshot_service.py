@@ -4,6 +4,7 @@ import sys
 import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from blastradius.cache import (
@@ -27,6 +28,8 @@ from blastradius.service_ownership import _find_app_configs
 
 # In-memory cache keyed by resolved repo_root string.
 # Value: (graph, file facts, source hashes, tsconfig/jsconfig hashes).
+_GRAPH_CACHE_MAX_REPOS = 4
+_CACHE_LOCK = RLock()
 _graph_cache: dict[
     str, tuple[BlastGraph, dict[str, FileFacts], dict[str, str], dict[str, str]]
 ] = {}
@@ -34,6 +37,31 @@ _stat_cache: dict[str, tuple[int, dict[str, tuple[int, int, str]]]] = {}
 _stale_files_cache: dict[str, list[dict[str, str]]] = {}
 _disk_entries_cache: dict[str, dict[str, Any]] = {}
 _RACY_STAT_WINDOW_NS = 1_000_000_000
+
+
+def _remember_repo_state(
+    root_key: str,
+    state: tuple[BlastGraph, dict[str, FileFacts], dict[str, str], dict[str, str]],
+) -> None:
+    """Store one repo snapshot and evict the least-recently-added repo past the cap."""
+    with _CACHE_LOCK:
+        _graph_cache.pop(root_key, None)
+        _graph_cache[root_key] = state
+        while len(_graph_cache) > _GRAPH_CACHE_MAX_REPOS:
+            oldest = next(iter(_graph_cache))
+            _graph_cache.pop(oldest, None)
+            _stat_cache.pop(oldest, None)
+            _stale_files_cache.pop(oldest, None)
+            _disk_entries_cache.pop(oldest, None)
+
+
+def cached_graph_state(
+    repo_root: Path,
+) -> tuple[BlastGraph, dict[str, FileFacts], dict[str, str], dict[str, str]] | None:
+    """Return the in-memory snapshot for repo_root, if this process has one."""
+    with _CACHE_LOCK:
+        return _graph_cache.get(str(repo_root.resolve()))
+
 
 
 def _hash_indexable_file(fpath: Path) -> str:
@@ -193,8 +221,9 @@ def ensure_graph_state(
     config_digest = _digest_pairs(current_config_hashes.items())
 
     if root_key in _graph_cache:
-        mem_graph, mem_facts, mem_hashes, mem_config_hashes = _graph_cache[root_key]
-        mem_check_ns, mem_stats = _stat_cache.get(root_key, (0, {}))
+        with _CACHE_LOCK:
+            mem_graph, mem_facts, mem_hashes, mem_config_hashes = _graph_cache[root_key]
+            mem_check_ns, mem_stats = _stat_cache.get(root_key, (0, {}))
         current_hashes, path_map, cur_stats = _collect_current_file_states(
             repo_root,
             prior_stats=mem_stats,
@@ -203,11 +232,13 @@ def ensure_graph_state(
         changed, deleted = get_stale_files(mem_hashes, current_hashes)
         config_changed = mem_config_hashes != current_config_hashes
         if not changed and not deleted and not config_changed:
-            _stat_cache[root_key] = (now_ns, cur_stats)
+            with _CACHE_LOCK:
+                _stat_cache[root_key] = (now_ns, cur_stats)
+                stale = list(_stale_files_cache.get(root_key, []))
             return (
                 mem_graph,
                 _collect_warnings(mem_facts) + list(mem_graph.warnings),
-                list(_stale_files_cache.get(root_key, [])),
+                stale,
             )
         if not changed and not deleted:
             # Config-only change: facts are unchanged, so only re-resolve and rebuild.
@@ -217,18 +248,19 @@ def ensure_graph_state(
             save_resolved_snapshot(
                 repo_root, facts_digest, config_digest, resolution, graph._ownership_index
             )
-            _graph_cache[root_key] = (
-                graph,
-                mem_facts,
-                dict(mem_hashes),
-                current_config_hashes,
+            _remember_repo_state(
+                root_key,
+                (graph, mem_facts, dict(mem_hashes), current_config_hashes),
             )
-            _stat_cache[root_key] = (now_ns, cur_stats)
+            with _CACHE_LOCK:
+                _stat_cache[root_key] = (now_ns, cur_stats)
+                stale = list(_stale_files_cache.get(root_key, []))
             warnings = _collect_warnings(mem_facts) + list(graph.warnings)
-            return graph, warnings, list(_stale_files_cache.get(root_key, []))
+            return graph, warnings, stale
         base_facts = dict(mem_facts)
         prior_hashes = dict(mem_hashes)
-        disk_entries = _disk_entries_cache.get(root_key, {})
+        with _CACHE_LOCK:
+            disk_entries = _disk_entries_cache.get(root_key, {})
     else:
         disk_entries = load_cache(repo_root)
         cache_path = contained_cache_path(repo_root, _CACHE_FILE_NAME)
@@ -356,15 +388,14 @@ def ensure_graph_state(
                 repo_root, facts_digest, config_digest, resolution, graph._ownership_index
             )
     warnings = _collect_warnings(file_facts) + lkg_warnings + list(graph.warnings)
-    _graph_cache[root_key] = (
-        graph,
-        file_facts,
-        effective_hashes,
-        current_config_hashes,
+    _remember_repo_state(
+        root_key,
+        (graph, file_facts, effective_hashes, current_config_hashes),
     )
-    _stat_cache[root_key] = (now_ns, cur_stats)
-    _stale_files_cache[root_key] = list(stale_files)
-    _disk_entries_cache[root_key] = new_cache_entries
+    with _CACHE_LOCK:
+        _stat_cache[root_key] = (now_ns, cur_stats)
+        _stale_files_cache[root_key] = list(stale_files)
+        _disk_entries_cache[root_key] = new_cache_entries
     return graph, warnings, stale_files
 
 

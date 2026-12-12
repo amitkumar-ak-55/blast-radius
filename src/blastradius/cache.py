@@ -45,8 +45,10 @@ _CALIBRATION_VERSION = 1
 _ACTIVE_SESSION_FILE_NAME = "active_session.json"
 _SESSIONS_DIR_NAME = "sessions"
 _SESSION_VERSION = 2
+_SESSION_SITE_CAP = 250
 _PROCESS_TOKEN = uuid.uuid4().hex
 _SESSION_LOCK = Lock()
+_SWEPT_SESSION_ROOTS: set[Path] = set()
 # The two verifier checks must see the same selected intent, even during concurrent queries.
 _SELECTED: ContextVar[tuple[Path, dict[str, Any] | None] | None] = ContextVar(
     "verification_snapshot", default=None
@@ -400,6 +402,71 @@ def _cleanup_all_sessions() -> None:
         cleanup_session_state(root, pid=pid)
 
 
+def _pid_is_alive(pid: int) -> bool:
+    """Return whether ``pid`` belongs to a live process, conservatively on errors."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if sys.platform == "win32":
+        import ctypes
+
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return True
+        kernel32 = windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return bool(ok) and code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _sweep_dead_sessions_locked(repo_root: Path) -> None:
+    """Delete session files from dead processes; never follow the active pointer."""
+    sessions_dir = contained_cache_path(repo_root, _SESSIONS_DIR_NAME)
+    try:
+        entries = list(sessions_dir.glob("session_*.json"))
+    except OSError:
+        return
+    for path in entries:
+        try:
+            pid = int(path.stem.removeprefix("session_"))
+        except ValueError:
+            continue
+        if not _pid_is_alive(pid):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                print(
+                    f"[blastradius] warning: cannot remove stale session file: {exc}",
+                    file=sys.stderr,
+                )
+
+
+def sweep_dead_sessions(repo_root: Path) -> None:
+    """Run the dead-PID session sweep once per repo per process."""
+    root = repo_root.resolve()
+    with _SESSION_LOCK:
+        if root in _SWEPT_SESSION_ROOTS:
+            return
+        _SWEPT_SESSION_ROOTS.add(root)
+        _sweep_dead_sessions_locked(root)
+
+
 def cleanup_session_state(repo_root: Path, pid: int | None = None) -> None:
     """Remove the process-scoped session file for repo_root."""
     use_pid = os.getpid() if pid is None else pid
@@ -437,6 +504,19 @@ def _session_data(repo_root: Path, pid: int) -> dict[str, Any]:
     return {**identity, "snapshots": {}, "queried_files": [], "high_fan_in_files": []}
 
 
+def _compact_predicted_site(site: Any) -> list[Any]:
+    """Reduce one predicted site to ``[file, line, confidence]`` for session storage."""
+    if isinstance(site, dict):
+        return [
+            str(site.get("file", "")),
+            int(site.get("line", 0) or 0),
+            str(site.get("confidence", "")),
+        ]
+    if isinstance(site, (list, tuple)) and len(site) >= 3:
+        return [str(site[0]), int(site[1] or 0), str(site[2])]
+    return ["", 0, ""]
+
+
 def record_pre_edit_snapshot(
     repo_root: Path,
     posix_file: str,
@@ -447,7 +527,7 @@ def record_pre_edit_snapshot(
     change_type: str,
     mutation_kind: str,
     target_symbols: list[str],
-    predicted_sites: list[dict[str, Any]],
+    predicted_sites: list[Any],
     predicted_tests: list[dict[str, Any]],
     breaking_files: list[str],
     risk_factors: list[dict[str, Any]],
@@ -455,7 +535,12 @@ def record_pre_edit_snapshot(
     high_fan_in_files: list[str] | None = None,
     pid: int | None = None,
 ) -> bool:
-    """Save the uncapped prediction under its worktree, session and edit intent."""
+    """Save the uncapped prediction under its worktree, session and edit intent.
+
+    Predicted sites are stored as compact ``[file, line, confidence]`` tuples and
+    capped at ``_SESSION_SITE_CAP`` so a huge blast radius cannot bloat the
+    session file; ``total_predicted_sites`` preserves the real count.
+    """
     global _ATEXIT_REGISTERED
     use_pid = os.getpid() if pid is None else pid
     try:
@@ -463,6 +548,10 @@ def record_pre_edit_snapshot(
         pointer_path = contained_cache_path(repo_root, _ACTIVE_SESSION_FILE_NAME)
         _ensure_cache_dir(repo_root)
         session_path.parent.mkdir(exist_ok=True)
+        compact_sites = [
+            _compact_predicted_site(site)
+            for site in predicted_sites[:_SESSION_SITE_CAP]
+        ]
         record = {
             "target_file": posix_file,
             "modified_lines": sorted(set(modified_lines)),
@@ -472,7 +561,8 @@ def record_pre_edit_snapshot(
             "mutation_kind": mutation_kind,
             "facts": serialize_file_facts(facts),
             "edit_scope": edit_scope,
-            "predicted_sites": predicted_sites,
+            "predicted_sites": compact_sites,
+            "total_predicted_sites": len(predicted_sites),
             "predicted_tests": predicted_tests,
             "breaking_files": breaking_files,
             "risk_factors": risk_factors,
@@ -480,6 +570,10 @@ def record_pre_edit_snapshot(
         # Dependencies can change between queries even if the target hash is unchanged.
         key = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
         with _SESSION_LOCK:
+            root = repo_root.resolve()
+            if root not in _SWEPT_SESSION_ROOTS:
+                _SWEPT_SESSION_ROOTS.add(root)
+                _sweep_dead_sessions_locked(root)
             data = _session_data(repo_root, use_pid)
             data["queried_files"] = sorted(set(data["queried_files"]) | {posix_file})
             if high_fan_in_files is not None:
@@ -501,6 +595,23 @@ def record_pre_edit_snapshot(
     except OSError as exc:
         print(f"[blastradius] warning: cannot write session snapshot: {exc}", file=sys.stderr)
         return False
+
+
+def _restore_affected_site(site: Any) -> AffectedInfo:
+    """Rebuild an ``AffectedInfo`` from a compact tuple or a legacy dict."""
+    if isinstance(site, dict):
+        return AffectedInfo(**site)
+    file = str(site[0]) if len(site) > 0 else ""
+    line = int(site[1]) if len(site) > 1 else 0
+    confidence = str(site[2]) if len(site) > 2 else "direct"
+    return AffectedInfo(
+        file=file,
+        function=None,
+        qualified_name=file,
+        line=line,
+        depth=1,
+        confidence=confidence,
+    )
 
 
 def _select_snapshot(
@@ -534,7 +645,9 @@ def _select_snapshot(
             return "available", {
                 **snap,
                 "facts": deserialize_file_facts(snap["facts"]),
-                "predicted_sites": [AffectedInfo(**s) for s in snap["predicted_sites"]],
+                "predicted_sites": [
+                    _restore_affected_site(s) for s in snap["predicted_sites"]
+                ],
                 "predicted_tests": [TestFileInfo(**t) for t in snap["predicted_tests"]],
                 "breaking_files": list(snap["breaking_files"]),
                 "risk_factors": list(snap["risk_factors"]),

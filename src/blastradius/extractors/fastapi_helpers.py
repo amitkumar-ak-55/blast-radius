@@ -261,6 +261,33 @@ def _join_url_paths(*parts: str) -> str:
     return "/" + "/".join(cleaned)
 
 
+@dataclass(frozen=True)
+class RouterVarIndex:
+    """Per-file assignment and router-init variables, built once per resolution pass."""
+
+    assignments_by_file: dict[str, frozenset[str]]
+    inits_by_file: dict[str, frozenset[str]]
+
+    @classmethod
+    def build(cls, file_facts: dict[str, FileFacts]) -> RouterVarIndex:
+        return cls(
+            assignments_by_file={
+                f: frozenset(a.name for a in ff.assignments)
+                for f, ff in file_facts.items()
+            },
+            inits_by_file={
+                f: frozenset(ri.var_name for ri in ff.router_inits)
+                for f, ff in file_facts.items()
+            },
+        )
+
+    def has_var(self, target_file: str, var_name: str) -> bool:
+        return (
+            var_name in self.inits_by_file.get(target_file, ())
+            or var_name in self.assignments_by_file.get(target_file, ())
+        )
+
+
 def _resolve_router_ref(
     expr: str,
     from_file: str,
@@ -269,23 +296,16 @@ def _resolve_router_ref(
     module_index: dict[str, str],
     resolve_rel_mod: ModuleResolver,
     resolve_module: Callable[[str, str], str | None] | None = None,
+    index: RouterVarIndex | None = None,
 ) -> tuple[str, str] | None:
     """Resolve a router expression (local var, imported alias, or mod.router) to (file, var)."""
     facts = file_facts.get(from_file)
     if facts is None:
         return None
-    assignments_by_file = {
-        f: {a.name for a in ff.assignments} for f, ff in file_facts.items()
-    }
-    inits_by_file = {
-        f: {ri.var_name for ri in ff.router_inits} for f, ff in file_facts.items()
-    }
+    var_index = index if index is not None else RouterVarIndex.build(file_facts)
 
     def _has_var(target_file: str, var_name: str) -> bool:
-        return (
-            var_name in inits_by_file.get(target_file, ())
-            or var_name in assignments_by_file.get(target_file, ())
-        )
+        return var_index.has_var(target_file, var_name)
 
     def _lookup_mod(mod_name: str) -> str | None:
         if resolve_module is not None:

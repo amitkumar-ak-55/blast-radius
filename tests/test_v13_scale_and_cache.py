@@ -1,5 +1,8 @@
 """Regression checks for bounded alias lookup and compact fact persistence."""
 
+import json
+import math
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -553,3 +556,341 @@ def test_unborn_head_git_init_repo_is_indeterminate_and_strict_fails(tmp_path: P
     assert rc_dirty == 1
     assert dirty_payload["overall_status"] == "indeterminate", dirty_payload
     assert dirty_payload["unknown_scope_count"] >= 1, dirty_payload
+
+
+def test_response_budget_trims_50k_entries_quickly() -> None:
+    """A 50k-site payload is trimmed to 3,500 tokens without a per-entry rescan."""
+    from time import perf_counter
+
+    from blastradius.response_budget import enforce_response_budget, estimate_tokens
+
+    affected = [
+        {
+            "confidence": "direct",
+            "file": f"pkg{index % 400}/mod{index % 400}.py",
+            "function": f"fn_{index}",
+            "line": index + 1,
+            "snippet": f"return target_{index}(x, y)",
+        }
+        for index in range(50_000)
+    ]
+    payload = {
+        "affected": affected,
+        "change_type": "signature",
+        "layer_2_modules": [],
+        "mutation_kind": "breaking_change",
+        "risk_level": "high",
+        "risk_score": 90,
+        "risk_status": "available",
+        "total_affected": 50_000,
+        "total_contracts": 0,
+        "truncated": False,
+    }
+    start = perf_counter()
+    bounded = enforce_response_budget(payload, 3500)
+    elapsed = perf_counter() - start
+    assert elapsed < 0.5, f"trim took {elapsed:.3f}s"
+    assert estimate_tokens(bounded) <= 3500
+    assert bounded["truncated"] is True
+    assert bounded["total_affected"] == 50_000
+
+
+def test_two_tier_packing_2000_modules_quickly() -> None:
+    """Two-tier packing binary-searches 2,000 Layer-2 modules in well under 0.5s."""
+    from time import perf_counter
+
+    from blastradius.blast import _pack_two_tier_affected
+
+    affected = [
+        SimpleNamespace(
+            confidence="direct",
+            depth=2,
+            edge_type="call",
+            file=f"pkg{index}/mod{index}.py",
+            function=f"fn_{index}",
+            key="",
+            line=index + 1,
+            qualified_name=f"pkg{index}.mod{index}.fn_{index}",
+            sites=[],
+        )
+        for index in range(2000)
+    ]
+    start = perf_counter()
+    packed, modules, truncated, _omitted = _pack_two_tier_affected(
+        affected, cap=50, max_tokens=3500, base_payload={}, repo_root=None
+    )
+    elapsed = perf_counter() - start
+    assert elapsed < 0.5, f"packing took {elapsed:.3f}s"
+    assert truncated is True
+    assert modules
+    assert len(packed) <= 50
+    assert len(modules) <= 2000
+
+
+def test_estimate_tokens_counts_non_ascii_density() -> None:
+    """Non-ASCII text is measured at one character per symbol, not escaped bytes."""
+    from blastradius.response_budget import estimate_tokens
+
+    payload = {"items": ["caf" + "\u00e9"] * 130}
+    estimate = estimate_tokens(payload)
+    ascii_estimate = math.ceil(len(json.dumps(payload, sort_keys=True)) / 3.8)
+    assert 265 <= estimate <= 300, estimate
+    assert estimate < ascii_estimate
+
+
+def test_get_blast_radius_computes_default_traversal_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default query shares one full traversal between result packing and risk."""
+    from blastradius import server as br_server
+
+    (tmp_path / "core.py").write_text("def target(x):\n    return x\n", encoding="utf-8")
+    (tmp_path / "use.py").write_text(
+        "from core import target\n\ndef run(y):\n    return target(y)\n", encoding="utf-8"
+    )
+    br_server._graph_cache.clear()
+    real = br_server._compute_blast_radius_full
+    calls: list[int] = []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(br_server, "_compute_blast_radius_full", counted)
+    result = br_server.run_get_blast_radius("core.py", 1, repo_path=str(tmp_path))
+    assert "error" not in result
+    assert len(calls) == 1
+
+
+def test_session_snapshot_bounded_and_dead_pid_swept(tmp_path: Path) -> None:
+    """10k predicted sites persist under 200 KB, capped, and stale PIDs are removed."""
+    from blastradius.cache import load_pre_edit_snapshot, record_pre_edit_snapshot
+
+    source = "def target(x):\n    return x\n"
+    facts = parse_python_source("core.py", source, source.splitlines())
+    sites = [
+        {
+            "confidence": "direct",
+            "depth": 1,
+            "file": f"pkg{index % 50}/mod{index}.py",
+            "function": f"fn_{index}",
+            "line": index + 1,
+            "qualified_name": f"pkg{index % 50}.mod{index}.fn_{index}",
+        }
+        for index in range(10_000)
+    ]
+    sessions = tmp_path / ".blastradius" / "sessions"
+    sessions.mkdir(parents=True)
+    stale = sessions / "session_999999999.json"
+    stale.write_text("{}", encoding="utf-8")
+
+    ok = record_pre_edit_snapshot(
+        tmp_path,
+        "core.py",
+        "deadbeef",
+        facts,
+        modified_lines=[1],
+        change_type="signature",
+        mutation_kind="breaking_change",
+        target_symbols=["core.target"],
+        predicted_sites=sites,
+        predicted_tests=[],
+        breaking_files=[],
+        risk_factors=[],
+    )
+    assert ok is True
+    session_file = sessions / f"session_{os.getpid()}.json"
+    assert session_file.stat().st_size < 200_000
+    assert not stale.exists()
+
+    snapshot = load_pre_edit_snapshot(tmp_path, "core.py")
+    assert snapshot is not None
+    assert snapshot["total_predicted_sites"] == 10_000
+    assert len(snapshot["predicted_sites"]) == 250
+    assert snapshot["predicted_sites"][0].file == "pkg0/mod0.py"
+
+
+def test_mcp_handler_offloads_blocking_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An async MCP handler keeps the event loop ticking while the sync body runs."""
+    import asyncio
+    import threading
+    import time
+
+    from blastradius import server as br_server
+
+    loop_thread = threading.get_ident()
+    worker_threads: list[int] = []
+
+    def blocking(**kwargs):
+        worker_threads.append(threading.get_ident())
+        time.sleep(0.2)
+        return {"ok": True}
+
+    monkeypatch.setattr(br_server, "run_get_blast_radius", blocking)
+    ticks: list[int] = []
+
+    async def main() -> dict[str, object]:
+        task = asyncio.create_task(
+            br_server.get_blast_radius("core.py", 1, repo_path="unused")
+        )
+        deadline = time.monotonic() + 0.15
+        while time.monotonic() < deadline:
+            ticks.append(1)
+            await asyncio.sleep(0.01)
+        return await task
+
+    result = asyncio.run(main())
+    assert result == {"ok": True}
+    assert worker_threads and worker_threads[0] != loop_thread
+    assert len(ticks) >= 8
+
+
+def _write_dirty_repo(root: Path) -> None:
+    files = {
+        "pyproject.toml": "[project]\nname = 'dirty'\n",
+        "web/package.json": '{"name": "web"}\n',
+        "backend/app.py": (
+            "from fastapi import FastAPI\napp = FastAPI()\n"
+            '@app.get("/records")\ndef list_records():\n    return []\n'
+        ),
+        "backend/service.py": "def render(item):\n    return str(item)\n",
+        "backend/view.py": (
+            "from backend.service import render\n\n"
+            "def show(x):\n    return render(x)\n"
+        ),
+        "web/src/Card.tsx": (
+            "interface Props { label: string }\n"
+            "export function Card({ label }: Props) { return <div>{label}</div>; }\n"
+        ),
+        "web/src/Page.tsx": (
+            'import { Card } from "./Card";\n'
+            'export function Page() { return <Card label="x" />; }\n'
+        ),
+        "web/src/use.ts": 'export async function load() { return fetch("/records"); }\n',
+    }
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+def _git_commit(root: Path) -> None:
+    import subprocess
+
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "ci@example.com"],
+        ["git", "config", "user.name", "CI"],
+        ["git", "add", "."],
+        ["git", "commit", "-m", "baseline"],
+    ):
+        subprocess.run(cmd, cwd=root, check=True, capture_output=True)
+
+
+def test_warm_dirty_check_parity_without_double_full_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Warm dirty checks match cold results and resolve the baseline scoped once."""
+    from blastradius import resolver as resolver_mod
+    from blastradius import snapshot_service as snapshots
+    from blastradius.repo_contract_checks import run_repo_contract_checks
+
+    repo = tmp_path / "dirty_repo"
+    _write_dirty_repo(repo)
+    _git_commit(repo)
+
+    snapshots.ensure_graph_state(repo)
+    (repo / "backend/service.py").write_text(
+        "def render(item, *, theme):\n    return str(item)\n", encoding="utf-8"
+    )
+    (repo / "backend/app.py").write_text(
+        "from fastapi import FastAPI\napp = FastAPI()\n"
+        '@app.get("/records-v2")\ndef list_records():\n    return []\n',
+        encoding="utf-8",
+    )
+    (repo / "web/src/Card.tsx").write_text(
+        "interface Props { title: string }\n"
+        "export function Card({ title }: Props) { return <div>{title}</div>; }\n",
+        encoding="utf-8",
+    )
+
+    snapshots._graph_cache.clear()
+    snapshots._disk_entries_cache.clear()
+    snapshots._stat_cache.clear()
+    cold = run_repo_contract_checks(repo, persist_cache=False)
+
+    snapshots._graph_cache.clear()
+    snapshots._disk_entries_cache.clear()
+    snapshots._stat_cache.clear()
+    real_resolve = resolver_mod.resolve_references
+    real_snapshot_resolve = snapshots.resolve_references
+    counts = {"full": 0, "scoped": 0}
+
+    def tracking(facts, *args, **kwargs):
+        if kwargs.get("restrict_call_sources") is None:
+            counts["full"] += 1
+        else:
+            counts["scoped"] += 1
+        return real_resolve(facts, *args, **kwargs)
+
+    def tracking_snapshot(facts, *args, **kwargs):
+        counts["full"] += 1
+        return real_snapshot_resolve(facts, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(resolver_mod, "resolve_references", tracking)
+        m.setattr(snapshots, "resolve_references", tracking_snapshot)
+        warm = run_repo_contract_checks(repo)
+
+    assert warm == cold
+    # One full resolve updates the edited graph; the HEAD baseline is scoped, not a
+    # second full-repo pass.
+    assert counts["full"] == 1
+    assert counts["scoped"] == 1
+
+
+def test_response_budget_longest_prefix_and_exact_boundary() -> None:
+    """Exponential+binary prefix search must not drop k in (good, total] or undercount sep."""
+    from blastradius.response_budget import (
+        _longest_fitting_prefix,
+        enforce_response_budget,
+        estimate_tokens,
+    )
+
+    for total in (0, 1, 2, 10, 17):
+        for target in range(total + 1):
+            got = _longest_fitting_prefix(total, lambda k, t=target: k <= t)
+            assert got == target
+
+    payload = {
+        "affected": [
+            {
+                "file": f"src/mod_{i}.py",
+                "line": i + 1,
+                "confidence": "direct",
+                "symbol": f"fn_{i}",
+            }
+            for i in range(10)
+        ],
+        "change_type": "modify",
+        "mutation_kind": "body",
+        "risk_level": "medium",
+        "risk_score": 42,
+        "risk_status": "available",
+        "total_affected": 10,
+        "total_contracts": 0,
+        "truncated": False,
+        "warnings": ["warn-1"],
+    }
+    for k in range(1, 10):
+        exact_payload = dict(payload)
+        exact_payload["truncated"] = True
+        exact_payload["omitted_direct_sites"] = 0
+        exact_payload["affected"] = payload["affected"][:k]
+        exact_tokens = estimate_tokens(exact_payload)
+        out = enforce_response_budget(payload, exact_tokens)
+        assert len(out["affected"]) == k
+        assert estimate_tokens(out) <= exact_tokens
+        assert out["warnings"] == ["warn-1"]

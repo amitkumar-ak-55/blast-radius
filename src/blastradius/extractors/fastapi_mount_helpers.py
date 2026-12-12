@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from blastradius.extractors.fastapi_helpers import _resolve_router_ref
+from blastradius.extractors.fastapi_helpers import RouterVarIndex, _resolve_router_ref
 from blastradius.extractors.fastapi_prefix import (
     ModuleResolver,
     StrEvalResult,
@@ -27,6 +27,7 @@ def expand_mount_helpers(
     resolve_module: Callable[[str, str], str | None] | None,
     env_writes: set[str],
     env_defaults: dict[str, set[str]],
+    router_index: RouterVarIndex | None = None,
 ) -> tuple[
     list[tuple[tuple[str, str], tuple[str, str], str, tuple[DependsRef, ...], str]],
     set[tuple[str, str]],
@@ -95,6 +96,7 @@ def expand_mount_helpers(
             child_key = _resolve_router_ref(
                 bound[helper.child_param][0], caller_file, file_facts, import_map,
                 module_index, resolve_rel_mod, resolve_module=resolve_module,
+                index=router_index,
             )
             if child_key is None:
                 continue

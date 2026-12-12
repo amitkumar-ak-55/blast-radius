@@ -184,7 +184,7 @@ def collect_git_diff(repo_root: Path) -> tuple[str, list[str]]:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=10,
+                timeout=60,
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:

@@ -223,7 +223,7 @@ def _run_check(
     try:
         proc = run_fn(
             command, cwd=str(cwd), stdin=subprocess.DEVNULL, capture_output=True,
-            text=True, encoding="utf-8", errors="replace", timeout=20 if is_tsc else 15,
+            text=True, encoding="utf-8", errors="replace", timeout=60,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:

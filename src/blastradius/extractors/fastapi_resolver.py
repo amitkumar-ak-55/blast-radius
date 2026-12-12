@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from blastradius.extractors.fastapi_helpers import (
     ModuleResolver as ModuleResolver,
+    RouterVarIndex as RouterVarIndex,
     _join_url_paths as _join_url_paths,
     _resolve_router_ref as _resolve_router_ref,
 )
@@ -102,6 +103,7 @@ def resolve_fastapi_pydantic(
     """Resolve FastAPI DI/factory edges, composed router prefixes, and Pydantic usage."""
     from blastradius.resolver import ResolvedEdge
 
+    router_index = RouterVarIndex.build(file_facts)
     edges: list[ResolvedEdge] = []
     factory_returns_map: dict[str, list[tuple[str, str]]] = {}
 
@@ -251,6 +253,7 @@ def resolve_fastapi_pydantic(
                 module_index,
                 resolve_rel_mod,
                 resolve_module=resolve_module,
+                index=router_index,
             )
             if child_key is None:
                 continue
@@ -272,7 +275,7 @@ def resolve_fastapi_pydantic(
 
     helper_mounts, helper_unresolved, helper_warnings = expand_mount_helpers(
         file_facts, import_map, module_index, resolve_rel_mod, resolve_module,
-        env_writes, env_defaults,
+        env_writes, env_defaults, router_index=router_index,
     )
     mounted_children.extend(helper_mounts)
     unresolved_routers.update(helper_unresolved)
@@ -331,7 +334,7 @@ def resolve_fastapi_pydantic(
         for rd in facts.route_declarations:
             r_key = _resolve_router_ref(
                 rd.router_var, posix_file, file_facts, import_map, module_index, resolve_rel_mod,
-                resolve_module=resolve_module,
+                resolve_module=resolve_module, index=router_index,
             ) or (posix_file, rd.router_var)
             rp_res = resolve_prefix_str(
                 rd.raw_path, posix_file, file_facts, import_map, module_index,

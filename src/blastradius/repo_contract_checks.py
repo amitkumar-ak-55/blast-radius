@@ -110,6 +110,45 @@ def _collect_import_aliases(
     return aliases
 
 
+def _baseline_needs_ownership(
+    base_facts: dict[str, Any], targets: set[str]
+) -> bool:
+    """Return True when pre-edit target facts can change service boundaries."""
+    config_names = {
+        "pyproject.toml",
+        "package.json",
+        "Dockerfile",
+    }
+    config_prefixes = (
+        "next.config.",
+        "vite.config.",
+        "tsconfig.",
+        "jsconfig.",
+    )
+    for rel in targets:
+        name = rel.rsplit("/", 1)[-1]
+        if name in config_names or name.startswith(config_prefixes):
+            return True
+        facts = base_facts.get(rel)
+        if facts is None:
+            continue
+        if (
+            facts.route_declarations
+            or facts.router_inits
+            or facts.router_mounts
+            or facts.mount_helpers
+            or facts.mount_helper_calls
+            or facts.next_rewrites
+        ):
+            return True
+        if any(
+            ep.protocol == "http" and ep.role == "server"
+            for ep in facts.contract_endpoints
+        ):
+            return True
+    return False
+
+
 def _collect_git_status_targets(git_bin: str, repo_root: Path) -> tuple[bool, set[str]]:
     """Return ``(ok, dirty_or_untracked_paths)`` ignoring ``.blastradius/``."""
     found: set[str] = set()
@@ -307,13 +346,29 @@ def run_repo_contract_checks(
     base_server_eps: tuple[ContractEndpoint, ...] | None = None
     base_ownership = None
     base_res = None
+    scoped_baseline = (
+        set(targets)
+        if targets and baseline_dir is None and baseline_sources is None
+        else None
+    )
     if base_facts is curr_facts:
         base_res = curr_res
         base_ownership = ownership
         base_server_eps = curr_server_eps
     elif base_facts is not None:
-        base_res = resolve_references(base_facts, repo_root=base_root)
-        base_ownership = build_ownership_index(base_facts, base_root)
+        base_res = resolve_references(
+            base_facts,
+            repo_root=base_root,
+            restrict_call_sources=scoped_baseline,
+        )
+        if scoped_baseline is not None and not _baseline_needs_ownership(
+            base_facts, scoped_baseline
+        ):
+            # Ordinary source edits leave every service boundary unchanged, so the
+            # current ownership index is also the pre-edit index.
+            base_ownership = ownership
+        else:
+            base_ownership = build_ownership_index(base_facts, base_root)
         base_server_eps = mounted_server_endpoints(base_facts.values(), base_res.resolved_routes)
 
     findings: list[ContractFinding] = list(unreadable_findings)
