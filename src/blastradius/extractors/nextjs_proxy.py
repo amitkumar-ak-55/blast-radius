@@ -58,7 +58,7 @@ def parse_app_router_catchall(file_posix: str) -> tuple[str, str] | None:
     match = _CATCHALL_SEG_RE.match(parts[-2])
     if match is None or "app" not in parts[:-2]:
         return None
-    app_idx = parts.index("app")
+    app_idx = max(i for i, part in enumerate(parts[:-2]) if part == "app")
     prefix_segs: list[str] = []
     for seg in parts[app_idx + 1 : -2]:
         if seg.startswith("(") and seg.endswith(")"):
@@ -149,10 +149,19 @@ def _is_param_join(
         return False
     obj = _unwrap_expr(obj)
     if obj.type == "identifier":
-        return _text(obj, src_bytes) == param_name
+        if _text(obj, src_bytes) != param_name:
+            return False
+        source = src_bytes.decode("utf-8", errors="replace")
+        pattern = (
+            rf"\b(?:const|let|var)\s*\{{[^}}]*\b{re.escape(param_name)}\b[^}}]*\}}"
+            r"\s*=\s*(?:await\s+)?(?:\w+\.)?params\b"
+        )
+        return re.search(pattern, source) is not None
     if obj.type == "member_expression":
         tail = obj.child_by_field_name("property")
-        return tail is not None and _text(tail, src_bytes) == param_name
+        receiver = obj.child_by_field_name("object")
+        return (tail is not None and _text(tail, src_bytes) == param_name
+                and receiver is not None and _text(receiver, src_bytes) == "params")
     return False
 
 

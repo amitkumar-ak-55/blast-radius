@@ -19,7 +19,7 @@ def _load_git_head_source(repo_root: Path, rel_file: str) -> str | None:
         return None
     try:
         proc = subprocess.run(
-            [git_bin, "-C", str(repo_root), "show", f"HEAD:{rel_file}"],
+            [git_bin, "-C", str(repo_root), "show", f"HEAD:{_git_show_path(repo_root, rel_file)}"],
             capture_output=True,
             check=False,
             timeout=10,
@@ -42,6 +42,19 @@ def _parse_text_facts(rel_file: str, text: str) -> FileFacts:
 
         return parse_ts_source(rel_file, norm, lines)
     return parse_python_source(rel_file, norm, lines)
+
+
+def _git_show_path(repo_root: Path, rel_file: str) -> str:
+    """Map a selected subdirectory's relative path to the git tree root."""
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--show-prefix"],
+        capture_output=True, check=False, timeout=10,
+    )
+    prefix = (
+        proc.stdout.decode("utf-8", errors="replace").rstrip("\r\n")
+        if proc.returncode == 0 else ""
+    )
+    return prefix + rel_file
 
 
 def _collect_import_aliases(
@@ -154,22 +167,28 @@ def _collect_git_status_targets(git_bin: str, repo_root: Path) -> tuple[bool, se
     found: set[str] = set()
     try:
         proc = subprocess.run(
-            [git_bin, "--no-optional-locks", "-C", str(repo_root), "status", "--porcelain", "-z"],
+            [git_bin, "-c", "core.quotepath=false", "--no-optional-locks", "-C", str(repo_root),
+             "status", "--porcelain", "-z", "--untracked-files=all", "--", "."],
             capture_output=True,
             check=False,
             timeout=10,
         )
         if proc.returncode != 0:
             return False, set()
+        prefix = _git_show_path(repo_root, "")
         entries = iter(proc.stdout.decode("utf-8").split("\0"))
         for entry in entries:
             if not entry:
                 continue
             path_str = entry[3:]
+            if prefix and path_str.startswith(prefix):
+                path_str = path_str[len(prefix):]
             if path_str != ".blastradius" and not path_str.startswith(".blastradius/"):
                 found.add(path_str)
             if "R" in entry[:2] or "C" in entry[:2]:
                 extra = next(entries)
+                if prefix and extra.startswith(prefix):
+                    extra = extra[len(prefix):]
                 if extra and extra != ".blastradius" and not extra.startswith(".blastradius/"):
                     found.add(extra)
         return True, found
@@ -309,6 +328,11 @@ def run_repo_contract_checks(
                     found_any = True
                 elif (snap := load_pre_edit_snapshot(repo_root, rel)) is not None:
                     cand_facts[rel] = snap["facts"]
+                    if isinstance(snap.get("source"), str):
+                        base_sources[rel] = snap["source"]
+                    found_any = True
+                elif _git_commit_exists(git_bin, repo_root) if git_bin is not None else False:
+                    cand_facts.pop(rel, None)
                     found_any = True
             if found_any:
                 base_facts = cand_facts
@@ -399,16 +423,6 @@ def run_repo_contract_checks(
 
     deleted_files = set(base_sources) - set(curr_facts)
     aliases_by_file = _collect_import_aliases(curr_facts, curr_res, deleted_files)
-    if base_facts is not None and base_res is not None:
-        base_aliases = (
-            aliases_by_file
-            if base_res is curr_res
-            else _collect_import_aliases(base_facts, base_res, deleted_files)
-        )
-        if base_aliases is not aliases_by_file:
-            for cf, mp in base_aliases.items():
-                for loc, tgt_pair in mp.items():
-                    aliases_by_file.setdefault(cf, {}).setdefault(loc, tgt_pair)
 
     py_consumers: dict[str, str] = {}
     ts_consumers: dict[str, str] = {}

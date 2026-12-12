@@ -109,6 +109,8 @@ def parse_modified_lines(modified_lines: int | list[int] | str) -> list[int]:
             raise ValueError(f"Line number must be >= 1, got {modified_lines}")
         return [modified_lines]
     if isinstance(modified_lines, list):
+        if any(type(line) is not int for line in modified_lines):
+            raise ValueError("modified_lines list items must be integers")
         if not modified_lines:
             raise ValueError("modified_lines list must not be empty")
         parsed = sorted({int(x) for x in modified_lines})
@@ -271,10 +273,16 @@ def _collect_lexical_rename_hits(
                         ],
                     )
         for mock in facts.mock_refs:
-            if mock.target_module.lstrip("./") in (file_stem, posix_file) or any(
-                mock.target_module.endswith("/" + file_stem.rsplit("/", 1)[-1])
-                for _ in (0,)
-            ):
+            target_module = mock.target_module.replace("\\", "/")
+            if target_module.startswith("."):
+                import posixpath
+
+                target_module = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(fpath), target_module)
+                )
+            else:
+                target_module = target_module.lstrip("/")
+            if target_module in (file_stem, posix_file):
                 key = (fpath, mock.enclosing_function or None, mock.line)
                 if key not in merged:
                     qn = (

@@ -83,7 +83,9 @@ def _inspect_component_params(
         if not ok:
             return _JsxPropsContract("indeterminate", reason=rsn)
         return _JsxPropsContract(
-            "closed", frozenset(req - defaulted), allowed, frozenset(read_props)
+            "closed", frozenset(req - defaulted),
+            frozenset(set(allowed) | ({"children"} if fc_type_node is not None else set())),
+            frozenset(read_props)
         )
     if filepath.endswith((".jsx", ".js")):
         return _JsxPropsContract("untyped", read_props=frozenset(read_props))
@@ -127,6 +129,11 @@ def _collect_jsx_components(
                     )
                 elif (val := child.child_by_field_name("value")) and val.type == "identifier":
                     default_refs.append(ts_node_text(val, src))
+                elif val is not None and val.type == "call_expression":
+                    ft = ts_node_text(val.child_by_field_name("function") or val, src)
+                    out["default"] = _JsxPropsContract(
+                        "indeterminate", reason=f"wrapped_component:{ft}"
+                    )
             elif child.child_by_field_name("source") is None:
                 ec = next((c for c in child.named_children if c.type == "export_clause"), None)
                 if ec is not None:

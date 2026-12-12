@@ -158,8 +158,6 @@ def build_ownership_index(
         for rewrite in facts.next_rewrites:
             hint = _rewrite_corroborated_service(rewrite, service_ports)
             rewrites_acc.setdefault(frontend_root, []).append((rewrite, hint or ""))
-            if hint is not None:
-                index.frontend_service_hint.setdefault(frontend_root, hint)
     if repo_root is not None:
         from blastradius.extractors.nextjs_helpers import load_contained_next_rewrites
 
@@ -178,9 +176,11 @@ def build_ownership_index(
             for rewrite in load_contained_next_rewrites(repo_root, cfg):
                 hint = _rewrite_corroborated_service(rewrite, service_ports)
                 rewrites_acc.setdefault(frontend_root, []).append((rewrite, hint or ""))
-                if hint is not None:
-                    index.frontend_service_hint.setdefault(frontend_root, hint)
     index.frontend_rewrites = {k: tuple(v) for k, v in rewrites_acc.items()}
+    for root, rules in index.frontend_rewrites.items():
+        hints = {hint for _, hint in rules if hint}
+        if len(hints) == 1:
+            index.frontend_service_hint[root] = next(iter(hints))
     return index
 
 
@@ -268,7 +268,7 @@ def _infer_proxy_app_roots(
         if _match_enclosing_dir(posix_file, existing_cfg_dirs) is not None:
             continue
         parts = posix_file.split("/")
-        app_idx = parts.index("app")
+        app_idx = max(i for i, part in enumerate(parts) if part == "app")
         root_end = app_idx - 1 if app_idx > 0 and parts[app_idx - 1] == "src" else app_idx
         inferred.add("/".join(parts[:root_end]) or ".")
     return inferred

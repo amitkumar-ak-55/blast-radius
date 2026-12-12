@@ -1,5 +1,6 @@
 """Shared repository snapshots for verification and graph queries."""
 import hashlib
+import os
 import sys
 import time
 from collections.abc import Callable, Iterable
@@ -22,7 +23,7 @@ from blastradius.cache import (
 from blastradius.config_io import read_contained_config_bytes
 from blastradius.graph import BlastGraph, build_graph
 from blastradius.indexer import MAX_FILE_BYTES, SKIP_DIRS, FileFacts, index_repo, iter_source_files
-from blastradius.indexer import parse_file, posix_rel
+from blastradius.indexer import _is_link_or_junction, parse_file, posix_rel
 from blastradius.resolver import iter_ts_config_files, resolve_references
 from blastradius.service_ownership import _find_app_configs
 
@@ -77,8 +78,9 @@ def _collect_current_file_states(
     *,
     prior_stats: dict[str, tuple[int, int, str]] | None = None,
     racy_cutoff_ns: int = 0,
+    bytes_out: dict[str, bytes] | None = None,
 ) -> tuple[dict[str, str], dict[str, Path], dict[str, tuple[int, int, str]]]:
-    """Collect hashes/paths, reusing cached SHA-256 when ``(mtime_ns, size)`` is unchanged."""
+    """Collect exact content hashes and paths for every indexable source file."""
     hashes: dict[str, str] = {}
     paths: dict[str, Path] = {}
     stats: dict[str, tuple[int, int, str]] = {}
@@ -90,16 +92,11 @@ def _collect_current_file_states(
             size = int(st.st_size)
             if size > MAX_FILE_BYTES:
                 file_hash = f"oversized:{size}"
-            elif (
-                prior_stats is not None
-                and (cached := prior_stats.get(rel)) is not None
-                and cached[0] == mtime_ns
-                and cached[1] == size
-                and mtime_ns < racy_cutoff_ns
-            ):
-                file_hash = cached[2]
             else:
-                file_hash = compute_file_hash(fpath)
+                raw = fpath.read_bytes()
+                file_hash = hashlib.sha256(raw).hexdigest()
+                if bytes_out is not None:
+                    bytes_out[rel] = raw
             hashes[rel] = file_hash
             paths[rel] = fpath
             stats[rel] = (mtime_ns, size, file_hash)
@@ -158,9 +155,12 @@ def _collect_config_hashes(repo_root: Path) -> dict[str, str]:
     # pyproject.toml drives pytest pythonpath (Python execution roots).
     _hash_file(repo_root / "pyproject.toml")
     # Dockerfile launch roots corroborate service ownership.
-    _hash_file(repo_root / "Dockerfile")
-    for sub in sorted(p for p in repo_root.iterdir() if p.is_dir() and p.name not in SKIP_DIRS):
-        _hash_file(sub / "Dockerfile")
+    for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS
+                             and not _is_link_or_junction(Path(dirpath) / d))
+        for filename in sorted(filenames):
+            if filename == "Dockerfile" or filename.startswith("Dockerfile."):
+                _hash_file(Path(dirpath) / filename)
 
     # vite.config.* / next.config.* at repo root (also catches root configs directly).
     for pattern in ("vite.config.", "next.config."):
@@ -219,6 +219,7 @@ def ensure_graph_state(
     now_ns = time.time_ns()
     current_config_hashes = _collect_config_hashes(repo_root)
     config_digest = _digest_pairs(current_config_hashes.items())
+    raw_sources: dict[str, bytes] = {}
 
     if root_key in _graph_cache:
         with _CACHE_LOCK:
@@ -228,6 +229,7 @@ def ensure_graph_state(
             repo_root,
             prior_stats=mem_stats,
             racy_cutoff_ns=mem_check_ns - _RACY_STAT_WINDOW_NS,
+            bytes_out=raw_sources,
         )
         changed, deleted = get_stale_files(mem_hashes, current_hashes)
         config_changed = mem_config_hashes != current_config_hashes
@@ -280,6 +282,7 @@ def ensure_graph_state(
             repo_root,
             prior_stats=disk_stats,
             racy_cutoff_ns=cache_mtime_ns - _RACY_STAT_WINDOW_NS,
+            bytes_out=raw_sources,
         )
         prior_hashes = {
             p: entry["hash"]
@@ -345,7 +348,7 @@ def ensure_graph_state(
             fpath = path_map.get(posix_path)
             if fpath is None:
                 continue
-            facts = parse_file(fpath, repo_root)
+            facts = parse_file(fpath, repo_root, raw_bytes=raw_sources.get(posix_path))
             if facts.parse_status == "parse_error_stale":
                 prior_facts, prior_hash = _prior_valid_facts(
                     posix_path, base_facts, disk_entries, prior_hashes

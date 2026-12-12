@@ -82,7 +82,7 @@ def _collect_sites_by_file(
             if isinstance(e, dict)
         }
         for obj in affected_objs:
-            if packed and (obj.file, obj.line, obj.function) not in packed:
+            if (obj.file, obj.line, obj.function) not in packed:
                 continue
             fn = obj.function or ""
             raw_sites = getattr(obj, "sites", None) or []
@@ -150,9 +150,11 @@ def project_blast_radius_compact(
         err: dict[str, Any] = {
             "error": full_res["error"],
             "total_affected": int(full_res.get("total_affected", 0)),
+            "truncated": bool(full_res.get("truncated", False)),
+            "risk_status": full_res.get("risk_status", "unavailable"),
+            "risk_level": full_res.get("risk_level"),
+            "risk_score": full_res.get("risk_score"),
         }
-        if full_res.get("truncated"):
-            err["truncated"] = True
         return err
 
     sites_by_file, has_cols = _collect_sites_by_file(
@@ -166,6 +168,7 @@ def project_blast_radius_compact(
     out: dict[str, Any] = {
         "sites_by_file": sites_by_file,
         "total_affected": int(full_res.get("total_affected", 0)),
+        "truncated": bool(full_res.get("truncated", False)),
     }
     if has_cols:
         out["col_encoding"] = "utf8_bytes"
@@ -194,7 +197,7 @@ def project_blast_radius_compact(
             if opt == "omitted_direct_sites":
                 out[opt] = int(full_res[opt])
             elif opt == "truncated":
-                out[opt] = True
+                out[opt] = bool(full_res[opt])
             else:
                 out[opt] = full_res[opt]
 
@@ -264,7 +267,8 @@ def project_blast_radius_compact(
 def project_symbol_context_compact(full_res: dict[str, Any]) -> dict[str, Any]:
     """Project get_symbol_context into compact file-grouped form without caller duplication."""
     if "error" in full_res and not full_res.get("definitions"):
-        return {"error": full_res["error"], "symbol": full_res.get("symbol", "")}
+        return {"error": full_res["error"], "symbol": full_res.get("symbol", ""),
+                "truncated": bool(full_res.get("truncated", False))}
 
     defs_out = [
         {k: v for k, v in d.items() if v not in ("", [], {}, None, False) and k != "docstring"}
@@ -280,8 +284,8 @@ def project_symbol_context_compact(full_res: dict[str, Any]) -> dict[str, Any]:
         entry: dict[str, Any] = {"conf": c.get("confidence"), "line": c.get("line")}
         if c.get("edge_type"):
             entry["kind"] = c["edge_type"]
-        if c.get("function"):
-            entry["symbol"] = c["function"]
+        if c.get("enclosing_function") or c.get("function"):
+            entry["symbol"] = c.get("enclosing_function") or c.get("function")
         callers_by_file.setdefault(f, []).append(entry)
     for f in callers_by_file:
         callers_by_file[f].sort(key=lambda x: (x["line"], x.get("kind", "")))
@@ -291,6 +295,7 @@ def project_symbol_context_compact(full_res: dict[str, Any]) -> dict[str, Any]:
         "definitions": defs_out,
         "symbol": full_res.get("symbol", ""),
         "total_callers": int(full_res.get("total_callers", 0)),
+        "truncated": bool(full_res.get("truncated", False)),
     }
     for opt in ("ambiguous", "truncated", "warnings"):
         if full_res.get(opt):
@@ -303,6 +308,7 @@ def project_verify_compact(full_res: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {
         "baseline_status": full_res.get("baseline_status", "unavailable"),
         "typecheck_status": full_res.get("typecheck_status", "skipped"),
+        "truncated": bool(full_res.get("truncated", False)),
     }
     skipped_by_reason: dict[str, list[str]] = {}
     for item in full_res.get("typecheck_skipped_scope", []):

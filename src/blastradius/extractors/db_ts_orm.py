@@ -209,6 +209,11 @@ def extract_ts_db(
     refs: list[DbTableRef] = []
     definitions: list[Definition] = []
     drizzle_tables: dict[str, str] = {}
+    source_text = src_bytes.decode("utf-8", errors="replace")
+    prisma_client_imported = "@prisma/client" in source_text
+    prisma_binding = re.search(
+        r"\bimport\s*\{[^}]*\bprisma\b[^}]*\}\s*from\s*['\"]", source_text
+    ) is not None
 
     def _caller(scope_stack: list[str]) -> str:
         return f"{mod_prefix}.{'.'.join(scope_stack)}" if scope_stack else mod_prefix
@@ -351,7 +356,18 @@ def extract_ts_db(
 
             if parts is not None and len(parts) >= 3:
                 delegate, op = parts[-2], parts[-1]
-                if delegate and delegate[:1].islower() and op in _PRISMA_OPS:
+                receiver = ".".join(parts[:-2])
+                constructed_client = bool(
+                    prisma_client_imported
+                    and re.search(
+                        rf"\b(?:const|let|var)\s+{re.escape(receiver)}\s*=\s*new\s+PrismaClient\b",
+                        source_text,
+                    )
+                )
+                proven_prisma = (receiver == "prisma" and prisma_binding) or (
+                    prisma_client_imported and receiver in ("prisma", "this.prisma")
+                ) or constructed_client
+                if delegate and delegate[:1].islower() and op in _PRISMA_OPS and proven_prisma:
                     _add_ref(caller, ln, f"prisma:{delegate}", None, "query")
                     if args is not None:
                         _prisma_static_cols(

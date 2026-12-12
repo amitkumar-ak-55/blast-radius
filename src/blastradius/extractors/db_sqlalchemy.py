@@ -323,7 +323,7 @@ class _SqlAlchemyVisitor(ast.NodeVisitor):
         ):
             for arg in node.args:
                 if isinstance(arg, ast.Attribute) and isinstance(arg.value, ast.Name):
-                    self._add_ref(f"sym:{arg.value.id}", arg.attr, node.lineno, "query")
+                    self._add_ref(f"sym:{arg.value.id}.{arg.attr}", None, node.lineno, "query")
                 else:
                     expr = ast_expr_name(arg)
                     if expr and expr[:1].isupper():
@@ -334,7 +334,7 @@ class _SqlAlchemyVisitor(ast.NodeVisitor):
         if "." in raw and short in ("query", "get") and node.args:
             for arg in node.args[:1] if short == "get" else node.args:
                 if isinstance(arg, ast.Attribute) and isinstance(arg.value, ast.Name):
-                    self._add_ref(f"sym:{arg.value.id}", arg.attr, node.lineno, "query")
+                    self._add_ref(f"sym:{arg.value.id}.{arg.attr}", None, node.lineno, "query")
                 else:
                     expr = ast_expr_name(arg)
                     if expr and expr.rsplit(".", 1)[-1][:1].isupper():

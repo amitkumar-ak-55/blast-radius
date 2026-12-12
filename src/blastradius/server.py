@@ -54,6 +54,7 @@ from blastradius.cache import (
 from blastradius.coverage_map import merge_runtime_coverage_tests
 from blastradius.git_cochange import get_cochange_suggestions
 from blastradius.graph import BlastGraph
+from blastradius.indexer import read_source_file
 from blastradius.response_budget import enforce_response_budget
 from blastradius.risk import (
     assess_change_risk_result,
@@ -166,10 +167,16 @@ def resolve_repo_root(
         raise ValueError(f"repo_path is not a directory: {repo_path}")
 
     if mcp_roots:
-        for root in mcp_roots:
-            resolved = root.resolve()
-            if resolved.is_dir():
-                return resolved
+        valid = sorted({root.resolve() for root in mcp_roots if root.resolve().is_dir()},
+                       key=lambda p: str(p))
+        if hint_filepath and Path(hint_filepath).is_absolute():
+            matching = [p for p in valid if Path(hint_filepath).resolve().is_relative_to(p)]
+            if matching:
+                return max(matching, key=lambda p: len(p.parts))
+        if len(valid) == 1:
+            return valid[0]
+        if len(valid) > 1:
+            raise ValueError("Multiple MCP roots available; pass repo_path")
 
     env_root = os.environ.get("BLASTRADIUS_REPO_ROOT")
     if env_root:
@@ -215,7 +222,7 @@ async def _extract_mcp_roots(ctx: Any | None) -> list[Path]:
             return []
         result = await session.list_roots()
     except Exception as exc:
-        logger.debug("MCP session list_roots unavailable: %s", exc)
+        logger.warning("MCP session list_roots unavailable; using configured root: %s", exc)
         return []
 
     paths: list[Path] = []
@@ -255,7 +262,7 @@ def run_get_symbol_callers(
         result = get_symbol_callers_result(
             symbol_name, graph, scope=norm_scope, cap=cap, repo_root=repo_root
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "ambiguous": False,
             "callers": [],
@@ -286,12 +293,12 @@ def run_get_blast_radius(
     view: str = "summary",
 ) -> dict[str, Any]:
     """Synchronous implementation of consolidated ``get_blast_radius``."""
-    if view not in ("summary", "evidence", "patch"):
-        return {"error": "view must be summary, evidence, or patch", "truncated": False}
     compact_view = cast(Literal["summary", "evidence", "patch"], view)
     repo_root_resolved: Path | None = None
     prediction_objs: list[Any] | None = None
     try:
+        if view not in ("summary", "evidence", "patch"):
+            raise ValueError("view must be summary, evidence, or patch")
         repo_root = resolve_repo_root(
             repo_path, mcp_roots=mcp_roots, hint_filepath=filepath
         )
@@ -374,6 +381,7 @@ def run_get_blast_radius(
                 rel_filepath,
                 target_hash,
                 target_facts,
+                source=read_source_file(repo_root / rel_filepath, repo_root)[1],
                 modified_lines=parsed_lines,
                 change_type=change_type,
                 mutation_kind=mutation_kind,
@@ -386,7 +394,7 @@ def run_get_blast_radius(
                 high_fan_in_files=high_fan_in,
             ):
                 warnings.append("could not persist pre-edit baseline")
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         error_payload: dict[str, Any] = {
             "affected": [],
             "blind_spots": [],
@@ -465,7 +473,7 @@ def run_get_symbol_context(
             cap=cap,
             repo_root=repo_root,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "ambiguous": False,
             "callers": [],
@@ -496,7 +504,7 @@ def run_get_type_definition(
             raise ValueError("symbol must not be empty")
         graph, warnings = ensure_graph(repo_root)
         result = get_type_definition_result(symbol, graph, cap=cap)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "definitions": [],
             "error": str(exc),
@@ -519,7 +527,7 @@ def run_trace_error(
         repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
         graph, graph_warnings = ensure_graph(repo_root)
         result = trace_error_result(traceback_text, graph, repo_root=repo_root, cap=cap)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "callers": [],
             "error": str(exc),
@@ -557,7 +565,7 @@ def run_get_architecture_view(
             cap=cap,
             layer_rules=layer_rules,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "error": str(exc),
             "items": [],
@@ -595,7 +603,7 @@ def run_assess_change_risk(
             repo_root=repo_root,
             calibrated=calibrated,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "affected": [],
             "calibrated": False,
@@ -651,7 +659,7 @@ def run_verify_edit_impact(
             cap=cap,
         )
         result["stale_files"] = stale_files
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "actual_changed_files": [],
             "actual_failed_files": [],
@@ -700,7 +708,7 @@ def run_get_calibration_status(
     try:
         repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
         result = get_calibration_status_result(repo_root)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "active": False,
             "calibrated_weights": {},
@@ -735,7 +743,7 @@ def run_get_hidden_contracts(
             repo_root=repo_root,
             cap=cap,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "contracts": [],
             "error": str(exc),

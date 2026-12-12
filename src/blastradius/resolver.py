@@ -761,9 +761,11 @@ def _build_reverse_importers(
     file_facts: dict[str, FileFacts],
     module_index: dict[str, str],
     ts_configs: list[tuple[str, str, dict[str, list[str]]]],
+    contexts: dict[str, PythonExecutionContext] | None = None,
 ) -> dict[str, set[str]]:
     """Map each file to the files that import or re-export from it."""
     dependents: dict[str, set[str]] = {f: set() for f in file_facts}
+    contexts = contexts or {}
     for posix_file, facts in sorted(file_facts.items()):
         targets: set[str] = set()
         if facts.language == "typescript":
@@ -777,7 +779,13 @@ def _build_reverse_importers(
             for imp in facts.imports:
                 if imp.is_from:
                     resolved_module = _resolve_relative_import(posix_file, imp.module)
-                    target = module_index.get(resolved_module) if resolved_module else None
+                    context = contexts.get(posix_file)
+                    target = (
+                        _resolve_module_in_context(context, resolved_module, file_facts,
+                                                   module_index)
+                        if resolved_module and context is not None
+                        else module_index.get(resolved_module) if resolved_module else None
+                    )
                     if target is not None:
                         targets.add(target)
                     continue
@@ -785,7 +793,12 @@ def _build_reverse_importers(
                     target_mod = (
                         mod_name if mod_name in module_index else mod_name.split(".")[0]
                     )
-                    target = module_index.get(target_mod)
+                    context = contexts.get(posix_file)
+                    target = (
+                        _resolve_module_in_context(context, target_mod, file_facts,
+                                                   module_index)
+                        if context is not None else module_index.get(target_mod)
+                    )
                     if target is not None:
                         targets.add(target)
         for target in targets:
@@ -812,8 +825,8 @@ def _build_import_map(
     if ts_configs is None:
         ts_configs = _load_ts_path_config(repo_root)
     ts_exports = _init_ts_exports(file_facts)
-    dependents = _build_reverse_importers(file_facts, module_index, ts_configs)
     contexts = contexts or {}
+    dependents = _build_reverse_importers(file_facts, module_index, ts_configs, contexts)
 
     queue: deque[str] = deque(sorted(file_facts))
     queued: set[str] = set(queue)

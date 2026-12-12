@@ -542,7 +542,14 @@ def test_stdio_per_call_compact_views(tmp_path: Path) -> None:
     assert evidence["source"]
     assert patch_view["windows_by_file"]
     assert "groups" not in patch_view
-    assert invalid == {"error": "view must be summary, evidence, or patch", "truncated": False}
+    assert invalid == {
+        "error": "view must be summary, evidence, or patch",
+        "truncated": False,
+        "risk_status": "unavailable",
+        "risk_level": None,
+        "risk_score": None,
+        "total_affected": 0,
+    }
     assert repeated == summary
     overhead = measure_mcp_schema_overhead()
     assert overhead["tool_count"] == 5

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import fnmatch
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -282,7 +283,7 @@ def _load_gitignore_rules(repo_root: Path) -> list[tuple[str, bool, bool]]:
         if not line:
             continue
         dir_only = line.endswith("/")
-        line = line.strip("/")
+        line = line.rstrip("/")
         if line:
             rules.append((line, negated, dir_only))
     return rules
@@ -299,19 +300,29 @@ def _is_gitignored(
     name = _pure_name(rel_posix)
     ignored = False
     for pattern, negated, dir_only in rules:
+        anchored = pattern.startswith("/")
+        clean = pattern.lstrip("/")
         if dir_only and not is_dir:
-            # Also match paths inside an ignored directory
-            parts = rel_posix.split("/")[:-1]
-            matched = any(fnmatch.fnmatchcase(part, pattern) for part in parts)
-        elif "/" in pattern:
-            matched = fnmatch.fnmatchcase(rel_posix, pattern)
+            parents = ["/".join(rel_posix.split("/")[:i])
+                       for i in range(1, len(rel_posix.split("/")))]
+            matched = any(_gitignore_match(parent, clean, anchored) for parent in parents)
+        elif "/" in clean or anchored:
+            matched = _gitignore_match(rel_posix, clean, anchored)
         else:
-            matched = fnmatch.fnmatchcase(name, pattern) or any(
-                fnmatch.fnmatchcase(part, pattern) for part in rel_posix.split("/")
+            matched = fnmatch.fnmatchcase(name, clean) or any(
+                fnmatch.fnmatchcase(part, clean) for part in rel_posix.split("/")
             )
         if matched:
             ignored = not negated
     return ignored
+
+
+def _gitignore_match(rel_posix: str, pattern: str, anchored: bool) -> bool:
+    """Match a path pattern with single stars confined to one segment."""
+    regex = re.escape(pattern).replace(r"\*\*", ".*").replace(r"\*", "[^/]*")
+    if anchored or "/" in pattern:
+        return re.fullmatch(regex, rel_posix) is not None
+    return any(re.fullmatch(regex, part) for part in rel_posix.split("/"))
 
 
 def _pure_name(rel_posix: str) -> str:
@@ -325,7 +336,15 @@ def _is_link_or_junction(path: Path) -> bool:
     if path.is_symlink():
         return True
     is_junc = getattr(os.path, "isjunction", None)
-    return bool(is_junc(path)) if is_junc is not None else False
+    if is_junc is not None:
+        return bool(is_junc(path))
+    try:
+        import stat
+
+        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+        return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+    except OSError:
+        return False
 
 
 def _iter_files_git(
@@ -469,6 +488,7 @@ def _iter_files_walk(repo_root: Path, extensions: tuple[str, ...]) -> list[Path]
     files: list[Path] = []
     seen_dirs: set[str] = set()
     seen_files: set[str] = set()
+    repo_root_resolved = repo_root.resolve()
 
     for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
         dp = Path(dirpath)
@@ -478,7 +498,7 @@ def _iter_files_walk(repo_root: Path, extensions: tuple[str, ...]) -> list[Path]
             print(f"[blastradius] warning: cannot resolve directory {dp}: {exc}", file=sys.stderr)
             dirnames.clear()
             continue
-        if real_dir in seen_dirs:
+        if not Path(real_dir).is_relative_to(repo_root_resolved) or real_dir in seen_dirs:
             dirnames.clear()
             continue
         seen_dirs.add(real_dir)
@@ -488,7 +508,7 @@ def _iter_files_walk(repo_root: Path, extensions: tuple[str, ...]) -> list[Path]
             if should_skip_dir(d):
                 continue
             sub_path = dp / d
-            if sub_path.is_symlink():
+            if _is_link_or_junction(sub_path):
                 # Never follow directory symlinks during the fallback walk.
                 continue
             rel = posix_rel(sub_path, repo_root)
@@ -504,7 +524,7 @@ def _iter_files_walk(repo_root: Path, extensions: tuple[str, ...]) -> list[Path]
             rel = posix_rel(fpath, repo_root)
             if _is_gitignored(rel, is_dir=False, rules=rules):
                 continue
-            if fpath.is_symlink():
+            if _is_link_or_junction(fpath):
                 try:
                     resolved = fpath.resolve()
                 except OSError as exc:
@@ -1359,7 +1379,7 @@ class _FactExtractor(ast.NodeVisitor):
 
 
 def read_source_file(
-    filepath: Path, repo_root: Path
+    filepath: Path, repo_root: Path, raw_bytes: bytes | None = None
 ) -> tuple[str, str | None, list[str], list[str]]:
     """Validate containment, size, binary NULs, and UTF-8 decoding for a source file.
 
@@ -1383,14 +1403,14 @@ def read_source_file(
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
         return posix, None, [], [msg]
 
-    posix = posix_rel(filepath, repo_root)
+    posix = posix_rel(resolved_path, repo_root_resolved)
     try:
         size = filepath.stat().st_size
         if size > MAX_FILE_BYTES:
             msg = f"skipping oversized file {posix} ({size} bytes)"
             print(f"[blastradius] warning: {msg}", file=sys.stderr)
             return posix, None, [], [msg]
-        raw = filepath.read_bytes()
+        raw = raw_bytes if raw_bytes is not None else filepath.read_bytes()
     except OSError as exc:
         msg = f"cannot read {posix}: {exc}"
         print(f"[blastradius] warning: {msg}", file=sys.stderr)
@@ -1491,9 +1511,11 @@ def parse_python_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     return extractor.facts
 
 
-def parse_file(filepath: Path, repo_root: Path) -> FileFacts:
+def parse_file(
+    filepath: Path, repo_root: Path, raw_bytes: bytes | None = None
+) -> FileFacts:
     """Parse a single Python or TypeScript/JS file into normalized FileFacts."""
-    posix, source, lines, warnings = read_source_file(filepath, repo_root)
+    posix, source, lines, warnings = read_source_file(filepath, repo_root, raw_bytes)
     lang = language_for_file(posix)
     if source is None:
         return FileFacts(file=posix, language=lang, warnings=warnings)
