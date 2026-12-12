@@ -1,0 +1,233 @@
+"""Compact binary snapshot serialization for ResolutionResult and OwnershipIndex."""
+
+from __future__ import annotations
+
+from typing import Any, Literal, cast
+
+from blastradius.cache_codec import compact_dataclass, decode_compact_endpoint
+from blastradius.extractors.db_resolver import DbContractRecord
+from blastradius.extractors.models import (
+    NextRewrite,
+    deserialize_component_prop_spec,
+    deserialize_pydantic_model,
+    deserialize_structured_type,
+)
+from blastradius.extractors.nextjs_resolver import BoundaryViolation
+from blastradius.http_wrapper_trace import TracedHttpCall
+from blastradius.resolver import ResolutionResult, ResolvedEdge
+from blastradius.service_ownership import OwnershipIndex
+
+RESOLVED_MAGIC = b"BRRS"
+
+
+def _pack_edge(e: ResolvedEdge) -> list[Any]:
+    row: list[Any] = [
+        e.source_file,
+        e.source_name,
+        e.source_line,
+        e.target_file,
+        e.target_name,
+        e.edge_type,
+        e.confidence,
+        e.snippet,
+        e.is_mock,
+        e.source_key,
+        e.target_key,
+        e.candidate_group,
+    ]
+    defaults = ("", False, "", "", "")
+    trim = len(row)
+    while trim > 7 and row[trim - 1] == defaults[trim - 8]:
+        trim -= 1
+    return row[:trim]
+
+
+def _unpack_edge(row: list[Any]) -> ResolvedEdge:
+    padded = list(row) + ["", False, "", "", ""][max(0, len(row) - 7) :]
+    return ResolvedEdge(
+        source_file=str(padded[0]),
+        source_name=str(padded[1]),
+        source_line=int(padded[2]),
+        target_file=str(padded[3]),
+        target_name=str(padded[4]),
+        edge_type=str(padded[5]),
+        confidence=str(padded[6]),
+        snippet=str(padded[7]),
+        is_mock=bool(padded[8]),
+        source_key=str(padded[9]),
+        target_key=str(padded[10]),
+        candidate_group=str(padded[11]),
+    )
+
+
+def serialize_resolved_snapshot(
+    facts_digest: str,
+    config_digest: str,
+    resolution: ResolutionResult,
+    ownership: OwnershipIndex,
+) -> dict[str, Any]:
+    """Serialize a full ResolutionResult and OwnershipIndex compactly for ``resolved.bin``."""
+    return {
+        "facts_digest": facts_digest,
+        "config_digest": config_digest,
+        "edges": [_pack_edge(e) for e in resolution.edges],
+        "reexport_aliases": resolution.reexport_aliases,
+        "candidate_targets": {
+            k: [[n, f] for n, f in v] for k, v in resolution.candidate_targets.items()
+        },
+        "resolved_routes": [
+            [k[0], k[1], k[2], [compact_dataclass(ep) for ep in eps]]
+            for k, eps in sorted(resolution.resolved_routes.items())
+        ],
+        "pydantic_models": {
+            k: compact_dataclass(v) for k, v in resolution.pydantic_models.items()
+        },
+        "pydantic_models_by_key": {
+            k: compact_dataclass(v) for k, v in resolution.pydantic_models_by_key.items()
+        },
+        "jsx_prop_slots": resolution.jsx_prop_slots,
+        "component_props": {
+            k: compact_dataclass(v) for k, v in resolution.component_props.items()
+        },
+        "component_props_by_key": {
+            k: compact_dataclass(v) for k, v in resolution.component_props_by_key.items()
+        },
+        "extra_client_endpoints": [
+            compact_dataclass(ep) for ep in resolution.extra_client_endpoints
+        ],
+        "boundary_violations": [
+            [v.client_file, v.server_file, list(v.import_chain), v.severity, v.reason]
+            for v in resolution.boundary_violations
+        ],
+        "db_contracts": [compact_dataclass(r) for r in resolution.db_contracts],
+        "structured_types": {
+            k: compact_dataclass(v) for k, v in resolution.structured_types.items()
+        },
+        "structured_types_by_key": {
+            k: compact_dataclass(v) for k, v in resolution.structured_types_by_key.items()
+        },
+        "warnings": list(resolution.warnings),
+        "suppressed_client_sites": [
+            [f, ln] for f, ln in sorted(resolution.suppressed_client_sites)
+        ],
+        "client_rewrite_evidence": [
+            [k[0], k[1], k[2], k[3], dict(v)]
+            for k, v in sorted(resolution.client_rewrite_evidence.items())
+        ],
+        "traced_http_calls": [
+            [t.file, t.line, t.method, t.path, t.status, t.reason, t.receiver, t.symbol]
+            for t in resolution.traced_http_calls
+        ],
+        "has_traced_http_calls": resolution.has_traced_http_calls,
+        "ownership": {
+            "file_service": ownership.file_service,
+            "service_roots": sorted(ownership.service_roots),
+            "frontend_service_hint": ownership.frontend_service_hint,
+            "frontend_rewrites": {
+                k: [[rw.source, rw.destination, rw.file, rw.line, svc] for rw, svc in v]
+                for k, v in ownership.frontend_rewrites.items()
+            },
+            "frontend_root_of_file": ownership.frontend_root_of_file,
+        },
+    }
+
+
+def deserialize_resolved_snapshot(
+    data: dict[str, Any], facts_digest: str, config_digest: str
+) -> tuple[ResolutionResult, OwnershipIndex] | None:
+    """Reconstruct ``(ResolutionResult, OwnershipIndex)`` if digests match cleanly."""
+    if data.get("facts_digest") != facts_digest or data.get("config_digest") != config_digest:
+        return None
+    own_raw = data["ownership"]
+    ownership = OwnershipIndex()
+    ownership.file_service = {str(k): str(v) for k, v in own_raw["file_service"].items()}
+    ownership.service_roots = frozenset(str(s) for s in own_raw["service_roots"])
+    ownership.frontend_service_hint = {
+        str(k): str(v) for k, v in own_raw["frontend_service_hint"].items()
+    }
+    ownership.frontend_rewrites = {
+        str(k): tuple(
+            (NextRewrite(str(r[0]), str(r[1]), str(r[2]), int(r[3])), str(r[4])) for r in v
+        )
+        for k, v in own_raw["frontend_rewrites"].items()
+    }
+    ownership.frontend_root_of_file = {
+        str(k): str(v) for k, v in own_raw["frontend_root_of_file"].items()
+    }
+    res = ResolutionResult(
+        edges=[_unpack_edge(row) for row in data["edges"]],
+        reexport_aliases={str(k): str(v) for k, v in data["reexport_aliases"].items()},
+        candidate_targets={
+            str(k): [(str(n), str(f)) for n, f in v]
+            for k, v in data["candidate_targets"].items()
+        },
+        resolved_routes={
+            (str(r[0]), int(r[1]), str(r[2])): [decode_compact_endpoint(ep) for ep in r[3]]
+            for r in data["resolved_routes"]
+        },
+        pydantic_models={
+            k: deserialize_pydantic_model(v) for k, v in data["pydantic_models"].items()
+        },
+        pydantic_models_by_key={
+            k: deserialize_pydantic_model(v) for k, v in data["pydantic_models_by_key"].items()
+        },
+        jsx_prop_slots={str(k): str(v) for k, v in data["jsx_prop_slots"].items()},
+        component_props={
+            k: deserialize_component_prop_spec(v) for k, v in data["component_props"].items()
+        },
+        component_props_by_key={
+            k: deserialize_component_prop_spec(v)
+            for k, v in data["component_props_by_key"].items()
+        },
+        extra_client_endpoints=tuple(
+            decode_compact_endpoint(ep) for ep in data["extra_client_endpoints"]
+        ),
+        boundary_violations=tuple(
+            BoundaryViolation(
+                str(b[0]), str(b[1]), tuple(str(x) for x in b[2]), str(b[3]), str(b[4])
+            )
+            for b in data["boundary_violations"]
+        ),
+        db_contracts=tuple(
+            DbContractRecord(
+                table_name=str(r["table_name"]),
+                role=str(r["role"]),
+                file=str(r.get("file", "")),
+                line=int(r.get("line", 0)),
+                symbol=str(r.get("symbol", "")),
+                confidence=str(r.get("confidence", "")),
+                column_name=None if r.get("column_name") is None else str(r["column_name"]),
+                access_kind=str(r.get("access_kind", "")),
+            )
+            for r in data["db_contracts"]
+        ),
+        structured_types={
+            k: deserialize_structured_type(v) for k, v in data["structured_types"].items()
+        },
+        structured_types_by_key={
+            k: deserialize_structured_type(v) for k, v in data["structured_types_by_key"].items()
+        },
+        warnings=[str(w) for w in data["warnings"]],
+        suppressed_client_sites=frozenset(
+            (str(f), int(ln)) for f, ln in data["suppressed_client_sites"]
+        ),
+        client_rewrite_evidence={
+            (str(r[0]), int(r[1]), str(r[2]), str(r[3])): dict(r[4])
+            for r in data["client_rewrite_evidence"]
+        },
+        traced_http_calls=tuple(
+            TracedHttpCall(
+                str(t[0]),
+                int(t[1]),
+                str(t[2]),
+                str(t[3]),
+                cast(Literal["resolved", "indeterminate"], str(t[4])),
+                str(t[5]),
+                str(t[6]),
+                str(t[7]),
+            )
+            for t in data["traced_http_calls"]
+        ),
+        has_traced_http_calls=bool(data.get("has_traced_http_calls", True)),
+    )
+    return res, ownership

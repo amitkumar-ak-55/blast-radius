@@ -7,7 +7,6 @@ Prisma -> action -> client traversal, and cache round-trip at version 10.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from blastradius.cache import (
@@ -423,12 +422,14 @@ def test_cache_round_trip_version_10_and_crlf_bom_parity(tmp_path: Path) -> None
     assert crlf_action.has_use_server is True
     assert serialize_file_facts(base_action) == serialize_file_facts(crlf_action)
 
-    cache_raw = json.loads((crlf / ".blastradius" / "cache.json").read_text(encoding="utf-8"))
     from blastradius.cache import load_cache
+    from blastradius.cache_codec import CACHE_MAGIC, decode_binary_payload
 
-    cache_raw["files"] = load_cache(crlf)
-    assert cache_raw["_version"] == _CACHE_VERSION == 11
-    payload = cache_raw["files"]["app/actions.ts"]["facts"]
+    raw_bytes = (crlf / ".blastradius" / "cache.bin").read_bytes()
+    assert decode_binary_payload(raw_bytes, CACHE_MAGIC, _CACHE_VERSION) is not None
+    assert _CACHE_VERSION == 12
+    loaded_files = load_cache(crlf)
+    payload = loaded_files["app/actions.ts"]["facts"]
     assert payload["has_use_server"] is True
     assert payload["server_action_defs"]
     roundtrip = deserialize_file_facts(payload)
@@ -437,7 +438,7 @@ def test_cache_round_trip_version_10_and_crlf_bom_parity(tmp_path: Path) -> None
     assert roundtrip.server_action_defs[0].action_name == "createOrder"
     assert roundtrip.server_action_defs[0].line == 4
 
-    client_payload = cache_raw["files"]["app/order-form.tsx"]["facts"]
+    client_payload = loaded_files["app/order-form.tsx"]["facts"]
     client_roundtrip = deserialize_file_facts(client_payload)
     assert client_roundtrip.server_action_refs == graph_crlf._file_facts[
         "app/order-form.tsx"
@@ -446,11 +447,11 @@ def test_cache_round_trip_version_10_and_crlf_bom_parity(tmp_path: Path) -> None
     assert client_roundtrip.server_action_refs[0].line == 4
 
     # Deterministic: re-indexing the same CRLF/BOM repo yields byte-identical cache.
-    cached_text = (crlf / ".blastradius" / "cache.json").read_text(encoding="utf-8")
+    cached_bytes = (crlf / ".blastradius" / "cache.bin").read_bytes()
     _fresh(crlf)
     ensure_graph_state(crlf)
-    cached_again = (crlf / ".blastradius" / "cache.json").read_text(encoding="utf-8")
-    assert cached_text == cached_again
+    cached_again = (crlf / ".blastradius" / "cache.bin").read_bytes()
+    assert cached_bytes == cached_again
 
 
 def test_barrel_reexport_and_skipped_hook_destructuring(tmp_path: Path) -> None:

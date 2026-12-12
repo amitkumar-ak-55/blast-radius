@@ -28,6 +28,7 @@ from blastradius.extractors.nextjs_helpers import (
     _text,
     _unwrap_hoc,
 )
+from blastradius.extractors.nextjs_proxy import extract_app_router_proxy_rewrites
 from blastradius.extractors.nextjs_server_actions import extract_server_actions
 from blastradius.indexer import ContractEndpoint
 
@@ -300,7 +301,10 @@ def extract_nextjs_react(
             _walk(ch, scope_stack, kind_stack, is_exported=is_exported, is_default=is_default)
 
     _walk(root, [], [])
-    rewrites = _extract_next_rewrites(root, file_posix, src_bytes)
+    rewrites = [
+        *_extract_next_rewrites(root, file_posix, src_bytes),
+        *extract_app_router_proxy_rewrites(root, file_posix, src_bytes),
+    ]
     server_actions = extract_server_actions(root, file_posix, mod_prefix, src_bytes, lines)
 
     return NextJsExtraction(

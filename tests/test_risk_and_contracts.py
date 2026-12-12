@@ -70,9 +70,12 @@ def test_python_hidden_contracts_and_cache_roundtrip(tmp_path: Path) -> None:
     assert ("shared_state", "auth.TOKEN_CACHE") in kinds
     assert ("api_contract", "GET /api/items") in kinds
 
-    # Cache round-trip at _CACHE_VERSION == 10 (PR 3 adds shadowing facts).
-    cache_raw = json.loads((tmp_path / ".blastradius" / "cache.json").read_text(encoding="utf-8"))
-    assert cache_raw["_version"] == _CACHE_VERSION == 11
+    from blastradius.cache_codec import CACHE_MAGIC, decode_binary_payload
+
+    raw_bytes = (tmp_path / ".blastradius" / "cache.bin").read_bytes()
+    cache_raw = decode_binary_payload(raw_bytes, CACHE_MAGIC, _CACHE_VERSION)
+    assert cache_raw is not None
+    assert _CACHE_VERSION == 12
     assert len(load_cache(tmp_path)) >= 4
 
     _graph_cache.clear()

@@ -188,7 +188,7 @@ def test_incremental_cache_update_and_readonly_fallback(
 
     res1 = run_get_symbol_callers("foo", repo_path=str(tmp_path))
     assert res1["total_callers"] == 1
-    assert (tmp_path / ".blastradius" / "cache.json").is_file()
+    assert (tmp_path / ".blastradius" / "cache.bin").is_file()
     assert (tmp_path / ".blastradius" / ".gitignore").is_file()
 
     # Second call uses in-memory cache cleanly (no AttributeError!)
@@ -377,7 +377,7 @@ def test_atomic_cache_write_and_stderr_logging(
     monkeypatch.setattr(os, "replace", tracked_replace)
     run_get_symbol_callers("ping", repo_path=str(tmp_path))
 
-    assert any(dst.endswith("cache.json") for _, dst in replace_calls)
+    assert any(dst.endswith("cache.bin") for _, dst in replace_calls)
     assert (tmp_path / ".blastradius" / ".gitignore").read_text(encoding="utf-8") == "*\n"
     assert list((tmp_path / ".blastradius").glob("*.tmp")) == []
 

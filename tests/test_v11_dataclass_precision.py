@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -173,8 +172,12 @@ def test_cache_roundtrip_v9_structured_types(tmp_path: Path) -> None:
     )
     _fresh(repo)
     graph, _, _ = ensure_graph_state(repo)
-    raw = json.loads((repo / ".blastradius" / "cache.json").read_text(encoding="utf-8"))
-    assert raw["_version"] == _CACHE_VERSION == 11
+    from blastradius.cache_codec import CACHE_MAGIC, decode_binary_payload
+
+    raw_bytes = (repo / ".blastradius" / "cache.bin").read_bytes()
+    raw = decode_binary_payload(raw_bytes, CACHE_MAGIC, _CACHE_VERSION)
+    assert raw is not None
+    assert _CACHE_VERSION == 12
     facts = graph._file_facts["types_mod.py"]
     roundtrip = deserialize_file_facts(serialize_file_facts(facts))
     assert roundtrip.structured_types == facts.structured_types

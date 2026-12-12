@@ -358,6 +358,6 @@ def test_cache_v10_round_trip_preserves_shadowing_facts() -> None:
     raw = serialize_file_facts(facts)
     restored = deserialize_file_facts(raw)
 
-    assert _CACHE_VERSION == 11
+    assert _CACHE_VERSION == 12
     assert restored.calls[0].locally_shadowed is True
     assert restored.calls[0].raw_name == "work"

@@ -521,6 +521,14 @@ def trace_http_wrapper_calls(
         return out
 
     bound_transport_fetches: set[tuple[str, int]] = set()
+    from blastradius.extractors.nextjs_proxy import parse_app_router_catchall
+
+    proxy_fetches: set[tuple[str, int]] = {
+        (rel_f, rw.line)
+        for rel_f, ff in file_facts.items()
+        for rw in ff.next_rewrites
+        if rw.file == rel_f and parse_app_router_catchall(rel_f) is not None
+    }
     for file_adapters in adapters_by_file.values():
         for method_map in file_adapters.values():
             for am in method_map.values():
@@ -568,7 +576,10 @@ def trace_http_wrapper_calls(
                     ln, fn_txt = node.start_point[0] + 1, _text(fn_n, src)
                     nargs = args_n.named_children
                     if fn_txt == "fetch" and nargs:
-                        if (rel_file, ln) in bound_transport_fetches:
+                        if (
+                            (rel_file, ln) in bound_transport_fetches
+                            or (rel_file, ln) in proxy_fetches
+                        ):
                             pass
                         else:
                             sym_qn = _symbol_for_line(rel_file, ln, mod_prefix, file_facts)

@@ -15,12 +15,11 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from blastradius.indexer import FileFacts
 
-from blastradius.config_io import read_contained_config_bytes
 from blastradius.python_root_evidence import (
     RootEvidence,
     _discover_dockerfile_roots,
     _discover_pyproject_roots,
-    _discover_sys_path_evidence,
+    resolve_sys_path_evidence,
 )
 
 
@@ -65,22 +64,24 @@ def build_contexts(
     scoped to their enclosing directory.  ``[tool.pytest.ini_options].pythonpath``
     applies strictly to test files and never leaks into production resolution.
     """
-    repo_root = repo_root.resolve()
-    py_evidences, py_roots, py_warnings = _discover_pyproject_roots(repo_root)
-    docker_evidences, docker_roots, docker_warnings = _discover_dockerfile_roots(repo_root)
+    root_resolved = repo_root.resolve()
+    py_evidences, py_roots, py_warnings = _discover_pyproject_roots(root_resolved)
+    docker_evidences, docker_roots, docker_warnings = _discover_dockerfile_roots(root_resolved)
 
+    dir_cache: dict[str, str | None] = {}
     scope_contexts: dict[str, PythonExecutionContext] = {}
     for posix_file, facts in sorted(file_facts.items()):
         if facts.language != "python" or facts.parse_status != "ok":
             continue
-        data_bytes, reason = read_contained_config_bytes(repo_root, repo_root / posix_file)
-        if reason is not None or data_bytes is None:
+        if not facts.sys_path_mutations:
             continue
-        try:
-            source = data_bytes.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            continue
-        evidences, roots, warnings = _discover_sys_path_evidence(posix_file, source, repo_root)
+        evidences, roots, warnings = resolve_sys_path_evidence(
+            posix_file,
+            facts.sys_path_mutations,
+            root_resolved,
+            dir_cache=dir_cache,
+            root_resolved=root_resolved,
+        )
         if not evidences and not warnings:
             continue
         scope_dir = str(PurePosixPath(posix_file).parent)

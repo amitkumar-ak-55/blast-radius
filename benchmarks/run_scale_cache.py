@@ -58,7 +58,8 @@ def run(files: int) -> dict[str, object]:
                 len(cold.resolution.candidate_targets[edge.candidate_group])
                 for edge in cold.resolution.edges if edge.candidate_group
             ),
-            "cache_bytes": (root / ".blastradius" / "cache.json").stat().st_size,
+            "cache_bytes": (root / ".blastradius" / "cache.bin").stat().st_size,
+            "resolved_cache_bytes": (root / ".blastradius" / "resolved.bin").stat().st_size,
             "cold_warm_callers_equal": True,
             "hotspots": [
                 {"function": f"{Path(key[0]).name}:{key[1]}:{key[2]}",

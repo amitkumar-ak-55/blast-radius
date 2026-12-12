@@ -260,7 +260,7 @@ def _extract_rewrite_str(
             return "".join(resolved_parts).strip()
         if not allow_dynamic_origin:
             return ""
-        # Leading dynamic origin (${INTERNAL_URL}/:path* or http://${HOST}:8080/:path*):
+        # Leading dynamic origin (${ORIGIN}/:path* or http://${HOST}:8080/:path*):
         # allow only when all text before the unresolved substitution is scheme/host and
         # the remaining suffix is purely static starting with '/'.
         before = "".join(resolved_parts[:last_sub_idx]).strip()
@@ -277,17 +277,76 @@ def _extract_rewrite_str(
     return ""
 
 
+def _collect_rewrites_subtrees(
+    root: tree_sitter.Node, src_bytes: bytes
+) -> list[tree_sitter.Node]:
+    """Return AST subtrees belonging strictly to ``rewrites`` config entries/methods."""
+    top_defs: dict[str, tree_sitter.Node] = {}
+    for stmt in root.named_children:
+        target = (
+            stmt.child_by_field_name("declaration") if stmt.type == "export_statement" else stmt
+        )
+        if target is None:
+            continue
+        if target.type in ("function_declaration", "generator_function_declaration"):
+            nm = target.child_by_field_name("name")
+            if nm is not None:
+                top_defs[_text(nm, src_bytes)] = target
+        elif target.type in ("lexical_declaration", "variable_declaration"):
+            for d in target.named_children:
+                if d.type == "variable_declarator":
+                    nm = d.child_by_field_name("name")
+                    val = d.child_by_field_name("value")
+                    if nm is not None and nm.type == "identifier" and val is not None:
+                        top_defs[_text(nm, src_bytes)] = val
+
+    subtrees: list[tree_sitter.Node] = []
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        if cur.type == "method_definition":
+            nm = cur.child_by_field_name("name")
+            if nm is not None and _text(nm, src_bytes).strip() == "rewrites":
+                subtrees.append(cur)
+                continue
+        elif cur.type == "pair":
+            k = cur.child_by_field_name("key")
+            v = cur.child_by_field_name("value")
+            if (
+                k is not None
+                and v is not None
+                and _strip_quotes(_text(k, src_bytes)).strip() == "rewrites"
+            ):
+                if v.type == "identifier":
+                    target_def = top_defs.get(_text(v, src_bytes))
+                    if target_def is not None:
+                        subtrees.append(target_def)
+                else:
+                    subtrees.append(v)
+                continue
+        elif (
+            cur.type == "shorthand_property_identifier"
+            and _text(cur, src_bytes).strip() == "rewrites"
+        ):
+            target_def = top_defs.get("rewrites")
+            if target_def is not None:
+                subtrees.append(target_def)
+            continue
+        stack.extend(reversed(cur.named_children))
+    return subtrees
+
+
 def _extract_next_rewrites(
     root: tree_sitter.Node,
     file_posix: str,
     src_bytes: bytes,
 ) -> list[NextRewrite]:
-    """Extract static `{ source: '...', destination: '...' }` pairs from next.config.*."""
+    """Extract static ``{ source, destination }`` pairs inside ``rewrites`` blocks only."""
     rewrites: list[NextRewrite] = []
     if not posixpath.basename(file_posix).startswith("next.config."):
         return rewrites
     consts = _collect_str_consts(root, src_bytes)
-    stack = [root]
+    stack = _collect_rewrites_subtrees(root, src_bytes)
     while stack:
         cur = stack.pop()
         if cur.type == "object":

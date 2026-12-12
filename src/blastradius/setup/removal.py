@@ -30,10 +30,12 @@ from blastradius.setup.wizard import is_interactive, prompt_consent
 
 _CACHE_FILES = (
     ".blastradius/active_session.json",
+    ".blastradius/cache.bin",
     ".blastradius/cache.json",
     ".blastradius/calibration.json",
     ".blastradius/coverage_map.json",
     ".blastradius/git_cochange.json",
+    ".blastradius/resolved.bin",
 )
 _CACHE_DIRS = (".blastradius/sessions",)
 

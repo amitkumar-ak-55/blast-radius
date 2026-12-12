@@ -250,75 +250,86 @@ class ComponentPropSpec:
     props_type: str = ""
 
 
+@dataclass(frozen=True)
+class SysPathMutation:
+    """A top-level static ``sys.path.insert`` / ``append`` call extracted from Python AST."""
+
+    kind: str
+    target_path: str
+    line: int
+    insert_index: int | None = None
+    evaluatable: bool = True
+
+
 def deserialize_depends_ref(data: dict[str, Any]) -> DependsRef:
     """Reconstruct a frozen DependsRef from cached JSON data."""
     return DependsRef(
-        caller_symbol=str(data["caller_symbol"]),
-        target_expr=str(data["target_expr"]),
-        is_factory_call=bool(data["is_factory_call"]),
-        line=int(data["line"]),
-        source_kind=str(data["source_kind"]),
+        caller_symbol=str(data.get("caller_symbol", "")),
+        target_expr=str(data.get("target_expr", "")),
+        is_factory_call=bool(data.get("is_factory_call", False)),
+        line=int(data.get("line", 0)),
+        source_kind=str(data.get("source_kind", "")),
     )
 
 
 def deserialize_router_init(data: dict[str, Any]) -> RouterInit:
     """Reconstruct a frozen RouterInit from cached JSON data."""
     return RouterInit(
-        var_name=str(data["var_name"]),
+        var_name=str(data.get("var_name", "")),
         prefix=str(data.get("prefix", "")),
         dependencies=tuple(deserialize_depends_ref(d) for d in data.get("dependencies", [])),
         is_app=bool(data.get("is_app", False)),
-        line=int(data["line"]),
+        line=int(data.get("line", 0)),
     )
 
 
 def deserialize_router_mount(data: dict[str, Any]) -> RouterMount:
     """Reconstruct a frozen RouterMount from cached JSON data."""
     return RouterMount(
-        parent_var=str(data["parent_var"]),
-        child_expr=str(data["child_expr"]),
+        parent_var=str(data.get("parent_var", "")),
+        child_expr=str(data.get("child_expr", "")),
         prefix=str(data.get("prefix", "")),
         dependencies=tuple(deserialize_depends_ref(d) for d in data.get("dependencies", [])),
-        line=int(data["line"]),
+        line=int(data.get("line", 0)),
     )
 
 
 def deserialize_mount_helper_def(data: dict[str, Any]) -> MountHelperDef:
     """Reconstruct a frozen MountHelperDef from cached JSON data."""
     return MountHelperDef(
-        name=str(data["name"]),
+        name=str(data.get("name", "")),
         params=tuple(str(p) for p in data.get("params", [])),
         pos_count=int(data.get("pos_count", 0)),
         defaults=tuple((str(k), str(v)) for k, v in data.get("defaults", [])),
-        parent_expr=str(data["parent_expr"]),
+        parent_expr=str(data.get("parent_expr", "")),
         parent_is_param=bool(data.get("parent_is_param", False)),
-        child_param=str(data["child_param"]),
+        child_param=str(data.get("child_param", "")),
         prefix_expr=str(data.get("prefix_expr", "")),
         dependencies=tuple(deserialize_depends_ref(d) for d in data.get("dependencies", [])),
-        line=int(data["line"]),
+        line=int(data.get("line", 0)),
     )
 
 
 def deserialize_mount_helper_call(data: dict[str, Any]) -> MountHelperCall:
     """Reconstruct a frozen MountHelperCall from cached JSON data."""
     return MountHelperCall(
-        callee_expr=str(data["callee_expr"]),
+        callee_expr=str(data.get("callee_expr", "")),
         pos_args=tuple(str(a) for a in data.get("pos_args", [])),
         kw_args=tuple((str(k), str(v)) for k, v in data.get("kw_args", [])),
-        line=int(data["line"]),
+        line=int(data.get("line", 0)),
     )
 
 
 def deserialize_route_declaration(data: dict[str, Any]) -> RouteDeclaration:
     """Reconstruct a frozen RouteDeclaration from cached JSON data."""
     return RouteDeclaration(
-        router_var=str(data["router_var"]),
-        handler_symbol=str(data["handler_symbol"]),
-        http_method=str(data["http_method"]),
-        raw_path=str(data["raw_path"]),
+        router_var=str(data.get("router_var", "")),
+        handler_symbol=str(data.get("handler_symbol", "")),
+        http_method=str(data.get("http_method", "")),
+        raw_path=str(data.get("raw_path", "")),
         response_model_expr=str(data.get("response_model_expr", "")),
         dependencies=tuple(deserialize_depends_ref(d) for d in data.get("dependencies", [])),
-        line=int(data["line"]),
+        line=int(data.get("line", 0)),
     )
 
 
@@ -350,31 +361,45 @@ def deserialize_component_prop_spec(data: dict[str, Any]) -> ComponentPropSpec:
     )
 
 
-def deserialize_db_table_def(data: dict[str, Any]) -> DbTableDef:
+def deserialize_sys_path_mutation(data: dict[str, Any]) -> SysPathMutation:
+    """Reconstruct a frozen SysPathMutation from cached JSON data."""
+    raw_idx = data.get("insert_index")
+    return SysPathMutation(
+        kind=str(data["kind"]),
+        target_path=str(data.get("target_path", "")),
+        line=int(data["line"]),
+        insert_index=None if raw_idx is None else int(raw_idx),
+        evaluatable=bool(data.get("evaluatable", True)),
+    )
+
+
+def deserialize_db_table_def(data: dict[str, Any], default_file: str = "") -> DbTableDef:
     """Reconstruct a frozen DbTableDef from cached JSON data."""
     return DbTableDef(
         table_name=str(data["table_name"]),
         model_symbol=str(data["model_symbol"]),
-        file=str(data["file"]),
+        file=str(data.get("file", default_file)),
         columns=tuple(str(c) for c in data.get("columns", [])),
         line=int(data["line"]),
         orm=str(data["orm"]),
     )
 
 
-def deserialize_db_table_ref(data: dict[str, Any]) -> DbTableRef:
+def deserialize_db_table_ref(data: dict[str, Any], default_file: str = "") -> DbTableRef:
     """Reconstruct a frozen DbTableRef from cached JSON data."""
     return DbTableRef(
         table_name=str(data["table_name"]),
         column_name=None if data.get("column_name") is None else str(data["column_name"]),
-        caller_symbol=str(data["caller_symbol"]),
-        file=str(data["file"]),
+        caller_symbol=str(data.get("caller_symbol", "")),
+        file=str(data.get("file", default_file)),
         line=int(data["line"]),
-        access_kind=str(data["access_kind"]),
+        access_kind=str(data.get("access_kind", "")),
     )
 
 
-def deserialize_server_action_def(data: dict[str, Any]) -> ServerActionDef:
+def deserialize_server_action_def(
+    data: dict[str, Any], default_file: str = ""
+) -> ServerActionDef:
     """Reconstruct a frozen ServerActionDef from cached JSON data."""
     return ServerActionDef(
         action_name=str(data["action_name"]),
@@ -383,18 +408,20 @@ def deserialize_server_action_def(data: dict[str, Any]) -> ServerActionDef:
         is_exported=bool(data.get("is_exported", False)),
         is_default=bool(data.get("is_default", False)),
         is_async=bool(data.get("is_async", False)),
-        file=str(data["file"]),
+        file=str(data.get("file", default_file)),
         line=int(data["line"]),
     )
 
 
-def deserialize_server_action_ref(data: dict[str, Any]) -> ServerActionRef:
+def deserialize_server_action_ref(
+    data: dict[str, Any], default_file: str = ""
+) -> ServerActionRef:
     """Reconstruct a frozen ServerActionRef from cached JSON data."""
     return ServerActionRef(
         action_expr=str(data["action_expr"]),
         trigger_kind=str(data["trigger_kind"]),
         enclosing_function=str(data.get("enclosing_function", "")),
-        file=str(data["file"]),
+        file=str(data.get("file", default_file)),
         line=int(data["line"]),
         snippet=str(data.get("snippet", "")),
     )
@@ -424,13 +451,15 @@ def deserialize_structured_type(data: dict[str, Any]) -> StructuredTypeInfo:
     )
 
 
-def deserialize_structured_usage(data: dict[str, Any]) -> StructuredTypeUsage:
+def deserialize_structured_usage(
+    data: dict[str, Any], default_file: str = ""
+) -> StructuredTypeUsage:
     """Reconstruct a frozen StructuredTypeUsage from cached JSON data."""
     return StructuredTypeUsage(
         target_expr=str(data["target_expr"]),
         usage_kind=str(data["usage_kind"]),
         enclosing_function=str(data.get("enclosing_function", "")),
-        file=str(data["file"]),
+        file=str(data.get("file", default_file)),
         line=int(data["line"]),
         positional_arg_count=int(data.get("positional_arg_count", 0)),
     )

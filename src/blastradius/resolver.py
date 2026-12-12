@@ -65,6 +65,7 @@ if TYPE_CHECKING:
         PydanticModelInfo,
         StructuredTypeInfo,
     )
+    from blastradius.http_wrapper_trace import TracedHttpCall
     from blastradius.indexer import CallSite, ContractEndpoint, FileFacts
 
 
@@ -111,6 +112,8 @@ class ResolutionResult:
     client_rewrite_evidence: dict[tuple[str, int, str, str], dict[str, object]] = field(
         default_factory=dict
     )
+    traced_http_calls: tuple[TracedHttpCall, ...] = ()
+    has_traced_http_calls: bool = False
 
 
 def _resolve_relative_import(from_file: str, module_str: str) -> str | None:
@@ -1086,6 +1089,50 @@ def _enclosing_class_qname(
     return None
 
 
+def _build_qualified_suffix_index(
+    qualified_index: dict[str, list[tuple[str, str]]],
+) -> dict[str, list[str]]:
+    """Map trailing 1..4 dotted segments of qualified names to matching keys."""
+    suffix_qns: dict[str, list[str]] = {}
+    for qn in qualified_index:
+        idx = len(qn)
+        for _depth in range(4):
+            dot = qn.rfind(".", 0, idx)
+            if dot < 0:
+                break
+            idx = dot
+            suffix_qns.setdefault(qn[dot + 1 :], []).append(qn)
+    return suffix_qns
+
+
+def _lookup_string_ref_targets(
+    str_val: str,
+    qualified_index: dict[str, list[tuple[str, str]]],
+    suffix_qns: dict[str, list[str]],
+) -> list[tuple[str, str]]:
+    """Exact-equivalent O(1) lookup for dotted suffix string_refs."""
+    suffix = f".{str_val}"
+    dots = str_val.count(".")
+    if dots <= 3:
+        return [
+            entry
+            for qn in suffix_qns.get(str_val, ())
+            for entry in qualified_index[qn]
+        ]
+    idx = len(str_val)
+    for _ in range(4):
+        idx = str_val.rfind(".", 0, idx)
+        if idx < 0:
+            break
+    tail4 = str_val[idx + 1 :] if idx >= 0 else str_val
+    return [
+        entry
+        for qn in suffix_qns.get(tail4, ())
+        if qn.endswith(suffix)
+        for entry in qualified_index[qn]
+    ]
+
+
 def resolve_references(
     file_facts: dict[str, FileFacts],
     repo_root: Path | None = None,
@@ -1093,6 +1140,7 @@ def resolve_references(
     """Resolve imports, calls, type annotations, and inheritance across a repo."""
     edges: list[ResolvedEdge] = []
     module_index, qualified_index, bare_index = _build_indexes(file_facts)
+    qualified_suffix_index = _build_qualified_suffix_index(qualified_index)
     candidate_targets: dict[str, list[tuple[str, str]]] = {}
     for name, entries in bare_index.items():
         for qname, file in entries:
@@ -1458,13 +1506,9 @@ def resolve_references(
             canonical = reexport_aliases.get(str_val, str_val)
             matched_targets = qualified_index.get(canonical, [])
             if not matched_targets:
-                suffix = f".{str_val}"
-                matched_targets = [
-                    entry
-                    for qn, entries in qualified_index.items()
-                    if qn.endswith(suffix)
-                    for entry in entries
-                ]
+                matched_targets = _lookup_string_ref_targets(
+                    str_val, qualified_index, qualified_suffix_index
+                )
             source_qn = f"{module_prefix}.{enclosing}" if enclosing else module_prefix
             for tgt_qn, tgt_file in matched_targets:
                 if not _same_language(posix_file, tgt_file, file_facts):
@@ -1659,4 +1703,6 @@ def resolve_references(
         warnings=resolution_warnings,
         suppressed_client_sites=nj_res.suppressed_client_sites,
         client_rewrite_evidence=nj_res.client_rewrite_evidence,
+        traced_http_calls=nj_res.traced_http_calls,
+        has_traced_http_calls=True,
     )

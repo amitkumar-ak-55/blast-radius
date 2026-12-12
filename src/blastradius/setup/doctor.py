@@ -45,8 +45,10 @@ def _cache_report(repo_root: Path) -> dict[str, Any]:
     sessions_dir = cache_dir / "sessions"
     return {
         "active_session_exists": (cache_dir / "active_session.json").is_file(),
+        "cache_bin_exists": (cache_dir / "cache.bin").is_file(),
         "cache_dir_exists": cache_dir.is_dir(),
         "cache_json_exists": (cache_dir / "cache.json").is_file(),
+        "resolved_bin_exists": (cache_dir / "resolved.bin").is_file(),
         "cochange_json_exists": (cache_dir / "git_cochange.json").is_file(),
         "coverage_map_exists": (cache_dir / "coverage_map.json").is_file(),
         "session_file_count": len(list(sessions_dir.glob("session_*.json")))

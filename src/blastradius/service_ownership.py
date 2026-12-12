@@ -116,19 +116,32 @@ def build_ownership_index(
 
     service_ports: dict[str, int] = {}
     if repo_root is not None:
-        for _file, sr in index.file_service.items():
-            sr_dir = _pdir(sr) if "/" in sr or sr.endswith(".py") else sr
-            dockerfile = repo_root / sr_dir / "Dockerfile"
-            if not dockerfile.is_file():
-                dockerfile = repo_root / "Dockerfile"
-            port = _dockerfile_launch_port(repo_root, dockerfile)
+        dockerfile_ports: dict[Path, int | None] = {}
+        for _file, sr in sorted(index.file_service.items()):
+            sr_dir = _pdir(sr) if sr.endswith(".py") else sr
+            cur_dir = repo_root if sr_dir in ("", ".") else (repo_root / sr_dir)
+            port: int | None = None
+            while True:
+                dockerfile = cur_dir / "Dockerfile"
+                if dockerfile not in dockerfile_ports:
+                    dockerfile_ports[dockerfile] = _dockerfile_launch_port(repo_root, dockerfile)
+                port = dockerfile_ports[dockerfile]
+                if port is not None or cur_dir == repo_root or cur_dir.parent == cur_dir:
+                    break
+                cur_dir = cur_dir.parent
             if port is not None:
                 service_ports.setdefault(sr, port)
 
     config_files = _find_app_configs(repo_root) if repo_root is not None else []
+    cfg_dirs = _config_rel_dirs(config_files, repo_root) if repo_root is not None else []
+    inferred_roots = _infer_proxy_app_roots(file_facts, cfg_dirs)
+    all_cfg_dirs = sorted(
+        set(cfg_dirs) | set(inferred_roots),
+        key=lambda d: (-len(PurePosixPath(d).parts) if d != "." else 0, d),
+    )
     for file in file_facts:
         if file.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")):
-            frontend_root = _enclosing_config_dir(file, config_files, repo_root)
+            frontend_root = _match_enclosing_dir(file, all_cfg_dirs)
             if frontend_root is not None:
                 index.frontend_root_of_file[file] = frontend_root
 
@@ -144,8 +157,8 @@ def build_ownership_index(
             seen_rewrite_files.add(file)
         for rewrite in facts.next_rewrites:
             hint = _rewrite_corroborated_service(rewrite, service_ports)
+            rewrites_acc.setdefault(frontend_root, []).append((rewrite, hint or ""))
             if hint is not None:
-                rewrites_acc.setdefault(frontend_root, []).append((rewrite, hint))
                 index.frontend_service_hint.setdefault(frontend_root, hint)
     if repo_root is not None:
         from blastradius.extractors.nextjs_helpers import load_contained_next_rewrites
@@ -154,18 +167,18 @@ def build_ownership_index(
             if not cfg.name.startswith("next.config."):
                 continue
             try:
-                rel_cfg = cfg.resolve().relative_to(repo_root).as_posix()
+                rel_cfg = cfg.relative_to(repo_root).as_posix()
             except ValueError:
                 continue
             if rel_cfg in seen_rewrite_files:
                 continue
-            frontend_root = _enclosing_config_dir(rel_cfg, config_files, repo_root)
+            frontend_root = _match_enclosing_dir(rel_cfg, all_cfg_dirs)
             if frontend_root is None:
                 continue
             for rewrite in load_contained_next_rewrites(repo_root, cfg):
                 hint = _rewrite_corroborated_service(rewrite, service_ports)
+                rewrites_acc.setdefault(frontend_root, []).append((rewrite, hint or ""))
                 if hint is not None:
-                    rewrites_acc.setdefault(frontend_root, []).append((rewrite, hint))
                     index.frontend_service_hint.setdefault(frontend_root, hint)
     index.frontend_rewrites = {k: tuple(v) for k, v in rewrites_acc.items()}
     return index
@@ -214,13 +227,59 @@ def _find_app_configs(repo_root: Path) -> list[Path]:
         for cfg in sorted(files):
             if cfg in names:
                 cfg_path = Path(cur_dir) / cfg
-                try:
-                    if cfg_path.resolve().is_relative_to(root_resolved):
-                        found.append(cfg_path)
-                except OSError:
-                    continue
+                if cfg_path.is_symlink():
+                    try:
+                        if cfg_path.resolve().is_relative_to(root_resolved):
+                            found.append(cfg_path)
+                    except OSError:
+                        continue
+                else:
+                    found.append(cfg_path)
     found.sort(key=lambda p: p.relative_to(root_resolved).as_posix())
     return found
+
+
+def _config_rel_dirs(config_files: list[Path], repo_root: Path) -> list[str]:
+    """Return unique repo-relative POSIX config directories sorted deepest-first."""
+    root_resolved = repo_root.resolve()
+    dirs: set[str] = set()
+    for cfg in config_files:
+        try:
+            rel_dir = cfg.parent.relative_to(root_resolved).as_posix()
+        except ValueError:
+            try:
+                rel_dir = cfg.resolve().parent.relative_to(root_resolved).as_posix()
+            except (OSError, ValueError):
+                continue
+        dirs.add(rel_dir or ".")
+    return sorted(dirs, key=lambda d: (-len(PurePosixPath(d).parts) if d != "." else 0, d))
+
+
+def _infer_proxy_app_roots(
+    file_facts: dict[str, FileFacts], existing_cfg_dirs: list[str]
+) -> set[str]:
+    """Infer app root from ``(src/)?app/.../route.*`` when no package/next config encloses it."""
+    from blastradius.extractors.nextjs_proxy import parse_app_router_catchall
+
+    inferred: set[str] = set()
+    for posix_file, facts in file_facts.items():
+        if not facts.next_rewrites or parse_app_router_catchall(posix_file) is None:
+            continue
+        if _match_enclosing_dir(posix_file, existing_cfg_dirs) is not None:
+            continue
+        parts = posix_file.split("/")
+        app_idx = parts.index("app")
+        root_end = app_idx - 1 if app_idx > 0 and parts[app_idx - 1] == "src" else app_idx
+        inferred.add("/".join(parts[:root_end]) or ".")
+    return inferred
+
+
+def _match_enclosing_dir(file: str, sorted_cfg_dirs: list[str]) -> str | None:
+    """Return deepest config dir in ``sorted_cfg_dirs`` enclosing POSIX path ``file``."""
+    for cfg_dir in sorted_cfg_dirs:
+        if cfg_dir == "." or file == cfg_dir or file.startswith(f"{cfg_dir}/"):
+            return cfg_dir
+    return None
 
 
 _SKIP_DIRS: frozenset[str] = frozenset({
@@ -234,8 +293,11 @@ def _enclosing_config_dir(
     file: str, config_files: list[Path], repo_root: Path | None
 ) -> str | None:
     """Nearest config directory that is an ancestor of ``file``."""
-    if repo_root is None:
+    if repo_root is None or not config_files:
         return None
+    norm_file = file.replace("\\", "/")
+    if ".." not in norm_file.split("/") and not norm_file.startswith("/"):
+        return _match_enclosing_dir(norm_file, _config_rel_dirs(config_files, repo_root))
     file_path = (repo_root / file).resolve()
     best: Path | None = None
     best_depth = -1
@@ -304,8 +366,11 @@ def corroborated_service_for_request(
     matched_services = {
         svc
         for rewrite, svc in rules
-        if _pattern_matches_path(rewrite.source, request_path)
-        or _pattern_matches_path(rewrite.destination, request_path)
+        if svc
+        and (
+            _pattern_matches_path(rewrite.source, request_path)
+            or _pattern_matches_path(rewrite.destination, request_path)
+        )
     }
     if len(matched_services) == 1:
         return next(iter(matched_services))
