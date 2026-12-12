@@ -547,3 +547,51 @@ def test_stdio_per_call_compact_views(tmp_path: Path) -> None:
     overhead = measure_mcp_schema_overhead()
     assert overhead["tool_count"] == 5
     assert overhead["chars"] <= 3663 and overhead["est_tokens"] <= 964
+
+
+def test_high_fan_in_compact_summary_strictly_smaller_than_full(tmp_path: Path) -> None:
+    """Compact summary is >=30% smaller than full on a 50+-site/20-file high-fan-in symbol."""
+    import json
+
+    repo = tmp_path / "repo"
+    _write(repo, "pyproject.toml", '[project]\nname = "high-fanin"\n')
+    _write(repo, "core.py", "def shared_transform(value: int) -> int:\n    return value + 1\n")
+    for idx in range(20):
+        calls = "\n".join(
+            f"def service_handler_{idx:02d}_{k}(item: int) -> int:\n"
+            f"    return shared_transform(item + {k})"
+            for k in range(3)
+        )
+        _write(repo, f"mod_{idx:02d}.py", f"from core import shared_transform\n\n{calls}\n")
+    _write(
+        repo,
+        "tests/test_core.py",
+        "from core import shared_transform\nassert shared_transform(1) == 2\n",
+    )
+
+    _graph_cache.clear()
+    full_res = run_get_blast_radius("core.py", 1, repo_path=str(repo), output_profile="full")
+    compact_res = run_get_blast_radius(
+        "core.py", 1, repo_path=str(repo), output_profile="compact", view="summary"
+    )
+    full_chars = len(json.dumps(full_res, sort_keys=True, separators=(",", ":")))
+    compact_chars = len(json.dumps(compact_res, sort_keys=True, separators=(",", ":")))
+    assert compact_chars <= full_chars * 0.70, (compact_chars, full_chars)
+    assert compact_res["risk_heuristic"] is True
+    assert compact_res["total_affected"] >= 50
+    assert compact_res["test_files"]
+    assert "next_action" not in compact_res
+    assert "col_encoding" not in compact_res
+
+    rbac_root = str(Path(__file__).resolve().parent / "fixtures" / "fullstack_rbac_repo")
+    _graph_cache.clear()
+    rbac_full = run_get_blast_radius(
+        "backend/app/deps.py", 29, repo_path=rbac_root, output_profile="full"
+    )
+    rbac_compact = run_get_blast_radius(
+        "backend/app/deps.py", 29, repo_path=rbac_root, output_profile="compact", view="summary"
+    )
+    assert len(json.dumps(rbac_compact, separators=(",", ":"))) < len(
+        json.dumps(rbac_full, separators=(",", ":"))
+    )
+
