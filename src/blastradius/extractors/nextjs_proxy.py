@@ -11,6 +11,7 @@ from blastradius.extractors.nextjs_proxy_scope import (
     direct_calls as _iter_calls_in,
     exported_handler_functions,
     function_variable_inits,
+    helper_param_provenance,
     module_function_defs,
     module_variable_inits,
     node_text as _text,
@@ -77,6 +78,7 @@ def _is_param_join(
     var_inits: dict[str, list[tree_sitter.Node]],
     src_bytes: bytes,
     depth: int = 0,
+    trusted_params: frozenset[str] = frozenset(),
 ) -> bool:
     cur = _unwrap_expr(node)
     if cur.type == "identifier":
@@ -84,7 +86,7 @@ def _is_param_join(
             return False
         ident = _text(cur, src_bytes)
         return any(
-            _is_param_join(rhs, param_name, var_inits, src_bytes, depth + 1)
+            _is_param_join(rhs, param_name, var_inits, src_bytes, depth + 1, trusted_params)
             for rhs in var_inits.get(ident, ())
         )
     if cur.type != "call_expression":
@@ -111,7 +113,12 @@ def _is_param_join(
         return False
     obj = _unwrap_expr(obj)
     if obj.type == "identifier":
-        if _text(obj, src_bytes) != param_name:
+        obj_name = _text(obj, src_bytes)
+        if obj_name in trusted_params:
+            return obj_name not in var_inits
+        if trusted_params:
+            return False
+        if obj_name != param_name:
             return False
         source = src_bytes.decode("utf-8", errors="replace")
         pattern = (
@@ -122,8 +129,18 @@ def _is_param_join(
     if obj.type == "member_expression":
         tail = obj.child_by_field_name("property")
         receiver = obj.child_by_field_name("object")
-        return (tail is not None and _text(tail, src_bytes) == param_name
-                and receiver is not None and _text(receiver, src_bytes) == "params")
+        if tail is None or receiver is None or _text(tail, src_bytes) != param_name:
+            return False
+        recv = _unwrap_expr(receiver)
+        if recv.type == "await_expression" and recv.named_children:
+            awaited = _unwrap_expr(recv.named_children[0])
+            if awaited.type == "identifier" and _text(awaited, src_bytes) == "params":
+                return True
+            if awaited.type == "member_expression":
+                a_prop = awaited.child_by_field_name("property")
+                return a_prop is not None and _text(a_prop, src_bytes) == "params"
+            return False
+        return _text(recv, src_bytes) == "params"
     return False
 
 
@@ -175,6 +192,7 @@ def _extract_proxy_dest_from_url(
     var_inits: dict[str, list[tree_sitter.Node]],
     src_bytes: bytes,
     depth: int = 0,
+    trusted_params: frozenset[str] = frozenset(),
 ) -> tuple[str, int] | None:
     cur = _unwrap_expr(node)
     if cur.type == "identifier":
@@ -182,7 +200,7 @@ def _extract_proxy_dest_from_url(
             return None
         for rhs in var_inits.get(_text(cur, src_bytes), ()):
             hit = _extract_proxy_dest_from_url(
-                rhs, prefix_path, param_name, var_inits, src_bytes, depth + 1
+                rhs, prefix_path, param_name, var_inits, src_bytes, depth + 1, trusted_params
             )
             if hit is not None:
                 return hit
@@ -192,7 +210,8 @@ def _extract_proxy_dest_from_url(
         args = cur.child_by_field_name("arguments")
         if ctor is not None and _text(ctor, src_bytes) == "URL" and args and args.named_children:
             return _extract_proxy_dest_from_url(
-                args.named_children[0], prefix_path, param_name, var_inits, src_bytes, depth + 1
+                args.named_children[0], prefix_path, param_name, var_inits,
+                src_bytes, depth + 1, trusted_params,
             )
         return None
     if cur.type == "template_string":
@@ -203,7 +222,10 @@ def _extract_proxy_dest_from_url(
                 parts.append(_text(ch, src_bytes))
             elif ch.type == "template_substitution":
                 inner = ch.named_children[0] if ch.named_children else None
-                if inner is not None and _is_param_join(inner, param_name, var_inits, src_bytes):
+                if inner is not None and _is_param_join(
+                    inner, param_name, var_inits, src_bytes,
+                    trusted_params=trusted_params,
+                ):
                     dest_prefix = _dest_prefix_from_parts(parts, prefix_path)
                     if dest_prefix is None:
                         return None
@@ -220,7 +242,10 @@ def _extract_proxy_dest_from_url(
         parts_b: list[str | None] = []
         items = _flatten_plus(cur)
         for idx, item in enumerate(items):
-            if _is_param_join(item, param_name, var_inits, src_bytes):
+            if _is_param_join(
+                item, param_name, var_inits, src_bytes,
+                trusted_params=trusted_params,
+            ):
                 dest_prefix = _dest_prefix_from_parts(parts_b, prefix_path)
                 if dest_prefix is None:
                     return None
@@ -252,6 +277,9 @@ def extract_app_router_proxy_rewrites(
     unit_funcs = reachable_functions(
         handlers, module_function_defs(root, src_bytes), src_bytes
     )
+    trusted_by_func = helper_param_provenance(
+        handlers, module_function_defs(root, src_bytes), param_name, src_bytes
+    )
     rewrites: list[NextRewrite] = []
     seen: set[tuple[str, str, int]] = set()
     for func in unit_funcs:
@@ -267,7 +295,8 @@ def extract_app_router_proxy_rewrites(
             ):
                 continue
             hit = _extract_proxy_dest_from_url(
-                args.named_children[0], prefix_path, param_name, var_inits, src_bytes
+                args.named_children[0], prefix_path, param_name, var_inits, src_bytes,
+                trusted_params=frozenset(trusted_by_func.get(id(func), ())),
             )
             if hit is None:
                 continue

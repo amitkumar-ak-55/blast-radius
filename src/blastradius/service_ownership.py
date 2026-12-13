@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
@@ -75,7 +76,7 @@ class _BackendService:
 
 
 def build_ownership_index(
-    file_facts: dict[str, FileFacts],
+    file_facts: Mapping[str, FileFacts],
     repo_root: Path | None,
 ) -> OwnershipIndex:
     """Build the ownership index from indexed file facts.
@@ -256,7 +257,7 @@ def _config_rel_dirs(config_files: list[Path], repo_root: Path) -> list[str]:
 
 
 def _infer_proxy_app_roots(
-    file_facts: dict[str, FileFacts], existing_cfg_dirs: list[str]
+    file_facts: Mapping[str, FileFacts], existing_cfg_dirs: list[str]
 ) -> set[str]:
     """Infer app root from ``(src/)?app/.../route.*`` when no package/next config encloses it."""
     from blastradius.extractors.nextjs_proxy import parse_app_router_catchall

@@ -8,6 +8,7 @@ repo-relative POSIX file, lexical qualified name, and a stable discriminator.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from blastradius.indexer import (
@@ -57,7 +58,7 @@ class DeclRef:
 class DeclarationIndex:
     """Build canonical keys for every module and lexical definition in a repo."""
 
-    def __init__(self, file_facts: dict[str, FileFacts]) -> None:
+    def __init__(self, file_facts: Mapping[str, FileFacts]) -> None:
         self.module_keys: dict[str, str] = {}
         self.by_file_qname: dict[tuple[str, str], str] = {}
         self.by_qname: dict[str, list[str]] = {}

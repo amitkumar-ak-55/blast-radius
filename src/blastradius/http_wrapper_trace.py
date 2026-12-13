@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -396,7 +397,7 @@ def _collect_file_defs(
 
 
 def _symbol_for_line(
-    rel_file: str, line: int, mod_prefix: str, file_facts: dict[str, FileFacts]
+    rel_file: str, line: int, mod_prefix: str, file_facts: Mapping[str, FileFacts]
 ) -> str:
     """Return innermost enclosing Definition.qualified_name for ``line``, else module path."""
     facts = file_facts.get(rel_file)
@@ -459,7 +460,7 @@ def _trace_direct_fetch(
 
 
 def trace_http_wrapper_calls(
-    file_facts: dict[str, FileFacts],
+    file_facts: Mapping[str, FileFacts],
     resolve_ts_file: object,
     repo_root: Path | None = None,
     source_overrides: dict[str, bytes] | None = None,

@@ -47,6 +47,7 @@ from blastradius.blast import (
     parse_modified_lines,
 )
 from blastradius.cache import (
+    _SESSION_SITE_CAP,
     build_cache_entry,
     record_pre_edit_snapshot,
     save_cache,
@@ -386,7 +387,8 @@ def run_get_blast_radius(
                 change_type=change_type,
                 mutation_kind=mutation_kind,
                 target_symbols=[graph.display_name(s) for s in symbols],
-                predicted_sites=[asdict(s) for s in sites],
+                predicted_sites=[asdict(s) for s in sites[:_SESSION_SITE_CAP]],
+                total_predicted_sites=len(sites),
                 predicted_tests=tests,
                 risk_factors=risk_res["factors"],
                 breaking_files=sorted({s.file for s in breaking[3]}),

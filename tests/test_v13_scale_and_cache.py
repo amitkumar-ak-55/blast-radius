@@ -3,9 +3,11 @@
 import json
 import math
 import os
+from time import perf_counter
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -13,6 +15,125 @@ from blastradius.cache import load_cache, save_cache
 from blastradius.indexer import parse_python_source
 from blastradius.repo_contract_checks import _collect_import_aliases
 from blastradius.resolver import ResolvedEdge
+
+
+def test_large_fan_in_prediction_is_bounded() -> None:
+    from blastradius.blast import _compute_blast_radius_full
+    from blastradius.graph import build_graph
+    from blastradius.indexer import Definition, FileFacts
+    from blastradius.resolver import ResolutionResult
+
+    target = "target.py"
+    facts = {target: FileFacts(target, definitions=[
+        Definition("target", "target.target", target, 1, 1, "function", "", "")
+    ])}
+    edges = []
+    for number in range(40_001):
+        file = f"pkg/consumer{number}.py"
+        symbol = f"pkg.consumer{number}.use"
+        facts[file] = FileFacts(file, definitions=[
+            Definition("use", symbol, file, 1, 1, "function", "", "")
+        ])
+        edges.append(ResolvedEdge(
+            file, symbol, 1, target, "target.target", "call", "name-match-only"
+        ))
+    graph = build_graph(ResolutionResult(edges, {}), facts)
+    start = perf_counter()
+    result = _compute_blast_radius_full(target, 1, graph)
+    elapsed = perf_counter() - start
+    assert len(result[3]) == 40_001
+    assert elapsed < 2.5
+
+
+@pytest.mark.parametrize("edit", ["kwarg", "delete", "new_call", "file_set"])
+def test_python_incremental_resolution_matches_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edit: str
+) -> None:
+    from blastradius import snapshot_service as snapshots
+    from blastradius.resolver import resolve_references
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "service.py").write_text("def send(value):\n    return value\n", encoding="utf-8")
+    (repo / "client.py").write_text(
+        "from service import send\ndef use():\n    return send(1)\n", encoding="utf-8"
+    )
+    (repo / "page.tsx").write_text(
+        "export function Page() { return <div>ok</div>; }\n", encoding="utf-8"
+    )
+    snapshots.ensure_graph_state(repo)
+    snapshots._graph_cache.clear()
+    snapshots._disk_entries_cache.clear()
+    if edit == "kwarg":
+        (repo / "service.py").write_text(
+            "def send(value, *, option):\n    return value\n", encoding="utf-8"
+        )
+    elif edit == "delete":
+        (repo / "service.py").write_text("", encoding="utf-8")
+    elif edit == "new_call":
+        (repo / "service.py").write_text(
+            "def send(value):\n    return value\ndef newer():\n    return send(2)\n",
+            encoding="utf-8",
+        )
+    else:
+        (repo / "client.py").unlink()
+        (repo / "added.py").write_text(
+            "from service import send\nresult = send(3)\n", encoding="utf-8"
+        )
+    warm, _, _ = snapshots.ensure_graph_state(repo)
+    cold = resolve_references(warm._file_facts, repo)
+    assert warm.resolution.edges == cold.edges
+    assert warm.resolution.resolved_routes == cold.resolved_routes
+    assert warm.resolution.traced_http_calls == cold.traced_http_calls
+
+    calls: list[object] = []
+    original_resolve = snapshots.resolve_references
+
+    def tracking(*args: object, **kwargs: object) -> object:
+        calls.append(kwargs.get("reuse_nextjs"))
+        return original_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(snapshots, "resolve_references", tracking)
+    (repo / "pyproject.toml").write_text(
+        "[project]\nname = 'changed-config'\n", encoding="utf-8"
+    )
+    snapshots.ensure_graph_state(repo)
+    assert calls == [None]
+
+
+@pytest.mark.parametrize("domain", ["tsx", "fastapi"])
+def test_domain_edit_resolution_matches_full(tmp_path: Path, domain: str) -> None:
+    from blastradius import snapshot_service as snapshots
+    from blastradius.resolver import resolve_references
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    tsx = repo / "Card.tsx"
+    route = repo / "routes.py"
+    tsx.write_text(
+        "export function Card({ title }: { title: string }) { return <b>{title}</b>; }\n",
+        encoding="utf-8",
+    )
+    route.write_text(
+        'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/old")\n'
+        'def read():\n    return 1\n', encoding="utf-8",
+    )
+    snapshots.ensure_graph_state(repo)
+    if domain == "tsx":
+        tsx.write_text(
+            "export function Card({ label }: { label: string }) { return <b>{label}</b>; }\n",
+            encoding="utf-8",
+        )
+    else:
+        route.write_text(
+            'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/new")\n'
+            'def read():\n    return 1\n', encoding="utf-8",
+        )
+    warm, _, _ = snapshots.ensure_graph_state(repo)
+    cold = resolve_references(warm._file_facts, repo)
+    assert warm.resolution.edges == cold.edges
+    assert warm.resolution.resolved_routes == cold.resolved_routes
+    assert warm.resolution.extra_client_endpoints == cold.extra_client_endpoints
 
 
 def test_alias_lookup_visits_edges_once() -> None:
@@ -120,7 +241,7 @@ def test_mixed_repo_cold_disk_warm_and_readonly(tmp_path: Path) -> None:
     warm, _, _ = snapshots.ensure_graph_state(tmp_path)
     warm_time = perf_counter() - start
     assert warm_time < cold_time
-    assert (tmp_path / ".blastradius" / "cache.bin").stat().st_size < 1_000_000
+    assert (tmp_path / ".blastradius" / "cache.sqlite").stat().st_size < 1_000_000
     assert warm_check == cold_check
     assert run_get_blast_radius("package0/module.py", 1, repo_path=str(tmp_path)) == cold_blast
     assert warm.get_callers("package0.module.get") == cold.get_callers("package0.module.get")
@@ -456,8 +577,7 @@ def test_resolved_snapshot_warm_parity_invalidation_and_readonly(
     snapshots._disk_entries_cache.clear()
     snapshots._stat_cache.clear()
     cold_blast = run_get_blast_radius("backend/app.py", 4, repo_path=str(repo))
-    assert (repo / ".blastradius" / "cache.bin").is_file()
-    assert (repo / ".blastradius" / "resolved.bin").is_file()
+    assert (repo / ".blastradius" / "cache.sqlite").is_file()
     cold_cli = run_cli_check()
     assert cold_cli["overall_status"] == "confirmed_break"
 
@@ -845,10 +965,9 @@ def test_warm_dirty_check_parity_without_double_full_resolution(
         warm = run_repo_contract_checks(repo)
 
     assert warm == cold
-    # One full resolve updates the edited graph; the HEAD baseline is scoped, not a
-    # second full-repo pass.
+    # One full resolve updates the edited graph; HEAD loads from its clean cache slot.
     assert counts["full"] == 1
-    assert counts["scoped"] == 1
+    assert counts["scoped"] == 0
 
 
 def test_response_budget_longest_prefix_and_exact_boundary() -> None:
@@ -894,3 +1013,722 @@ def test_response_budget_longest_prefix_and_exact_boundary() -> None:
         assert len(out["affected"]) == k
         assert estimate_tokens(out) <= exact_tokens
         assert out["warnings"] == ["warn-1"]
+
+
+def test_lazy_sqlite_warm_load_zero_hydration_and_utime_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Warm load hydrates 0 untouched FileFacts, loads <0.5s, and catches utime edits."""
+    import os
+    from time import perf_counter
+
+    from blastradius import snapshot_service as snapshots, sqlite_cache
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for i in range(250):
+        (repo / f"mod_{i}.py").write_text(
+            f"def fn_{i}(x: int) -> int:\n    return x + {i + 100}\n",
+            encoding="utf-8",
+        )
+
+    snapshots.ensure_graph_state(repo)
+    snapshots._graph_cache.clear()
+    snapshots._disk_entries_cache.clear()
+    snapshots._stat_cache.clear()
+
+    hydrated: list[str] = []
+    orig_decode = sqlite_cache._decode_facts_blob
+
+    def counted_decode(blob: bytes) -> Any:
+        facts = orig_decode(blob)
+        hydrated.append(facts.file)
+        return facts
+
+    monkeypatch.setattr(sqlite_cache, "_decode_facts_blob", counted_decode)
+    t0 = perf_counter()
+    graph, _, _ = snapshots.ensure_graph_state(repo)
+    elapsed = perf_counter() - t0
+    assert len(graph._file_facts) == 250
+    assert hydrated == []
+    assert elapsed < 0.5
+
+    # Same-size os.utime edit must still be detected by exact SHA-256 hashing.
+    target = repo / "mod_0.py"
+    st = target.stat()
+    target.write_text("def fn_0(y: int) -> int:\n    return y + 100\n", encoding="utf-8")
+    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+    snapshots._graph_cache.clear()
+    graph2, _, _ = snapshots.ensure_graph_state(repo)
+    assert graph2._file_facts["mod_0.py"].definitions[0].signature == "def fn_0(y: int) -> int"
+
+
+def test_persist_cache_false_leaves_zero_sqlite_files_with_sentinel(tmp_path: Path) -> None:
+    """persist_cache=False creates zero .sqlite/-wal/-shm files even when .blastradius/ exists."""
+    from blastradius import snapshot_service as snapshots
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    sentinel = repo / ".blastradius" / "sentinel.txt"
+    sentinel.parent.mkdir()
+    sentinel.write_text("keep", encoding="utf-8")
+
+    snapshots._graph_cache.clear()
+    snapshots.ensure_graph_state(repo, persist_cache=False)
+    created = sorted(p.name for p in (repo / ".blastradius").iterdir())
+    assert created == ["sentinel.txt"]
+
+
+def test_corrupt_sqlite_cache_recovers_cleanly(tmp_path: Path) -> None:
+    """Corrupt/truncated cache.sqlite falls back to cold rebuild without crashing."""
+    from blastradius import snapshot_service as snapshots
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    snapshots.ensure_graph_state(repo)
+
+    db_path = repo / ".blastradius" / "cache.sqlite"
+    assert db_path.is_file()
+    db_path.write_bytes(b"corrupt-sqlite-header-truncated")
+
+    snapshots._graph_cache.clear()
+    snapshots._disk_entries_cache.clear()
+    snapshots._stat_cache.clear()
+    graph, _, _ = snapshots.ensure_graph_state(repo)
+    assert "app.py" in graph._file_facts
+
+
+def test_41851_site_synthetic_summary_under_budget_wall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """41,851-site synthetic run_get_blast_radius(..., view='summary') completes < 2.5s."""
+    from time import perf_counter
+    from blastradius import server as br_server
+    from blastradius.graph import AffectedInfo, build_graph
+    from blastradius.indexer import FileFacts, parse_python_source
+    from blastradius.resolver import ResolutionResult, ResolvedEdge
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    src = "def target_fn(dt):\n    return dt\n"
+    (repo / "target.py").write_text(src, encoding="utf-8")
+    facts: dict[str, FileFacts] = {
+        "target.py": parse_python_source("target.py", src, src.splitlines())
+    }
+    edges: list[ResolvedEdge] = []
+    # 1,000 files * 42 sites = 42,000 affected sites
+    for i in range(1000):
+        f = f"m_{i}.py"
+        edges.append(
+            ResolvedEdge(
+                source_file=f,
+                source_name=f"m_{i}.use",
+                source_line=2,
+                target_file="target.py",
+                target_name="target.target_fn",
+                edge_type="call",
+                confidence="direct" if i < 20 else "name-match-only",
+                candidate_group="" if i < 20 else "python:target_fn",
+            )
+        )
+    res = ResolutionResult(
+        edges=edges,
+        reexport_aliases={},
+        candidate_targets={"python:target_fn": [("target.target_fn", "target.py")]},
+    )
+    graph = build_graph(res, facts, repo)
+    # Inject 41,851 AffectedInfo entries into _prediction_cache to benchmark full summary path
+    fake_affected = [
+        AffectedInfo(
+            file=f"pkg/mod_{i % 500}/f_{i % 2000}.py",
+            function=f"fn_{i}",
+            qualified_name=f"pkg.mod_{i % 500}.f_{i % 2000}.fn_{i}",
+            line=10 + (i % 100),
+            depth=1 if i < 20 else 2,
+            confidence="direct" if i < 20 else "name-match-only",
+            best_depth=1 if i < 20 else 2,
+            edge_type="call",
+            callsite_file=f"pkg/mod_{i % 500}/f_{i % 2000}.py",
+            callsite_line=10 + (i % 100),
+            key=f"k_{i}",
+        )
+        for i in range(41851)
+    ]
+    graph._prediction_cache[("target.py", (1,), "signature", "breaking_change")] = (
+        "target.py",
+        ["target.target_fn"],
+        [
+            {
+                "name": "target_fn",
+                "qualified_name": "target.target_fn",
+                "file": "target.py",
+                "line_start": 1,
+                "line_end": 2,
+            }
+        ],
+        fake_affected,
+        [],
+    )
+    monkeypatch.setattr(br_server, "ensure_graph_state", lambda *_a, **_kw: (graph, [], []))
+    monkeypatch.setattr(
+        br_server.snapshot_service,
+        "cached_graph_state",
+        lambda *_a, **_kw: (graph, facts, {"target.py": "h"}, {}),
+    )
+    t0 = perf_counter()
+    out = br_server.run_get_blast_radius(
+        "target.py",
+        1,
+        repo_path=str(repo),
+        output_profile="compact",
+        view="summary",
+        max_tokens=3500,
+    )
+    elapsed = perf_counter() - t0
+    assert out["total_affected"] == 41851
+    assert out["truncated"] is True
+    assert elapsed < 2.5
+
+
+def test_warm_dirty_http_route_reuses_ts_traces_with_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Warm dirty Python HTTP route edit skips trace_http_wrapper_calls and matches cold parity."""
+    import subprocess
+    from blastradius import http_wrapper_trace, snapshot_service as snapshots
+    from blastradius.repo_contract_checks import run_repo_contract_checks
+
+    repo = tmp_path / "repo"
+    (repo / "backend").mkdir(parents=True)
+    (repo / "web" / "src").mkdir(parents=True)
+    (repo / "pyproject.toml").write_text("[project]\nname='http_parity'\n", encoding="utf-8")
+    (repo / "backend" / "api.py").write_text(
+        "from fastapi import FastAPI\napp = FastAPI()\n"
+        '@app.get("/v1/items")\ndef list_items():\n    return []\n',
+        encoding="utf-8",
+    )
+    (repo / "web" / "package.json").write_text('{"name":"web"}\n', encoding="utf-8")
+    (repo / "web" / "src" / "client.ts").write_text(
+        'export async function load() { return fetch("/v1/items"); }\n',
+        encoding="utf-8",
+    )
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "ci@example.com"],
+        ["git", "config", "user.name", "CI"],
+        ["git", "add", "."],
+        ["git", "commit", "-m", "init"],
+    ):
+        subprocess.run(cmd, cwd=repo, check=True, capture_output=True)
+
+    snapshots.ensure_graph_state(repo)
+    (repo / "backend" / "api.py").write_text(
+        "from fastapi import FastAPI\napp = FastAPI()\n"
+        '@app.get("/v2/items")\ndef list_items():\n    return []\n',
+        encoding="utf-8",
+    )
+
+    trace_calls: list[int] = []
+    orig_trace = http_wrapper_trace.trace_http_wrapper_calls
+
+    def counted_trace(*args: Any, **kwargs: Any) -> Any:
+        trace_calls.append(1)
+        return orig_trace(*args, **kwargs)
+
+    monkeypatch.setattr(http_wrapper_trace, "trace_http_wrapper_calls", counted_trace)
+    warm = run_repo_contract_checks(repo)
+    assert trace_calls == []
+    assert warm["overall_status"] == "confirmed_break"
+
+    cold = run_repo_contract_checks(repo, persist_cache=False)
+    assert warm == cold
+
+
+def test_awaited_params_proxy_provenance_and_adversarial_traps() -> None:
+    """(await params).path and (await ctx.params).path emit rewrites; 7 traps emit 0."""
+    from blastradius.ts_parser import parse_ts_source
+
+    rel = "web/src/app/api/[...path]/route.ts"
+
+    def rewrites(src: str) -> list[tuple[str, str]]:
+        facts = parse_ts_source(rel, src, src.splitlines())
+        return [(rw.source, rw.destination) for rw in facts.next_rewrites]
+
+    ok_direct = (
+        "async function handleRequest(req: Request, path: string[]) {\n"
+        '  return fetch(`${process.env.API_ORIGIN}/${path.join("/")}`);\n'
+        "}\n"
+        "export async function GET(\n"
+        "  req: Request,\n"
+        "  { params }: { params: Promise<{ path: string[] }> },\n"
+        ") {\n"
+        "  return handleRequest(req, (await params).path);\n"
+        "}\n"
+    )
+    ok_ctx = (
+        "async function handleRequest(req: Request, path: string[]) {\n"
+        '  return fetch(`${process.env.API_ORIGIN}/${path.join("/")}`);\n'
+        "}\n"
+        "export async function POST(\n"
+        "  req: Request,\n"
+        "  context: { params: Promise<{ path: string[] }> },\n"
+        ") {\n"
+        "  return handleRequest(req, (await context.params).path);\n"
+        "}\n"
+    )
+    assert rewrites(ok_direct) == [("/api/:path*", "/:path*")]
+    assert rewrites(ok_ctx) == [("/api/:path*", "/:path*")]
+
+    traps = [
+        # 1. other.path
+        (
+            "function h(req: Request, p: string[]) { return fetch(`http://x/${p.join('/')}`); }\n"
+            "export async function GET(\n"
+            "  req: Request, { params }: { params: { path: string[] } }\n"
+            ") {\n"
+            "  const other = { path: ['a'] }; return h(req, other.path);\n}\n"
+        ),
+        # 2. ["fixed"]
+        (
+            "function h(req: Request, p: string[]) { return fetch(`http://x/${p.join('/')}`); }\n"
+            "export async function GET(\n"
+            "  req: Request, { params }: { params: { path: string[] } }\n"
+            ") {\n"
+            "  return h(req, ['fixed']);\n}\n"
+        ),
+        # 3. /details trailing segment
+        (
+            "function h(req: Request, p: string[]) {\n"
+            "  return fetch(`http://x/${p.join('/')}/details`);\n}\n"
+            "export async function GET(\n"
+            "  req: Request, { params }: { params: { path: string[] } }\n"
+            ") {\n"
+            "  return h(req, (await params).path);\n}\n"
+        ),
+        # 4. ${tenant} intervening segment
+        (
+            "function h(req: Request, p: string[], tenant: string) {\n"
+            "  return fetch(`http://x/${tenant}/${p.join('/')}`);\n}\n"
+            "export async function GET(\n"
+            "  req: Request, { params }: { params: { path: string[] } }\n"
+            ") {\n"
+            "  return h(req, (await params).path, 't1');\n}\n"
+        ),
+        # 5. helper local shadowing const path = ["fixed"]
+        (
+            "function h(req: Request, path: string[]) {\n"
+            "  const path = ['fixed']; return fetch(`http://x/${path.join('/')}`);\n}\n"
+            "export async function GET(\n"
+            "  req: Request, { params }: { params: { path: string[] } }\n"
+            ") {\n"
+            "  return h(req, (await params).path);\n}\n"
+        ),
+        # 6. dead helper
+        (
+            "function dead(req: Request, path: string[]) {\n"
+            "  return fetch(`http://x/${path.join('/')}`);\n}\n"
+            "export async function GET(req: Request) { return fetch('http://x/ok'); }\n"
+        ),
+        # 7. swapped parameter position
+        (
+            "function h(req: Request, p: string[]) { return fetch(`http://x/${p.join('/')}`); }\n"
+            "export async function GET(\n"
+            "  req: Request, { params }: { params: { path: string[] } }\n"
+            ") {\n"
+            "  return h((await params).path, req);\n}\n"
+        ),
+    ]
+    for trap in traps:
+        assert rewrites(trap) == [], trap
+
+
+def test_corrupt_single_sqlite_facts_zlib_recovers_cleanly(tmp_path: Path) -> None:
+    """Corrupt single-row file_facts.facts_zlib = X'00' recovers without raising zlib.error."""
+    import sqlite3
+    from blastradius import snapshot_service as snapshots
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("def alpha(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+    (repo / "b.py").write_text(
+        "from a import alpha\ndef beta() -> int:\n    return alpha(2)\n", encoding="utf-8"
+    )
+    snapshots.ensure_graph_state(repo)
+
+    db_path = repo / ".blastradius" / "cache.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    with conn:
+        conn.execute("UPDATE file_facts SET facts_zlib = X'00' WHERE posix_path = 'a.py'")
+    conn.close()
+
+    snapshots._graph_cache.clear()
+    snapshots._disk_entries_cache.clear()
+    snapshots._stat_cache.clear()
+
+    # Lazy access on corrupt row and dirty reload both recover cleanly.
+    graph, _, _ = snapshots.ensure_graph_state(repo)
+    assert graph._file_facts["a.py"].definitions[0].name == "alpha"
+
+    (repo / "b.py").write_text(
+        "from a import alpha\ndef beta() -> int:\n    return alpha(3)\n", encoding="utf-8"
+    )
+    snapshots._graph_cache.clear()
+    graph2, _, _ = snapshots.ensure_graph_state(repo)
+    assert graph2._file_facts["a.py"].definitions[0].name == "alpha"
+    assert graph2._file_facts["b.py"].definitions[0].name == "beta"
+
+
+def test_scoped_incremental_dirty_resolution_and_7_case_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """1-file dirty edit on 120-file repo hydrates <20 facts, skips domains, and matches cold."""
+    import subprocess
+    from blastradius import incremental_resolver, snapshot_service as snapshots, sqlite_cache
+    from blastradius.extractors import fastapi_resolver, nextjs_resolver
+    from blastradius.repo_contract_checks import run_repo_contract_checks
+
+    repo = tmp_path / "scale120"
+    (repo / "backend" / "pkg").mkdir(parents=True)
+    (repo / "web" / "src").mkdir(parents=True)
+    (repo / "pyproject.toml").write_text("[project]\nname='scale120'\n", encoding="utf-8")
+    for i in range(114):
+        (repo / "backend" / f"util_{i}.py").write_text(
+            f"def util_{i}(v: int) -> int:\n    return v + {i}\n", encoding="utf-8"
+        )
+    (repo / "backend" / "pkg" / "service.py").write_text(
+        "def send(value: int) -> int:\n    return value\n", encoding="utf-8"
+    )
+    (repo / "backend" / "pkg" / "client.py").write_text(
+        "from backend.pkg.service import send\ndef call_it() -> int:\n    return send(1)\n",
+        encoding="utf-8",
+    )
+    (repo / "backend" / "api.py").write_text(
+        "from fastapi import APIRouter\nrouter = APIRouter(prefix='/v1')\n"
+        "@router.get('/items')\ndef get_items():\n    return []\n",
+        encoding="utf-8",
+    )
+    (repo / "web" / "package.json").write_text('{"name":"web"}\n', encoding="utf-8")
+    (repo / "web" / "src" / "Button.tsx").write_text(
+        "export function Button({ label }: { label: string }) {\n"
+        "  return <button>{label}</button>;\n}\n",
+        encoding="utf-8",
+    )
+    (repo / "web" / "src" / "Page.tsx").write_text(
+        "import { Button } from './Button';\n"
+        "export function Page() { return <Button label='go' />; }\n",
+        encoding="utf-8",
+    )
+    (repo / "web" / "src" / "api_client.ts").write_text(
+        "export function loadItems() { return fetch('/v1/items'); }\n", encoding="utf-8"
+    )
+    for cmd in (
+        ["git", "init", "-q"],
+        ["git", "config", "user.email", "ci@example.com"],
+        ["git", "config", "user.name", "CI"],
+        ["git", "add", "."],
+        ["git", "commit", "-qm", "init"],
+    ):
+        subprocess.run(cmd, cwd=repo, check=True, capture_output=True)
+
+    snapshots.ensure_graph_state(repo)
+    snapshots._graph_cache.clear()
+    snapshots._disk_entries_cache.clear()
+    snapshots._stat_cache.clear()
+
+    # Non-route 1-file Python edit: <20 facts hydrated, 0 FastAPI/Next.js calls, exact parity.
+    hydrated: list[str] = []
+    orig_decode = sqlite_cache._decode_facts_blob
+
+    def counted_decode(blob: bytes) -> Any:
+        facts = orig_decode(blob)
+        hydrated.append(facts.file)
+        return facts
+
+    fp_calls: list[int] = []
+    nj_calls: list[int] = []
+    orig_fp = incremental_resolver.resolve_fastapi_pydantic
+    orig_nj = incremental_resolver.resolve_nextjs_react
+    orig_full_fp = fastapi_resolver.resolve_fastapi_pydantic
+    orig_full_nj = nextjs_resolver.resolve_nextjs_react
+
+    def counted_fp(*args: Any, **kwargs: Any) -> Any:
+        fp_calls.append(1)
+        return orig_fp(*args, **kwargs)
+
+    def counted_nj(*args: Any, **kwargs: Any) -> Any:
+        nj_calls.append(1)
+        return orig_nj(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite_cache, "_decode_facts_blob", counted_decode)
+    monkeypatch.setattr(incremental_resolver, "resolve_fastapi_pydantic", counted_fp)
+    monkeypatch.setattr(incremental_resolver, "resolve_nextjs_react", counted_nj)
+    monkeypatch.setattr(
+        fastapi_resolver, "resolve_fastapi_pydantic",
+        lambda *a, **kw: (fp_calls.append(1), orig_full_fp(*a, **kw))[1],
+    )
+    monkeypatch.setattr(
+        nextjs_resolver, "resolve_nextjs_react",
+        lambda *a, **kw: (nj_calls.append(1), orig_full_nj(*a, **kw))[1],
+    )
+
+    (repo / "backend" / "pkg" / "service.py").write_text(
+        "def send(value: int, *, mode: str) -> int:\n    return value\n", encoding="utf-8"
+    )
+    warm_g, _, _ = snapshots.ensure_graph_state(repo)
+    assert len(hydrated) < 20
+    assert fp_calls == []
+    assert nj_calls == []
+    cold_g, _, _ = snapshots.ensure_graph_state(repo, persist_cache=False)
+    warm_edges = {
+        (e.source_file, e.target_file, e.edge_type, e.confidence)
+        for e in warm_g.resolution.edges
+    }
+    cold_edges = {
+        (e.source_file, e.target_file, e.edge_type, e.confidence)
+        for e in cold_g.resolution.edges
+    }
+    assert warm_edges == cold_edges
+    assert run_repo_contract_checks(repo) == run_repo_contract_checks(repo, persist_cache=False)
+
+    # Check the remaining 6 dirty cases for exact warm == cold parity.
+    cases: list[tuple[str, Any]] = [
+        (
+            "py_delete",
+            lambda: (repo / "backend" / "pkg" / "service.py").write_text("", encoding="utf-8"),
+        ),
+        ("py_file_set", lambda: (
+            (repo / "backend" / "pkg" / "client.py").unlink(),
+            (repo / "backend" / "pkg" / "added.py").write_text(
+                "from backend.pkg.service import send\nx = send(1)\n", encoding="utf-8"
+            ),
+        )),
+        ("router_rename", lambda: (repo / "backend" / "api.py").write_text(
+            "from fastapi import APIRouter\nrouter = APIRouter(prefix='/v2')\n"
+            "@router.get('/items')\ndef get_items():\n    return []\n", encoding="utf-8"
+        )),
+        ("new_router_get", lambda: (repo / "backend" / "api.py").write_text(
+            "from fastapi import APIRouter\nrouter = APIRouter(prefix='/v1')\n"
+            "@router.get('/items')\ndef get_items():\n    return []\n"
+            "@router.get('/extra')\ndef get_extra():\n    return []\n", encoding="utf-8"
+        )),
+        ("tsx_prop_rename", lambda: (repo / "web" / "src" / "Button.tsx").write_text(
+            "export function Button({ title }: { title: string }) {\n"
+            "  return <button>{title}</button>;\n}\n",
+            encoding="utf-8",
+        )),
+        ("config_fallback", lambda: (repo / "pyproject.toml").write_text(
+            "[project]\nname='scale120'\n[tool.pytest.ini_options]\npythonpath=['backend']\n",
+            encoding="utf-8",
+        )),
+    ]
+    for _name, mutate in cases:
+        subprocess.run(["git", "reset", "--hard", "-q", "HEAD"], cwd=repo, check=True)
+        subprocess.run(["git", "clean", "-fdq", "-e", ".blastradius"], cwd=repo, check=True)
+        snapshots._graph_cache.clear()
+        snapshots.ensure_graph_state(repo)
+        snapshots._graph_cache.clear()
+        mutate()
+        wg, _, _ = snapshots.ensure_graph_state(repo)
+        cg, _, _ = snapshots.ensure_graph_state(repo, persist_cache=False)
+        w_e = {
+            (e.source_file, e.target_file, e.edge_type, e.confidence) for e in wg.resolution.edges
+        }
+        c_e = {
+            (e.source_file, e.target_file, e.edge_type, e.confidence) for e in cg.resolution.edges
+        }
+        assert w_e == c_e
+        warm_chk = run_repo_contract_checks(repo)
+        cold_chk = run_repo_contract_checks(repo, persist_cache=False)
+        assert warm_chk == cold_chk
+
+
+def test_whole_check_hydration_and_deleted_producer_symbol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whole contract check hydrates <20 facts on 122 files and catches deleted symbols."""
+    import subprocess
+    from blastradius import cache_codec, incremental_resolver
+    from blastradius import snapshot_service as snapshots
+    from blastradius import sqlite_cache
+    from blastradius.extractors import fastapi_resolver, nextjs_resolver
+    from blastradius.repo_contract_checks import run_repo_contract_checks
+
+    repo = tmp_path / "scale122"
+    (repo / "backend" / "pkg").mkdir(parents=True)
+    (repo / "web" / "src").mkdir(parents=True)
+    (repo / "pyproject.toml").write_text("[project]\nname='scale122'\n", encoding="utf-8")
+    for i in range(114):
+        (repo / "backend" / f"util_{i}.py").write_text(
+            f"def util_{i}(v: int) -> int:\n    return v + {i}\n", encoding="utf-8"
+        )
+    (repo / "backend" / "pkg" / "service.py").write_text(
+        "def send(value: int) -> int:\n    return value\n", encoding="utf-8"
+    )
+    (repo / "backend" / "pkg" / "client.py").write_text(
+        "from backend.pkg.service import send\n"
+        "def process_mcp_result(val: int) -> int:\n    return send(val)\n",
+        encoding="utf-8",
+    )
+    (repo / "backend" / "pkg" / "mcp_tool.py").write_text(
+        "from backend.pkg.client import process_mcp_result\n"
+        "def run_tool() -> int:\n    return process_mcp_result(1)\n",
+        encoding="utf-8",
+    )
+    (repo / "backend" / "api.py").write_text(
+        "from fastapi import APIRouter\nrouter = APIRouter(prefix='/v1')\n"
+        "@router.get('/items')\ndef get_items():\n    return []\n",
+        encoding="utf-8",
+    )
+    (repo / "web" / "package.json").write_text('{"name":"web"}\n', encoding="utf-8")
+    (repo / "web" / "next.config.mjs").write_text(
+        "export default { async rewrites() { return []; } };\n", encoding="utf-8"
+    )
+    (repo / "web" / "src" / "Button.tsx").write_text(
+        "export function Button({ label }: { label: string }) {\n"
+        "  return <button>{label}</button>;\n}\n",
+        encoding="utf-8",
+    )
+    (repo / "web" / "src" / "Page.tsx").write_text(
+        "import { Button } from './Button';\n"
+        "export function Page() { return <Button label='go' />; }\n",
+        encoding="utf-8",
+    )
+    for cmd in (
+        ["git", "init", "-q"],
+        ["git", "config", "user.email", "ci@example.com"],
+        ["git", "config", "user.name", "CI"],
+        ["git", "add", "."],
+        ["git", "commit", "-qm", "init"],
+    ):
+        subprocess.run(cmd, cwd=repo, check=True, capture_output=True)
+
+    snapshots.ensure_graph_state(repo)
+    snapshots._graph_cache.clear()
+    snapshots._disk_entries_cache.clear()
+    snapshots._stat_cache.clear()
+
+    hydrated_blobs: list[str] = []
+    hydrated_codec: list[int] = []
+    orig_decode = sqlite_cache._decode_facts_blob
+    orig_deser = cache_codec.deserialize_compact_file_facts
+
+    def counted_decode(blob: bytes) -> Any:
+        facts = orig_decode(blob)
+        hydrated_blobs.append(facts.file)
+        return facts
+
+    def counted_deser(data: dict[str, Any]) -> Any:
+        hydrated_codec.append(1)
+        return orig_deser(data)
+
+    fp_calls: list[int] = []
+    trace_calls: list[int] = []
+    nj_calls: list[int] = []
+    orig_fp = incremental_resolver.resolve_fastapi_pydantic
+    orig_full_fp = fastapi_resolver.resolve_fastapi_pydantic
+    orig_nj = incremental_resolver.resolve_nextjs_react
+    orig_full_nj = nextjs_resolver.resolve_nextjs_react
+    orig_trace = nextjs_resolver.trace_http_wrapper_calls
+
+    monkeypatch.setattr(sqlite_cache, "_decode_facts_blob", counted_decode)
+    monkeypatch.setattr(cache_codec, "deserialize_compact_file_facts", counted_deser)
+    monkeypatch.setattr(
+        incremental_resolver,
+        "resolve_fastapi_pydantic",
+        lambda *a, **kw: (fp_calls.append(1), orig_fp(*a, **kw))[1],
+    )
+    monkeypatch.setattr(
+        fastapi_resolver,
+        "resolve_fastapi_pydantic",
+        lambda *a, **kw: (fp_calls.append(1), orig_full_fp(*a, **kw))[1],
+    )
+    monkeypatch.setattr(
+        incremental_resolver,
+        "resolve_nextjs_react",
+        lambda *a, **kw: (nj_calls.append(1), orig_nj(*a, **kw))[1],
+    )
+    monkeypatch.setattr(
+        nextjs_resolver,
+        "resolve_nextjs_react",
+        lambda *a, **kw: (nj_calls.append(1), orig_full_nj(*a, **kw))[1],
+    )
+    monkeypatch.setattr(
+        nextjs_resolver,
+        "trace_http_wrapper_calls",
+        lambda *a, **kw: (trace_calls.append(1), orig_trace(*a, **kw))[1],
+    )
+
+    # Case 1: 1-file non-route Python edit around the ENTIRE run_repo_contract_checks call.
+    (repo / "backend" / "pkg" / "service.py").write_text(
+        "def send(value: int, *, mode: str) -> int:\n    return value\n", encoding="utf-8"
+    )
+    warm_sig = run_repo_contract_checks(repo)
+    assert len(hydrated_blobs) < 20
+    assert len(hydrated_codec) < 20
+    assert fp_calls == []
+    assert trace_calls == []
+    assert nj_calls == []
+    cold_sig = run_repo_contract_checks(repo, persist_cache=False)
+    assert warm_sig == cold_sig
+
+    # Case 2: Deleting a symbol in backend/pkg/client.py catches mcp_tool.py (<20 facts).
+    subprocess.run(["git", "reset", "--hard", "-q", "HEAD"], cwd=repo, check=True)
+    snapshots._graph_cache.clear()
+    snapshots._disk_entries_cache.clear()
+    snapshots._stat_cache.clear()
+    snapshots.ensure_graph_state(repo)
+    snapshots._graph_cache.clear()
+    snapshots._disk_entries_cache.clear()
+    snapshots._stat_cache.clear()
+    hydrated_blobs.clear()
+    hydrated_codec.clear()
+    fp_calls.clear()
+    trace_calls.clear()
+    nj_calls.clear()
+
+    (repo / "backend" / "pkg" / "client.py").write_text(
+        "from backend.pkg.service import send\n", encoding="utf-8"
+    )
+    warm_del = run_repo_contract_checks(repo)
+    assert len(hydrated_blobs) < 20
+    assert len(hydrated_codec) < 20
+    assert fp_calls == []
+    assert trace_calls == []
+    assert nj_calls == []
+    assert any(
+        f["status"] == "confirmed_break" and f["file"] == "backend/pkg/mcp_tool.py"
+        for f in warm_del["findings"]
+    )
+    cold_del = run_repo_contract_checks(repo, persist_cache=False)
+    assert warm_del == cold_del
+
+    # Case 3: TSX closed-prop rename on 122-file repo hydrates <20 facts and catches Page.tsx.
+    subprocess.run(["git", "reset", "--hard", "-q", "HEAD"], cwd=repo, check=True)
+    snapshots._graph_cache.clear()
+    snapshots._disk_entries_cache.clear()
+    snapshots._stat_cache.clear()
+    snapshots.ensure_graph_state(repo)
+    snapshots._graph_cache.clear()
+    snapshots._disk_entries_cache.clear()
+    snapshots._stat_cache.clear()
+    hydrated_blobs.clear()
+    hydrated_codec.clear()
+    fp_calls.clear()
+
+    (repo / "web" / "src" / "Button.tsx").write_text(
+        "export function Button({ title }: { title: string }) {\n"
+        "  return <button>{title}</button>;\n}\n",
+        encoding="utf-8",
+    )
+    warm_tsx = run_repo_contract_checks(repo)
+    assert len(hydrated_blobs) < 20
+    assert len(hydrated_codec) < 20
+    assert fp_calls == []
+    assert any(
+        f["status"] == "confirmed_break" and f["file"] == "web/src/Page.tsx"
+        for f in warm_tsx["findings"]
+    )
+    cold_tsx = run_repo_contract_checks(repo, persist_cache=False)
+    assert warm_tsx == cold_tsx
