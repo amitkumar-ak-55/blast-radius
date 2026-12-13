@@ -84,16 +84,24 @@ def _collect_current_file_states(
     hashes: dict[str, str] = {}
     paths: dict[str, Path] = {}
     stats: dict[str, tuple[int, int, str]] = {}
+    repo_root_resolved = repo_root.resolve()
     for fpath in iter_source_files(repo_root):
         rel = posix_rel(fpath, repo_root)
         try:
-            st = fpath.stat()
+            resolved_path = fpath.resolve()
+            if not resolved_path.is_relative_to(repo_root_resolved):
+                print(
+                    f"[blastradius] warning: skipping file outside repo_root: {rel}",
+                    file=sys.stderr,
+                )
+                continue
+            st = resolved_path.stat()
             mtime_ns = int(st.st_mtime_ns)
             size = int(st.st_size)
             if size > MAX_FILE_BYTES:
                 file_hash = f"oversized:{size}"
             else:
-                raw = fpath.read_bytes()
+                raw = resolved_path.read_bytes()
                 file_hash = hashlib.sha256(raw).hexdigest()
                 if bytes_out is not None:
                     bytes_out[rel] = raw

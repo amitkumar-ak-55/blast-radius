@@ -331,6 +331,11 @@ def _pure_name(rel_posix: str) -> str:
     return rel_posix if idx == -1 else rel_posix[idx + 1 :]
 
 
+def _junction_detection_available() -> bool:
+    """Return True when this interpreter exposes reliable junction detection."""
+    return callable(getattr(os.path, "isjunction", None))
+
+
 def _is_link_or_junction(path: Path) -> bool:
     """Return True if path is a symlink or Windows directory junction."""
     if path.is_symlink():
@@ -390,6 +395,8 @@ def _iter_files_git(
 
     files: list[Path] = []
     seen_files: set[str] = set()
+    repo_root_resolved = repo_root.resolve()
+    can_detect_junctions = _junction_detection_available()
     dir_cache: dict[str, Path | None] = {"": repo_root}
 
     def _resolve_parent_dir(parts: list[str]) -> Path | None:
@@ -411,7 +418,7 @@ def _iter_files_git(
                 cur = cached
                 continue
             cand = cur / seg
-            if _is_link_or_junction(cand):
+            if _is_link_or_junction(cand) or not can_detect_junctions:
                 try:
                     resolved_dir = cand.resolve()
                 except OSError as exc:
@@ -419,7 +426,7 @@ def _iter_files_git(
                     dir_cache[key] = None
                     dir_cache[parent_key] = None
                     return None
-                if not resolved_dir.is_relative_to(repo_root):
+                if not resolved_dir.is_relative_to(repo_root_resolved):
                     print(
                         f"[blastradius] warning: skipping symlink outside repo_root: {key}",
                         file=sys.stderr,
