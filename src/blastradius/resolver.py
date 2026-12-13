@@ -7,13 +7,16 @@ import json
 import os
 import sys
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from blastradius.extractors.db_resolver import DbContractRecord, resolve_db_contracts
 from blastradius.extractors.fastapi_resolver import resolve_fastapi_pydantic
-from blastradius.extractors.nextjs_resolver import BoundaryViolation, resolve_nextjs_react
+from blastradius.extractors.nextjs_resolver import (
+    BoundaryViolation, NextJsResolution, resolve_nextjs_react,
+)
 from blastradius.extractors.structured_types_inheritance import resolve_structured_inheritance
 from blastradius.identity import DeclarationIndex
 from blastradius.python_roots import (
@@ -114,6 +117,10 @@ class ResolutionResult:
     )
     traced_http_calls: tuple[TracedHttpCall, ...] = ()
     has_traced_http_calls: bool = False
+    nextjs_edge_range: tuple[int, int] | None = None
+    core_edge_end: int | None = None
+    fastapi_edge_range: tuple[int, int] | None = None
+    db_edge_range: tuple[int, int] | None = None
 
 
 def _resolve_relative_import(from_file: str, module_str: str) -> str | None:
@@ -426,7 +433,7 @@ def _is_ts_source(posix_file: str) -> bool:
     return posix_file.endswith(TS_EXTENSIONS)
 
 
-def _probe_ts_candidate(candidate: str, file_facts: dict[str, FileFacts]) -> str | None:
+def _probe_ts_candidate(candidate: str, file_facts: Mapping[str, FileFacts]) -> str | None:
     """Probe exact, extension, .js->.ts ESM alias, and index barrel candidates."""
     norm = candidate.strip("/")
     if not norm:
@@ -452,7 +459,7 @@ def _probe_ts_candidate(candidate: str, file_facts: dict[str, FileFacts]) -> str
 def _resolve_ts_module_file(
     from_file: str,
     specifier: str,
-    file_facts: dict[str, FileFacts],
+    file_facts: Mapping[str, FileFacts],
     ts_configs: list[tuple[str, str, dict[str, list[str]]]],
 ) -> str | None:
     """Resolve a TS/JS import specifier to a repository file path if statically known."""
@@ -1148,50 +1155,26 @@ def _lookup_string_ref_targets(
     ]
 
 
-def resolve_references(
+def _resolve_core_edges_for_files(
     file_facts: dict[str, FileFacts],
-    repo_root: Path | None = None,
+    emit_files: set[str] | None,
     *,
+    module_index: dict[str, str],
+    qualified_index: dict[str, list[tuple[str, str]]],
+    qualified_suffix_index: dict[str, list[str]],
+    candidate_targets: dict[str, list[tuple[str, str]]],
+    import_map: dict[str, dict[str, tuple[str, str]]],
+    reexport_aliases: dict[str, str],
+    class_bases: dict[str, list[str]],
+    class_files: dict[str, str],
+    ts_configs: list[Any],
     restrict_call_sources: set[str] | None = None,
-) -> ResolutionResult:
-    """Resolve imports, calls, type annotations, and inheritance across a repo.
-
-    ``restrict_call_sources`` keeps full import/route/contract resolution but only
-    emits call, inheritance, and string-reference edges from the given files. It
-    is used for pre-edit baselines on small diffs, where every other file's
-    ordinary edges are already known from the current resolution.
-    """
+) -> list[ResolvedEdge]:
+    """Emit import, re-export, inheritance, type_ref, call, and string_ref edges."""
     edges: list[ResolvedEdge] = []
-    module_index, qualified_index, bare_index = _build_indexes(file_facts)
-    qualified_suffix_index = _build_qualified_suffix_index(qualified_index)
-    candidate_targets: dict[str, list[tuple[str, str]]] = {}
-    for name, entries in bare_index.items():
-        for qname, file in entries:
-            group = f"{_language_family(file, file_facts)}:{name}"
-            candidate_targets.setdefault(group, []).append((qname, file))
-    contexts = build_contexts(repo_root, file_facts) if repo_root is not None else {}
-    ts_configs = _load_ts_path_config(repo_root)
-    import_map, reexport_aliases, resolution_warnings = _build_import_map(
-        file_facts,
-        module_index,
-        qualified_index,
-        repo_root=repo_root,
-        contexts=contexts,
-        ts_configs=ts_configs,
-    )
-    for ctx in contexts.values():
-        resolution_warnings.extend(ctx.warnings)
-
-    # Pre-compute class metadata for inheritance and method lookup.
-    class_bases: dict[str, list[str]] = {}
-    class_files: dict[str, str] = {}
-    for facts in (file_facts[k] for k in sorted(file_facts)):
-        for defn in facts.definitions:
-            if defn.kind in ("class", "interface"):
-                class_bases[defn.qualified_name] = defn.base_classes
-                class_files[defn.qualified_name] = defn.file
-
     for posix_file, facts in sorted(file_facts.items()):
+        if emit_files is not None and posix_file not in emit_files:
+            continue
         module_prefix = module_path_for_file(posix_file)
         file_imports = import_map.get(posix_file, {})
         builtin_set = _JS_BUILTIN_NAMES if facts.language == "typescript" else _BUILTIN_NAMES
@@ -1550,7 +1533,68 @@ def resolve_references(
                         confidence="name-match-only",
                     )
                 )
+    return edges
 
+
+def resolve_references(
+    file_facts: dict[str, FileFacts],
+    repo_root: Path | None = None,
+    *,
+    restrict_call_sources: set[str] | None = None,
+    reuse_nextjs: ResolutionResult | None = None,
+) -> ResolutionResult:
+    """Resolve imports, calls, type annotations, and inheritance across a repo.
+
+    ``restrict_call_sources`` keeps full import/route/contract resolution but only
+    emits call, inheritance, and string-reference edges from the given files. It
+    is used for pre-edit baselines on small diffs, where every other file's
+    ordinary edges are already known from the current resolution.
+    ``reuse_nextjs`` keeps the exact Next.js domain result for Python-only edits.
+    """
+    module_index, qualified_index, bare_index = _build_indexes(file_facts)
+    qualified_suffix_index = _build_qualified_suffix_index(qualified_index)
+    candidate_targets: dict[str, list[tuple[str, str]]] = {}
+    for name, entries in bare_index.items():
+        for qname, file in entries:
+            group = f"{_language_family(file, file_facts)}:{name}"
+            candidate_targets.setdefault(group, []).append((qname, file))
+    contexts = build_contexts(repo_root, file_facts) if repo_root is not None else {}
+    ts_configs = _load_ts_path_config(repo_root)
+    import_map, reexport_aliases, resolution_warnings = _build_import_map(
+        file_facts,
+        module_index,
+        qualified_index,
+        repo_root=repo_root,
+        contexts=contexts,
+        ts_configs=ts_configs,
+    )
+    for ctx in contexts.values():
+        resolution_warnings.extend(ctx.warnings)
+
+    # Pre-compute class metadata for inheritance and method lookup.
+    class_bases: dict[str, list[str]] = {}
+    class_files: dict[str, str] = {}
+    for facts in (file_facts[k] for k in sorted(file_facts)):
+        for defn in facts.definitions:
+            if defn.kind in ("class", "interface"):
+                class_bases[defn.qualified_name] = defn.base_classes
+                class_files[defn.qualified_name] = defn.file
+
+    edges = _resolve_core_edges_for_files(
+        file_facts,
+        None,
+        module_index=module_index,
+        qualified_index=qualified_index,
+        qualified_suffix_index=qualified_suffix_index,
+        candidate_targets=candidate_targets,
+        import_map=import_map,
+        reexport_aliases=reexport_aliases,
+        class_bases=class_bases,
+        class_files=class_files,
+        ts_configs=ts_configs,
+        restrict_call_sources=restrict_call_sources,
+    )
+    core_edge_end = len(edges)
     fp_res = resolve_fastapi_pydantic(
         file_facts=file_facts,
         import_map=import_map,
@@ -1571,28 +1615,48 @@ def resolve_references(
             context_for_file(f, contexts), mod_name, file_facts, module_index
         ),
     )
+    fp_start = len(edges)
     edges.extend(fp_res.edges)
+    fastapi_edge_range = (fp_start, len(edges))
     resolution_warnings.extend(fp_res.warnings)
 
-    nj_res = resolve_nextjs_react(
-        file_facts=file_facts,
-        import_map=import_map,
-        resolve_symbol=lambda expr, f: _resolve_symbol_ref(
-            expr,
-            import_map.get(f, {}),
-            qualified_index,
-            reexport_aliases,
-            module_index,
-            module_path_for_file(f),
-            source_file=f,
+    if reuse_nextjs is not None and reuse_nextjs.nextjs_edge_range is not None:
+        nj_res = NextJsResolution(
+            edges=tuple(reuse_nextjs.edges[slice(*reuse_nextjs.nextjs_edge_range)]),
+            jsx_prop_slots=reuse_nextjs.jsx_prop_slots,
+            component_props=reuse_nextjs.component_props,
+            extra_client_endpoints=reuse_nextjs.extra_client_endpoints,
+            boundary_violations=reuse_nextjs.boundary_violations,
+            component_props_by_file={
+                (file, spec.component_symbol): spec
+                for file, facts in file_facts.items() for spec in facts.component_props
+            },
+            suppressed_client_sites=reuse_nextjs.suppressed_client_sites,
+            client_rewrite_evidence=reuse_nextjs.client_rewrite_evidence,
+            traced_http_calls=reuse_nextjs.traced_http_calls,
+        )
+    else:
+        nj_res = resolve_nextjs_react(
             file_facts=file_facts,
-        ),
-        resolve_ts_file=lambda f, spec: _resolve_ts_module_file(
-            f, spec, file_facts, ts_configs
-        ),
-        repo_root=repo_root,
-    )
+            import_map=import_map,
+            resolve_symbol=lambda expr, f: _resolve_symbol_ref(
+                expr,
+                import_map.get(f, {}),
+                qualified_index,
+                reexport_aliases,
+                module_index,
+                module_path_for_file(f),
+                source_file=f,
+                file_facts=file_facts,
+            ),
+            resolve_ts_file=lambda f, spec: _resolve_ts_module_file(
+                f, spec, file_facts, ts_configs
+            ),
+            repo_root=repo_root,
+        )
+    nextjs_start = len(edges)
     edges.extend(nj_res.edges)
+    nextjs_edge_range = (nextjs_start, len(edges))
 
     db_res = resolve_db_contracts(
         file_facts,
@@ -1611,7 +1675,9 @@ def resolve_references(
             file_facts=file_facts,
         ),
     )
+    db_start = len(edges)
     edges.extend(db_res.edges)
+    db_edge_range = (db_start, len(edges))
 
     identity = DeclarationIndex(file_facts)
     structured_by_key_raw: dict[str, StructuredTypeInfo] = {}
@@ -1731,4 +1797,8 @@ def resolve_references(
         client_rewrite_evidence=nj_res.client_rewrite_evidence,
         traced_http_calls=nj_res.traced_http_calls,
         has_traced_http_calls=True,
+        nextjs_edge_range=nextjs_edge_range,
+        core_edge_end=core_edge_end,
+        fastapi_edge_range=fastapi_edge_range,
+        db_edge_range=db_edge_range,
     )

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
+from functools import lru_cache
 import re
 from pathlib import Path
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import networkx as nx
@@ -167,6 +168,7 @@ def _normalize_contract_path(path: str) -> tuple[str, bool]:
     return norm, "{param}" in norm
 
 
+@lru_cache(maxsize=32768)
 def is_test_file(posix_path: str) -> bool:
     """Return True if a POSIX relative path follows Python or TS/JS test conventions."""
     parts = posix_path.split("/")
@@ -202,7 +204,24 @@ def _display_name_in_file(qname: str, posix_file: str, kind: str) -> str | None:
 
 def _clone_affected(items: Iterable[AffectedInfo]) -> list[AffectedInfo]:
     """Return independent copies so traversal caches cannot be mutated by callers."""
-    return [replace(item, sites=list(item.sites)) for item in items]
+    return [
+        AffectedInfo(
+            file=item.file,
+            function=item.function,
+            qualified_name=item.qualified_name,
+            line=item.line,
+            depth=item.depth,
+            confidence=item.confidence,
+            best_depth=item.best_depth,
+            edge_type=item.edge_type,
+            callsite_file=item.callsite_file,
+            callsite_line=item.callsite_line,
+            is_mock=item.is_mock,
+            key=item.key,
+            sites=list(item.sites),
+        )
+        for item in items
+    ]
 
 
 class BlastGraph:
@@ -211,15 +230,15 @@ class BlastGraph:
     def __init__(
         self,
         resolution: ResolutionResult,
-        file_facts: dict[str, FileFacts],
+        file_facts: Mapping[str, FileFacts],
         repo_root: Path | None = None,
         *,
         ownership_index: OwnershipIndex | None = None,
+        prebuilt_graph: dict[str, Any] | None = None,
     ) -> None:
         self._graph: nx.MultiDiGraph = nx.MultiDiGraph()
         self.resolution = resolution
         self._file_facts = file_facts
-        self._identity = DeclarationIndex(file_facts)
         self._ownership_index: OwnershipIndex = (
             ownership_index
             if ownership_index is not None
@@ -254,29 +273,41 @@ class BlastGraph:
             tuple[str, int, frozenset[str] | None], tuple[AffectedInfo, ...]
         ] = {}
         self._high_fan_in_cache: dict[int, list[str]] = {}
-        self.identity_collisions: dict[str, list[str]] = dict(self._identity.collisions)
         self.warnings: list[str] = list(resolution.warnings)
-
-        self._populate_nodes(file_facts, resolution.jsx_prop_slots)
-        self.warnings.extend(
-            f"ambiguous graph identity {qn}: declared in {', '.join(files)}; "
-            f"all declarations retained"
-            for qn, files in sorted(self.identity_collisions.items())
-        )
         self._candidate_sources: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         self._candidate_groups: dict[str, list[str]] = {}
-        for group, targets in resolution.candidate_targets.items():
-            for name, file in targets:
-                node = self._node_for_edge("", name, file)
-                if node is not None:
-                    self._candidate_groups.setdefault(node, []).append(group)
-        self._populate_edges(resolution.edges)
         self._env_by_key: dict[str, list[EnvKeyRef]] = {}
         self._state_by_key: dict[tuple[str, str], list[StateAccess]] = {}
         self._endpoints_by_norm_path: dict[str, list[tuple[ContractEndpoint, bool]]] = {}
         self._accepted_http_contracts: dict[
             str, list[tuple[ContractEndpoint, ContractEndpoint, bool]]
         ] = {}
+
+        if prebuilt_graph is not None:
+            from blastradius.graph_snapshot import restore_graph_from_snapshot
+
+            restore_graph_from_snapshot(self, prebuilt_graph)
+            self.warnings.extend(
+                f"ambiguous graph identity {qn}: declared in {', '.join(files)}; "
+                f"all declarations retained"
+                for qn, files in sorted(self.identity_collisions.items())
+            )
+            return
+
+        self._identity = DeclarationIndex(file_facts)
+        self.identity_collisions: dict[str, list[str]] = dict(self._identity.collisions)
+        self._populate_nodes(file_facts, resolution.jsx_prop_slots)
+        self.warnings.extend(
+            f"ambiguous graph identity {qn}: declared in {', '.join(files)}; "
+            f"all declarations retained"
+            for qn, files in sorted(self.identity_collisions.items())
+        )
+        for group, targets in resolution.candidate_targets.items():
+            for name, file in targets:
+                node = self._node_for_edge("", name, file)
+                if node is not None:
+                    self._candidate_groups.setdefault(node, []).append(group)
+        self._populate_edges(resolution.edges)
         self._populate_contracts(
             file_facts,
             resolution.resolved_routes,
@@ -318,7 +349,7 @@ class BlastGraph:
 
     def _populate_nodes(
         self,
-        file_facts: dict[str, FileFacts],
+        file_facts: Mapping[str, FileFacts],
         jsx_prop_slots: dict[str, str] | None = None,
     ) -> None:
         """Add module nodes, definition nodes, and JSX prop slot nodes."""
@@ -462,18 +493,24 @@ class BlastGraph:
     def _iter_incoming_edges(self, symbol: str) -> list[tuple[str, dict[str, Any]]]:
         """Return (predecessor, edge_attrs) pairs for all multi-edges targeting symbol."""
         results: list[tuple[str, dict[str, Any]]] = []
-        for pred in self._graph.predecessors(symbol):
-            edge_dict = self._graph.get_edge_data(pred, symbol) or {}
-            for attrs in edge_dict.values():
-                results.append((pred, attrs))
-        for group in self._candidate_groups.get(symbol, []):
-            results.extend(self._candidate_sources.get(group, []))
-        if self._candidate_groups.get(symbol):
-            first: dict[str, int] = {}
-            for pred, attrs in results:
-                order = int(attrs.get("_order", len(self.resolution.edges)))
-                first[pred] = min(first.get(pred, order), order)
-            results.sort(key=lambda item: (first[item[0]], item[1].get("_order", 0)))
+        pred_map = self._graph._pred.get(symbol)
+        if pred_map:
+            for pred, edge_dict in pred_map.items():
+                for attrs in edge_dict.values():
+                    results.append((pred, attrs))
+        groups = self._candidate_groups.get(symbol)
+        if groups:
+            for group in groups:
+                results.extend(self._candidate_sources.get(group, []))
+            if len(results) > 1:
+                default_order = len(self.resolution.edges)
+                first: dict[str, int] = {}
+                for pred, attrs in results:
+                    order = int(attrs.get("_order", default_order))
+                    prev_o = first.get(pred)
+                    if prev_o is None or order < prev_o:
+                        first[pred] = order
+                results.sort(key=lambda item: (first[item[0]], item[1].get("_order", 0)))
         return results
 
     def iter_edges(self) -> Iterator[tuple[str, str, dict[str, Any]]]:
@@ -661,21 +698,28 @@ class BlastGraph:
             allowed_edge_types if allowed_edge_types is not None else _TRAVERSAL_EDGE_TYPES
         )
 
+        nodes_dict = self._graph._node
         labels: dict[str, list[tuple[int, int, int]]] = {symbol: [(0, 0, 0)]}
         min_depth: dict[str, int] = {}
-        best_record: dict[str, TraversalRecord] = {}
-        site_records: dict[str, list[CallSiteRecord]] = {}
+        best_record: dict[str, tuple[int, int, str, int, str, str]] = {}
+        site_records: dict[str, list[tuple[str, int, str, str, int]]] = {}
         mock_nodes: set[str] = set()
         queue: deque[tuple[str, int, str, int]] = deque([(symbol, 0, "direct", 0)])
+        conf_order = CONFIDENCE_ORDER
+        transparent_types = _TRANSPARENT_EDGE_TYPES
+        pred_adj = self._graph._pred
 
         while queue:
             current, depth, cur_conf, hops = queue.popleft()
+            if (depth, conf_order.get(cur_conf, 99), hops) not in labels[current]:
+                continue
+            cur_is_closure = (
+                ".<locals>." in nodes_dict.get(current, {}).get("display_name", current)
+            )
             for pred, attrs in self._iter_incoming_edges(current):
                 etype = attrs.get("edge_type", "")
-                is_closure_inject = (
-                    etype == "depends_inject" and ".<locals>." in self.display_name(current)
-                )
-                is_transparent = etype in _TRANSPARENT_EDGE_TYPES or is_closure_inject
+                is_closure_inject = etype == "depends_inject" and cur_is_closure
+                is_transparent = etype in transparent_types or is_closure_inject
                 if not is_transparent and etype not in active_edge_types:
                     continue
                 if pred == symbol:
@@ -683,7 +727,6 @@ class BlastGraph:
 
                 edge_conf = attrs.get("confidence", "name-match-only")
                 if is_transparent:
-                    # Closure DI hops keep depth+0 (but ensure >=1 so routes stay non-zero)
                     next_depth = max(1, depth) if is_closure_inject else depth
                     next_hops = hops + 1
                     if next_hops > _MAX_TRANSPARENT_HOPS:
@@ -709,67 +752,44 @@ class BlastGraph:
                         combined = _worst_confidence(cur_conf, edge_conf)
                         eff_conf = "via-import" if combined == "direct" else combined
 
-                pred_data = self._graph.nodes.get(pred, {})
+                pred_data = nodes_dict.get(pred, {})
                 callsite_file = str(attrs.get("source_file") or pred_data.get("file", ""))
                 callsite_line = int(attrs.get("source_line") or pred_data.get("line_start", 0))
                 if bool(attrs.get("is_mock", False)):
                     mock_nodes.add(pred)
 
                 site_records.setdefault(pred, []).append(
-                    CallSiteRecord(
-                        confidence=eff_conf,
-                        depth=next_depth,
-                        edge_type=etype,
-                        file=callsite_file,
-                        line=callsite_line,
-                    )
+                    (eff_conf, next_depth, etype, callsite_file, callsite_line)
                 )
 
                 prev_min = min_depth.get(pred)
-                min_depth[pred] = next_depth if prev_min is None else min(prev_min, next_depth)
+                if prev_min is None or next_depth < prev_min:
+                    min_depth[pred] = next_depth
 
-                candidate = TraversalRecord(
-                    depth=next_depth,
-                    confidence=eff_conf,
-                    edge_type=etype,
-                    callsite_file=callsite_file,
-                    callsite_line=callsite_line,
-                )
-                cand_key = (
-                    CONFIDENCE_ORDER.get(candidate.confidence, 99),
-                    candidate.depth,
-                    candidate.callsite_file,
-                    candidate.callsite_line,
-                    candidate.edge_type,
-                )
+                eff_rank = conf_order.get(eff_conf, 99)
+                cand_key = (eff_rank, next_depth, callsite_file, callsite_line, etype, eff_conf)
                 prev_rec = best_record.get(pred)
-                if prev_rec is None:
-                    best_record[pred] = candidate
-                else:
-                    prev_key = (
-                        CONFIDENCE_ORDER.get(prev_rec.confidence, 99),
-                        prev_rec.depth,
-                        prev_rec.callsite_file,
-                        prev_rec.callsite_line,
-                        prev_rec.edge_type,
-                    )
-                    if cand_key < prev_key:
-                        best_record[pred] = candidate
+                if prev_rec is None or cand_key < prev_rec:
+                    best_record[pred] = cand_key
 
-                eff_rank = CONFIDENCE_ORDER.get(eff_conf, 99)
-                existing_labels = labels.get(pred, [])
-                if any(
-                    d <= next_depth and r <= eff_rank and h <= next_hops
-                    for d, r, h in existing_labels
-                ):
+                if next_depth >= max_depth and not pred_adj.get(pred):
                     continue
-                kept = [
-                    (d, r, h)
-                    for d, r, h in existing_labels
-                    if not (next_depth <= d and eff_rank <= r and next_hops <= h)
-                ]
-                kept.append((next_depth, eff_rank, next_hops))
-                labels[pred] = kept
+                existing_labels = labels.get(pred)
+                if existing_labels is not None:
+                    if any(
+                        d <= next_depth and r <= eff_rank and h <= next_hops
+                        for d, r, h in existing_labels
+                    ):
+                        continue
+                    kept = [
+                        (d, r, h)
+                        for d, r, h in existing_labels
+                        if not (next_depth <= d and eff_rank <= r and next_hops <= h)
+                    ]
+                    kept.append((next_depth, eff_rank, next_hops))
+                    labels[pred] = kept
+                else:
+                    labels[pred] = [(next_depth, eff_rank, next_hops)]
                 if is_transparent:
                     queue.appendleft((pred, next_depth, eff_conf, next_hops))
                 else:
@@ -779,45 +799,63 @@ class BlastGraph:
         min_depth.pop(symbol, None)
 
         affected_by_file_has_defs = {
-            self._graph.nodes[node].get("file", "")
+            nodes_dict[node].get("file", "")
             for node in best_record
-            if self._graph.nodes.get(node, {}).get("kind", "")
+            if nodes_dict.get(node, {}).get("kind", "")
             not in ("module", "jsx_prop_slot", "pydantic_field_slot", "db_table_slot")
         }
 
         result: list[AffectedInfo] = []
         for node, rec in best_record.items():
-            node_data = self._graph.nodes.get(node, {})
+            node_data = nodes_dict.get(node, {})
             kind = node_data.get("kind", "")
             if kind in ("jsx_prop_slot", "pydantic_field_slot"):
                 continue
             file_path = node_data.get("file", "")
             if not file_path:
                 continue
-            # Suppress redundant pure-import module entries when file defs are listed.
             if kind == "module" and file_path in affected_by_file_has_defs:
                 continue
-            display_fn = _display_name_in_file(
-                self.display_name(node), file_path, kind
-            )
-            mdepth = min_depth.get(node, rec.depth)
-            sites = [
-                site
-                for site in merge_call_sites(site_records.get(node, []))
-                if site.depth == rec.depth and site.confidence == rec.confidence
-            ]
+            disp = node_data.get("display_name", node)
+            display_fn = _display_name_in_file(disp, file_path, kind)
+            _rec_rank, rec_depth, rec_file, rec_line, rec_etype, rec_conf = rec
+            mdepth = min_depth.get(node, rec_depth)
+            raw_tuples = site_records.get(node, ())
+            if len(raw_tuples) == 1:
+                t0 = raw_tuples[0]
+                if t0[1] == rec_depth and t0[0] == rec_conf:
+                    sites = [
+                        CallSiteRecord(
+                            confidence=t0[0],
+                            depth=t0[1],
+                            edge_type=t0[2],
+                            file=t0[3],
+                            line=t0[4],
+                        )
+                    ]
+                else:
+                    sites = []
+            else:
+                site_objs = [
+                    CallSiteRecord(
+                        confidence=t[0], depth=t[1], edge_type=t[2], file=t[3], line=t[4]
+                    )
+                    for t in raw_tuples
+                    if t[1] == rec_depth and t[0] == rec_conf
+                ]
+                sites = merge_call_sites(site_objs) if len(site_objs) > 1 else site_objs
             result.append(
                 AffectedInfo(
                     file=file_path,
                     function=display_fn,
-                    qualified_name=self.display_name(node),
+                    qualified_name=disp,
                     line=node_data.get("line_start", 0),
                     depth=mdepth,
-                    confidence=rec.confidence,
-                    best_depth=max(1, rec.depth),
-                    edge_type=rec.edge_type,
-                    callsite_file=rec.callsite_file,
-                    callsite_line=rec.callsite_line,
+                    confidence=rec_conf,
+                    best_depth=max(1, rec_depth),
+                    edge_type=rec_etype,
+                    callsite_file=rec_file,
+                    callsite_line=rec_line,
                     is_mock=(node in mock_nodes),
                     key=self._node_to_key.get(node, ""),
                     sites=sites,
@@ -904,22 +942,48 @@ class BlastGraph:
                 source_set.add(by_key)
             else:
                 source_set.update(self._resolve_symbol_nodes(sym))
+        nodes_dict = self._graph._node
         affected_map: dict[str, str] = {}
         for entry in affected_entries:
-            node = self.node_for_key(entry.key) if entry.key else None
+            if entry.key and entry.key in nodes_dict:
+                node: str | None = entry.key
+            else:
+                node = self.node_for_key(entry.key) if entry.key else None
             if node is None:
                 nodes = self._resolve_symbol_nodes(entry.qualified_name or "")
                 node = next(
                     (
                         cand
                         for cand in nodes
-                        if self._graph.nodes.get(cand, {}).get("file") == entry.file
+                        if nodes_dict.get(cand, {}).get("file") == entry.file
                     ),
                     nodes[0] if nodes else "",
                 )
             if node:
                 affected_map[node] = entry.confidence
         target_set = source_set | set(affected_map)
+
+        test_incoming: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for target in target_set:
+            if target not in nodes_dict:
+                continue
+            for pred, _, attrs in self._graph.in_edges(target, data=True):
+                pred_file = attrs.get("source_file") or nodes_dict.get(pred, {}).get("file", "")
+                if pred_file and is_test_file(pred_file):
+                    test_incoming.setdefault(target, []).append((pred, attrs))
+        candidate_test_sources: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for target in target_set:
+            for group in self._candidate_groups.get(target, []):
+                if group not in candidate_test_sources:
+                    candidate_test_sources[group] = [
+                        (pred, attrs)
+                        for pred, attrs in self._candidate_sources.get(group, [])
+                        if is_test_file(
+                            attrs.get("source_file")
+                            or nodes_dict.get(pred, {}).get("file", "")
+                        )
+                    ]
+                test_incoming.setdefault(target, []).extend(candidate_test_sources[group])
 
         file_refs: dict[str, set[str]] = {}
         file_conf: dict[str, str] = {}
@@ -930,8 +994,8 @@ class BlastGraph:
             is_source = target in source_set
             target_short = self.display_name(target).rsplit(".", 1)[-1]
 
-            for pred, attrs in self._iter_incoming_edges(target):
-                pred_data = self._graph.nodes.get(pred, {})
+            for pred, attrs in test_incoming.get(target, []):
+                pred_data = nodes_dict.get(pred, {})
                 pred_file = attrs.get("source_file", pred_data.get("file", ""))
                 if not pred_file or not is_test_file(pred_file):
                     continue
@@ -992,7 +1056,7 @@ class BlastGraph:
 
     def _populate_contracts(
         self,
-        file_facts: dict[str, FileFacts],
+        file_facts: Mapping[str, FileFacts],
         resolved_routes: dict[tuple[str, int, str], list[ContractEndpoint]] | None = None,
         extra_client_endpoints: tuple[ContractEndpoint, ...] = (),
     ) -> None:
@@ -1416,10 +1480,17 @@ class BlastGraph:
 
 def build_graph(
     resolution: ResolutionResult,
-    file_facts: dict[str, FileFacts],
+    file_facts: Mapping[str, FileFacts],
     repo_root: Path | None = None,
     *,
     ownership_index: OwnershipIndex | None = None,
+    prebuilt_graph: dict[str, Any] | None = None,
 ) -> BlastGraph:
     """Build a BlastGraph from resolution output and file facts."""
-    return BlastGraph(resolution, file_facts, repo_root, ownership_index=ownership_index)
+    return BlastGraph(
+        resolution,
+        file_facts,
+        repo_root,
+        ownership_index=ownership_index,
+        prebuilt_graph=prebuilt_graph,
+    )

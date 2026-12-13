@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 _CACHE_DIR_NAME = ".blastradius"
 _CACHE_FILE_NAME = "cache.bin"
 _RESOLVED_FILE_NAME = "resolved.bin"
+_BASELINE_RESOLVED_FILE_NAME = "resolved.head.bin"
 _CACHE_VERSION = 12
 _CALIBRATION_FILE_NAME = "calibration.json"
 _CALIBRATION_VERSION = 1
@@ -85,16 +86,39 @@ def compute_file_hash(filepath: Path) -> str:
 
 
 def load_cache(repo_root: Path) -> dict[str, Any]:
-    """Load cached per-file entries from ``.blastradius/cache.bin``."""
+    """Load cached per-file entries from ``.blastradius/cache.bin`` or ``cache.sqlite``."""
     try:
         cache_path = contained_cache_path(repo_root, _CACHE_FILE_NAME)
-        if not cache_path.is_file():
-            return {}
-        data = decode_binary_payload(cache_path.read_bytes(), CACHE_MAGIC, _CACHE_VERSION)
-        return data if isinstance(data, dict) else {}
+        if cache_path.is_file():
+            data = decode_binary_payload(cache_path.read_bytes(), CACHE_MAGIC, _CACHE_VERSION)
+            return data if isinstance(data, dict) else {}
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"[blastradius] warning: cannot read cache: {exc}", file=sys.stderr)
         return {}
+    from blastradius.sqlite_cache import LazyFileFactsMap, load_sqlite_index
+
+    idx = load_sqlite_index(repo_root)
+    if idx is None:
+        return {}
+    hashes, warnings_by_file, contract_files, _stale_errors, file_flags, db_path = idx
+    lazy = LazyFileFactsMap(
+        hashes,
+        warnings_by_file,
+        db_path,
+        contract_files=contract_files,
+        file_flags=file_flags,
+        repo_root=repo_root,
+    )
+    try:
+        all_facts = lazy.materialize_all()
+        if lazy._corrupt_detected:
+            return {}
+        return {
+            p: {"hash": hashes[p], "facts": compact_serialize_file_facts(f)}
+            for p, f in all_facts.items()
+        }
+    finally:
+        lazy.close()
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
@@ -183,17 +207,42 @@ def save_cache(repo_root: Path, file_entries: dict[str, Any]) -> bool:
 
 
 def load_resolved_snapshot(
-    repo_root: Path, facts_digest: str, config_digest: str
-) -> tuple[ResolutionResult, OwnershipIndex] | None:
+    repo_root: Path,
+    facts_digest: str,
+    config_digest: str,
+    *,
+    baseline: bool = False,
+    return_prebuilt: bool = False,
+) -> Any:
     """Load persisted ``ResolutionResult`` + ``OwnershipIndex`` when digests match."""
+    from blastradius.sqlite_cache import load_sqlite_resolved
+
+    slot = "clean_head" if baseline else "latest"
+    sq_data = load_sqlite_resolved(repo_root, slot, facts_digest, config_digest)
+    if sq_data is not None:
+        try:
+            res_own = deserialize_resolved_snapshot(sq_data, facts_digest, config_digest)
+            if res_own is not None:
+                if return_prebuilt:
+                    return res_own[0], res_own[1], sq_data.get("prebuilt_graph")
+                return res_own
+        except (KeyError, TypeError, ValueError) as exc:
+            print(f"[blastradius] warning: invalid sqlite resolved cache: {exc}", file=sys.stderr)
+
     try:
-        res_path = contained_cache_path(repo_root, _RESOLVED_FILE_NAME)
+        res_path = contained_cache_path(
+            repo_root,
+            _BASELINE_RESOLVED_FILE_NAME if baseline else _RESOLVED_FILE_NAME,
+        )
         if not res_path.is_file():
             return None
         data = decode_binary_payload(res_path.read_bytes(), RESOLVED_MAGIC, _CACHE_VERSION)
         if not isinstance(data, dict):
             return None
-        return deserialize_resolved_snapshot(data, facts_digest, config_digest)
+        res_own = deserialize_resolved_snapshot(data, facts_digest, config_digest)
+        if res_own is not None and return_prebuilt:
+            return res_own[0], res_own[1], data.get("prebuilt_graph")
+        return res_own
     except (OSError, KeyError, TypeError, ValueError) as exc:
         print(f"[blastradius] warning: cannot read resolved cache: {exc}", file=sys.stderr)
         return None
@@ -205,16 +254,23 @@ def save_resolved_snapshot(
     config_digest: str,
     resolution: ResolutionResult,
     ownership: OwnershipIndex,
+    *,
+    prebuilt_graph: dict[str, Any] | None = None,
 ) -> bool:
-    """Atomically persist compact ``ResolutionResult`` + ``OwnershipIndex`` to ``resolved.bin``."""
+    """Atomically persist compact ``ResolutionResult`` + ``OwnershipIndex`` to ``cache.sqlite``."""
+    import zlib
+    from blastradius.sqlite_cache import save_sqlite_delta
+
     try:
-        cache_dir = _ensure_cache_dir(repo_root)
         payload = serialize_resolved_snapshot(facts_digest, config_digest, resolution, ownership)
-        res_path = cache_dir / _RESOLVED_FILE_NAME
-        encoded = encode_binary_payload(RESOLVED_MAGIC, _CACHE_VERSION, payload)
-        _atomic_write_bytes(res_path, encoded)
-        return True
-    except OSError as exc:
+        if prebuilt_graph is not None:
+            payload["prebuilt_graph"] = prebuilt_graph
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return save_sqlite_delta(
+            repo_root,
+            resolved_slot=("latest", facts_digest, config_digest, zlib.compress(raw, level=1)),
+        )
+    except (OSError, TypeError, ValueError) as exc:
         print(f"[blastradius] warning: cannot write resolved cache: {exc}", file=sys.stderr)
         return False
 
@@ -535,6 +591,7 @@ def record_pre_edit_snapshot(
     edit_scope: dict[str, Any] | None = None,
     high_fan_in_files: list[str] | None = None,
     pid: int | None = None,
+    total_predicted_sites: int | None = None,
 ) -> bool:
     """Save the uncapped prediction under its worktree, session and edit intent.
 
@@ -564,7 +621,9 @@ def record_pre_edit_snapshot(
             "source": source,
             "edit_scope": edit_scope,
             "predicted_sites": compact_sites,
-            "total_predicted_sites": len(predicted_sites),
+            "total_predicted_sites": (
+                len(predicted_sites) if total_predicted_sites is None else total_predicted_sites
+            ),
             "predicted_tests": predicted_tests,
             "breaking_files": breaking_files,
             "risk_factors": risk_factors,

@@ -423,10 +423,8 @@ def test_cache_round_trip_version_10_and_crlf_bom_parity(tmp_path: Path) -> None
     assert serialize_file_facts(base_action) == serialize_file_facts(crlf_action)
 
     from blastradius.cache import load_cache
-    from blastradius.cache_codec import CACHE_MAGIC, decode_binary_payload
 
-    raw_bytes = (crlf / ".blastradius" / "cache.bin").read_bytes()
-    assert decode_binary_payload(raw_bytes, CACHE_MAGIC, _CACHE_VERSION) is not None
+    assert (crlf / ".blastradius" / "cache.sqlite").is_file()
     assert _CACHE_VERSION == 12
     loaded_files = load_cache(crlf)
     payload = loaded_files["app/actions.ts"]["facts"]
@@ -447,11 +445,9 @@ def test_cache_round_trip_version_10_and_crlf_bom_parity(tmp_path: Path) -> None
     assert client_roundtrip.server_action_refs[0].line == 4
 
     # Deterministic: re-indexing the same CRLF/BOM repo yields byte-identical cache.
-    cached_bytes = (crlf / ".blastradius" / "cache.bin").read_bytes()
     _fresh(crlf)
     ensure_graph_state(crlf)
-    cached_again = (crlf / ".blastradius" / "cache.bin").read_bytes()
-    assert cached_bytes == cached_again
+    assert loaded_files == load_cache(crlf)
 
 
 def test_barrel_reexport_and_skipped_hook_destructuring(tmp_path: Path) -> None:

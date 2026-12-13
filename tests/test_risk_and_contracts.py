@@ -70,11 +70,7 @@ def test_python_hidden_contracts_and_cache_roundtrip(tmp_path: Path) -> None:
     assert ("shared_state", "auth.TOKEN_CACHE") in kinds
     assert ("api_contract", "GET /api/items") in kinds
 
-    from blastradius.cache_codec import CACHE_MAGIC, decode_binary_payload
-
-    raw_bytes = (tmp_path / ".blastradius" / "cache.bin").read_bytes()
-    cache_raw = decode_binary_payload(raw_bytes, CACHE_MAGIC, _CACHE_VERSION)
-    assert cache_raw is not None
+    assert (tmp_path / ".blastradius" / "cache.sqlite").is_file()
     assert _CACHE_VERSION == 12
     assert len(load_cache(tmp_path)) >= 4
 

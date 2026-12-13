@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 
 from blastradius.cache import load_pre_edit_snapshot
+from blastradius.contract_scope_index import collect_contract_candidate_files
 from blastradius.indexer import (
     FileFacts,
     language_for_file,
@@ -15,6 +17,66 @@ from blastradius.indexer import (
     read_source_file,
 )
 from blastradius.mounted_routes import mounted_server_endpoints
+from blastradius.sqlite_cache import LazyFileFactsMap
+
+
+class _OverlayFactsMap(Mapping[str, FileFacts]):
+    """Copy-on-write mapping over a lazy FileFactsMap for baseline overrides."""
+
+    def __init__(self, base: Mapping[str, FileFacts]) -> None:
+        self._base = base
+        self._overrides: dict[str, FileFacts] = {}
+        self._deleted: set[str] = set()
+
+    def set_override(self, key: str, value: FileFacts) -> None:
+        self._deleted.discard(key)
+        self._overrides[key] = value
+
+    def mark_deleted(self, key: str) -> None:
+        self._overrides.pop(key, None)
+        self._deleted.add(key)
+
+    def __getitem__(self, key: str) -> FileFacts:
+        if key in self._deleted:
+            raise KeyError(key)
+        if key in self._overrides:
+            return self._overrides[key]
+        return self._base[key]
+
+    def __iter__(self) -> Any:
+        for k in self._base:
+            if k not in self._deleted and k not in self._overrides:
+                yield k
+        for k in self._overrides:
+            if k not in self._deleted:
+                yield k
+
+    def __len__(self) -> int:
+        base_count = sum(
+            1 for k in self._base if k not in self._deleted and k not in self._overrides
+        )
+        return base_count + len(self._overrides)
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str) or key in self._deleted:
+            return False
+        return key in self._overrides or key in self._base
+
+    def files_with_contracts(self) -> set[str]:
+        base_set = (
+            self._base.files_with_contracts()
+            if isinstance(self._base, LazyFileFactsMap)
+            else set(self._base)
+        )
+        return (base_set - self._deleted) | {
+            k for k, v in self._overrides.items() if v.contract_endpoints
+        }
+
+
+def _contract_fact_values(facts_map: Mapping[str, FileFacts]) -> list[FileFacts]:
+    if isinstance(facts_map, (LazyFileFactsMap, _OverlayFactsMap)):
+        return [facts_map[p] for p in sorted(facts_map.files_with_contracts()) if p in facts_map]
+    return list(facts_map.values())
 
 
 def _load_git_head_source(repo_root: Path, rel_file: str) -> str | None:
@@ -63,9 +125,10 @@ def _git_show_path(repo_root: Path, rel_file: str) -> str:
 
 
 def _collect_import_aliases(
-    facts_map: dict[str, FileFacts],
+    facts_map: Mapping[str, FileFacts],
     res: Any,
     extra_target_files: set[str] | None = None,
+    candidate_files: set[str] | None = None,
 ) -> dict[str, dict[str, tuple[str, str]]]:
     from blastradius.indexer import module_path_for_file
 
@@ -86,6 +149,8 @@ def _collect_import_aliases(
                 del prior[:-2]
         groups[group] = suffixes
     for order, edge in enumerate(res.edges):
+        if candidate_files is not None and edge.source_file not in candidate_files:
+            continue
         if edge.candidate_group:
             candidate_orders[edge.source_file, edge.candidate_group] = order
             suffixes = groups[edge.candidate_group]
@@ -106,9 +171,14 @@ def _collect_import_aliases(
             orig = edge.target_name.rsplit(".", 1)[-1]
             if orig:
                 aliases.setdefault(edge.source_file, {})[orig] = (edge.target_file, orig)
-    all_files = (extra_target_files or set()) | set(facts_map)
+    fact_keys = set(facts_map)
+    all_files = (extra_target_files or set()) | fact_keys
     mod_to_file = {module_path_for_file(f): f for f in all_files}
-    for cfile, cfacts in facts_map.items():
+    scan_files = (
+        sorted(candidate_files & fact_keys) if candidate_files is not None else fact_keys
+    )
+    for cfile in scan_files:
+        cfacts = facts_map[cfile]
         for imp in cfacts.imports:
             tgt_by_mod = mod_to_file.get(imp.module)
             for orig, alias in imp.names:
@@ -128,8 +198,38 @@ def _collect_import_aliases(
     return aliases
 
 
+def _preserve_deleted_producer_aliases(
+    current: dict[str, dict[str, tuple[str, str]]],
+    baseline: dict[str, dict[str, tuple[str, str]]],
+    facts_map: Mapping[str, FileFacts],
+) -> None:
+    """Retain unresolved aliases only while their explicit import still exists."""
+    for consumer, bindings in baseline.items():
+        facts = facts_map.get(consumer)
+        if facts is None:
+            continue
+        local = current.setdefault(consumer, {})
+        explicit = {
+            alias or name
+            for imp in facts.imports
+            for name, alias in imp.names
+            if name != "*"
+        }
+        defined = {d.name.rsplit(".", 1)[-1] for d in facts.definitions}
+        unsafe = {assignment.name for assignment in facts.assignments}
+        unsafe.update(
+            call.raw_name for call in facts.calls if call.locally_shadowed
+        )
+        if any(name == "*" for imp in facts.imports for name, _ in imp.names):
+            continue
+        for name, target in bindings.items():
+            if name in local or name not in explicit or name in defined or name in unsafe:
+                continue
+            local[name] = target
+
+
 def _baseline_needs_ownership(
-    base_facts: dict[str, Any], targets: set[str]
+    base_facts: Mapping[str, Any], targets: set[str]
 ) -> bool:
     """Return True when pre-edit target facts can change service boundaries."""
     config_names = {
@@ -239,6 +339,9 @@ def run_repo_contract_checks(
     from blastradius.service_ownership import build_ownership_index
 
     from blastradius.snapshot_service import ensure_graph_state
+    from blastradius.head_snapshot_cache import load_head_resolved_snapshot
+    from blastradius.snapshot_service import _collect_config_hashes, _digest_pairs
+    from blastradius.snapshot_service import cached_graph_state
 
     targets = set(changed_files or ())
     pre_git_checked = False
@@ -263,7 +366,7 @@ def run_repo_contract_checks(
     ownership = graph._ownership_index
 
     base_sources: dict[str, str] = {}
-    base_facts: dict[str, FileFacts] | None = None
+    base_facts: Mapping[str, FileFacts] | None = None
     base_root = repo_root
     unknown_scope = len(stale)
     unreadable_findings: list[ContractFinding] = []
@@ -303,9 +406,10 @@ def run_repo_contract_checks(
                 )
     elif baseline_sources is not None:
         base_sources = dict(baseline_sources)
-        base_facts = dict(curr_facts)
+        cand_facts = _OverlayFactsMap(curr_facts)
         for rel, txt in base_sources.items():
-            base_facts[rel] = _parse_text_facts(rel, txt)
+            cand_facts.set_override(rel, _parse_text_facts(rel, txt))
+        base_facts = cand_facts
     elif baseline_dir is None:
         git_bin = shutil.which("git")
         if pre_git_checked:
@@ -323,36 +427,41 @@ def run_repo_contract_checks(
         if not discovery_failed and not pre_git_discovery_failed and not targets:
             base_facts = curr_facts
         if targets:
-            cand_facts = dict(curr_facts)
+            cand_facts = _OverlayFactsMap(curr_facts)
             found_any = False
             for rel in sorted(targets):
                 head_txt = _load_git_head_source(repo_root, rel)
                 if head_txt is not None:
                     base_sources[rel] = head_txt
-                    cand_facts[rel] = _parse_text_facts(rel, head_txt)
+                    cand_facts.set_override(rel, _parse_text_facts(rel, head_txt))
                     found_any = True
                 elif (snap := load_pre_edit_snapshot(repo_root, rel)) is not None:
-                    cand_facts[rel] = snap["facts"]
+                    cand_facts.set_override(rel, snap["facts"])
                     if isinstance(snap.get("source"), str):
                         base_sources[rel] = snap["source"]
                     found_any = True
                 elif _git_commit_exists(git_bin, repo_root) if git_bin is not None else False:
-                    cand_facts.pop(rel, None)
+                    cand_facts.mark_deleted(rel)
                     found_any = True
             if found_any:
                 base_facts = cand_facts
         if pre_git_discovery_failed and base_facts is None:
             discovery_failed = True
 
-    curr_server_eps = mounted_server_endpoints(curr_facts.values(), curr_res.resolved_routes)
+    curr_server_eps = mounted_server_endpoints(
+        _contract_fact_values(curr_facts), curr_res.resolved_routes
+    )
     if getattr(curr_res, "has_traced_http_calls", False):
         traced_calls = list(curr_res.traced_http_calls)
     else:
-        traced_calls = trace_http_wrapper_calls(
-            curr_facts,
-            lambda sf, mod: _resolve_ts_module_file(sf, mod, curr_facts, []),
-            repo_root=repo_root,
-        )
+            curr_facts_dict = (
+                curr_facts if isinstance(curr_facts, dict) else dict(curr_facts)
+            )
+            traced_calls = trace_http_wrapper_calls(
+                curr_facts,
+                lambda sf, mod: _resolve_ts_module_file(sf, mod, curr_facts_dict, []),
+                repo_root=repo_root,
+            )
     client_override_keys = {
         (ep.file, ep.line, ep.symbol) for ep in curr_res.extra_client_endpoints
     }
@@ -361,7 +470,7 @@ def run_repo_contract_checks(
         if tc.receiver == "fetch" and tc.status == "indeterminate":
             suppressed_sites.add((tc.file, tc.line))
     curr_client_eps: list[ContractEndpoint] = list(curr_res.extra_client_endpoints)
-    for facts in curr_facts.values():
+    for facts in _contract_fact_values(curr_facts):
         for ep in facts.contract_endpoints:
             if ep.role == "client" and (
                 ep.protocol != "http"
@@ -385,11 +494,30 @@ def run_repo_contract_checks(
         base_ownership = ownership
         base_server_eps = curr_server_eps
     elif base_facts is not None:
-        base_res = resolve_references(
-            base_facts,
-            repo_root=base_root,
-            restrict_call_sources=scoped_baseline,
-        )
+        cached = cached_graph_state(repo_root)
+        baseline_loaded = None
+        if scoped_baseline is not None and cached is not None:
+            config_digest = _digest_pairs(_collect_config_hashes(repo_root).items())
+            baseline_loaded = load_head_resolved_snapshot(
+                repo_root, cached[2], scoped_baseline, config_digest,
+            )
+        if baseline_loaded is not None:
+            base_res, base_ownership = baseline_loaded
+        else:
+            ts_changed = any(
+                rel.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"))
+                or rel.rsplit("/", 1)[-1].startswith(("next.config.", "vite.config."))
+                for rel in (scoped_baseline or ())
+            )
+            base_facts_dict = (
+                base_facts if isinstance(base_facts, dict) else dict(base_facts)
+            )
+            base_res = resolve_references(
+                base_facts_dict,
+                repo_root=base_root,
+                restrict_call_sources=scoped_baseline,
+                reuse_nextjs=curr_res if scoped_baseline is not None and not ts_changed else None,
+            )
         if scoped_baseline is not None and not _baseline_needs_ownership(
             base_facts, scoped_baseline
         ):
@@ -398,7 +526,9 @@ def run_repo_contract_checks(
             base_ownership = ownership
         else:
             base_ownership = build_ownership_index(base_facts, base_root)
-        base_server_eps = mounted_server_endpoints(base_facts.values(), base_res.resolved_routes)
+        base_server_eps = mounted_server_endpoints(
+            _contract_fact_values(base_facts), base_res.resolved_routes
+        )
 
     findings: list[ContractFinding] = list(unreadable_findings)
     if discovery_failed:
@@ -426,23 +556,40 @@ def run_repo_contract_checks(
                     )
                 )
 
-    deleted_files = set(base_sources) - set(curr_facts)
-    aliases_by_file = _collect_import_aliases(curr_facts, curr_res, deleted_files)
-
     py_consumers: dict[str, str] = {}
     ts_consumers: dict[str, str] = {}
     ts_all_sources: dict[str, str] = {}
-    base_ts_targets = {f for f in base_sources if f.endswith((".ts", ".tsx", ".d.ts"))}
+    aliases_by_file: dict[str, dict[str, tuple[str, str]]] = {}
     extra_jsx_producers: set[str] = set()
     if base_sources:
+        curr_file_keys = set(curr_facts)
+        deleted_files = set(base_sources) - curr_file_keys
+        candidate_files = collect_contract_candidate_files(
+            targets, base_sources, curr_res, base_res, curr_file_keys
+        )
+        aliases_by_file = _collect_import_aliases(
+            curr_facts, curr_res, deleted_files, candidate_files=candidate_files
+        )
+        if base_facts is not None and base_res is not None:
+            _preserve_deleted_producer_aliases(
+                aliases_by_file,
+                _collect_import_aliases(base_facts, base_res, candidate_files=candidate_files),
+                curr_facts,
+            )
+
+        base_ts_targets = {f for f in base_sources if f.endswith((".ts", ".tsx", ".d.ts"))}
         changed_py = {r for r in base_sources if r.endswith(".py")}
         changed_jsx = {r for r in base_sources if r.endswith((".tsx", ".jsx"))}
         if base_ts_targets:
-            for prod, cfacts in curr_facts.items():
+            for prod in sorted(candidate_files & curr_file_keys):
                 if not prod.endswith((".tsx", ".jsx")) or prod in changed_jsx:
                     continue
+                cfacts = curr_facts[prod]
                 if any(
-                    (tgt := _resolve_ts_module_file(prod, imp.module, curr_facts, [])) is not None
+                    (
+                        tgt := _resolve_ts_module_file(prod, imp.module, curr_facts, [])
+                    )
+                    is not None
                     and tgt in base_ts_targets
                     for imp in cfacts.imports
                 ):

@@ -119,6 +119,10 @@ def serialize_resolved_snapshot(
             for t in resolution.traced_http_calls
         ],
         "has_traced_http_calls": resolution.has_traced_http_calls,
+        "nextjs_edge_range": resolution.nextjs_edge_range,
+        "core_edge_end": resolution.core_edge_end,
+        "fastapi_edge_range": resolution.fastapi_edge_range,
+        "db_edge_range": resolution.db_edge_range,
         "ownership": {
             "file_service": ownership.file_service,
             "service_roots": sorted(ownership.service_roots),
@@ -229,5 +233,20 @@ def deserialize_resolved_snapshot(
             for t in data["traced_http_calls"]
         ),
         has_traced_http_calls=bool(data.get("has_traced_http_calls", True)),
+        nextjs_edge_range=(
+            (int(data["nextjs_edge_range"][0]), int(data["nextjs_edge_range"][1]))
+            if data.get("nextjs_edge_range") is not None else None
+        ),
+        core_edge_end=(
+            int(data["core_edge_end"]) if data.get("core_edge_end") is not None else None
+        ),
+        fastapi_edge_range=(
+            (int(data["fastapi_edge_range"][0]), int(data["fastapi_edge_range"][1]))
+            if data.get("fastapi_edge_range") is not None else None
+        ),
+        db_edge_range=(
+            (int(data["db_edge_range"][0]), int(data["db_edge_range"][1]))
+            if data.get("db_edge_range") is not None else None
+        ),
     )
     return res, ownership

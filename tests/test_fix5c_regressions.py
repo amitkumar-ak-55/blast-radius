@@ -245,6 +245,133 @@ def test_proxy_ignores_unused_helpers_and_cross_scope_bindings() -> None:
     assert _proxy_rewrites(reachable) == [("/api/:path*", "/:path*")]
 
 
+def test_proxy_propagates_handler_path_to_one_hop_helper() -> None:
+    prefix = "const BACKEND = process.env.SERVICE_BASE_URL;\n"
+    helper = (
+        'async function forward(req, path) { return fetch(`${BACKEND}/${path.join("/")}`); }\n'
+    )
+    destructured = (
+        "export async function GET(req, ctx) {\n"
+        "  const { path } = await ctx.params;\n"
+        "  return forward(req, path);\n"
+        "}\n"
+    )
+    direct = (
+        "export async function GET(req, { params }) {\n"
+        "  return forward(req, params.path);\n"
+        "}\n"
+    )
+    assert _proxy_rewrites(prefix + destructured + helper) == [("/api/:path*", "/:path*")]
+    assert _proxy_rewrites(prefix + direct + helper) == [("/api/:path*", "/:path*")]
+    shadowed = (
+        'async function forward(req, forwarded) { const path = ["fixed"]; '
+        'return fetch(`${BACKEND}/${path.join("/")}`); }\n'
+    )
+    assert _proxy_rewrites(prefix + destructured + shadowed) == []
+
+
+def test_deleted_producer_keeps_unchanged_explicit_import(tmp_path: Path) -> None:
+    from blastradius.repo_contract_checks import run_repo_contract_checks
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    producer = "def old_result(value):\n    return value\n"
+    _write(repo, "backend/pkg/client.py", "")
+    _write(repo, "backend/pkg/mcp_tool.py", (
+        "from backend.pkg.client import old_result\n"
+        "def use():\n    return old_result(1)\n"
+    ))
+    result = run_repo_contract_checks(
+        repo, baseline_sources={"backend/pkg/client.py": producer}
+    )
+    assert any(
+        f["file"] == "backend/pkg/mcp_tool.py" and f["status"] == "confirmed_break"
+        for f in result["findings"]
+    ), result
+
+
+def test_dirty_check_reuses_non_clobbered_head_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from blastradius.repo_contract_checks import run_repo_contract_checks
+    from blastradius import resolver
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    producer = _write(repo, "backend/pkg/client.py", "def old_result():\n    return 1\n")
+    _write(repo, "backend/pkg/mcp_tool.py", (
+        "from backend.pkg.client import old_result\n"
+        "def use():\n    return old_result()\n"
+    ))
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "fixture")
+    ensure_graph_state(repo)
+    from blastradius.sqlite_cache import load_sqlite_head_meta
+
+    head_meta = load_sqlite_head_meta(repo)
+    assert head_meta is not None
+    producer.write_text("", encoding="utf-8")
+    calls = 0
+    original_resolve = resolver.resolve_references
+
+    def counted(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return original_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(resolver, "resolve_references", counted)
+    result = run_repo_contract_checks(repo)
+    assert result["overall_status"] == "confirmed_break"
+    assert calls == 0
+    assert load_sqlite_head_meta(repo) == head_meta
+
+
+def test_removed_ts_import_is_not_restored_from_baseline(tmp_path: Path) -> None:
+    from blastradius.repo_contract_checks import run_repo_contract_checks
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    old_button = (
+        "export function Button({ size }: { size: string }) { return <b>{size}</b>; }\n"
+    )
+    new_button = (
+        "export function Button({ variant }: { variant: string }) { "
+        "return <b>{variant}</b>; }\n"
+    )
+    old_page = (
+        'import { Button } from "./Button";\n'
+        'export function Page() { return <Button size="sm" />; }\n'
+    )
+    new_page = (
+        'const Button = ({ size }: { size: string }) => <b>{size}</b>;\n'
+        'export function Page() { return <Button size="sm" />; }\n'
+    )
+    _write(repo, "src/Button.tsx", new_button)
+    _write(repo, "src/Page.tsx", new_page)
+    result = run_repo_contract_checks(
+        repo, baseline_sources={"src/Button.tsx": old_button, "src/Page.tsx": old_page}
+    )
+    assert not any(f["status"] == "confirmed_break" for f in result["findings"])
+
+
+def test_hashing_validated_normal_file_skips_per_file_resolve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from blastradius.snapshot_service import _collect_current_file_states
+
+    source = _write(tmp_path, "module.py", "value = 1\n")
+    original = Path.resolve
+
+    def guarded(path: Path, *args: object, **kwargs: object) -> Path:
+        if path == source:
+            raise AssertionError("ordinary indexed file was resolved again")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", guarded)
+    hashes, _, _ = _collect_current_file_states(tmp_path)
+    assert "module.py" in hashes
+
+
 # 5. Fresh-process nested Dockerfile & same-size utime parity ----------------
 
 

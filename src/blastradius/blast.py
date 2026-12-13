@@ -6,6 +6,7 @@ import ast
 import json
 import math
 import re
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -407,7 +408,10 @@ def _enrich_occurrence_spans(
             spans: list[tuple[int, int]] = []
             if site.file.endswith(".py"):
                 if site.file not in py_cache:
-                    py_cache[site.file] = _py_occurrence_spans(raw, target_names)
+                    if any(name.encode("utf-8") in raw for name in target_names):
+                        py_cache[site.file] = _py_occurrence_spans(raw, target_names)
+                    else:
+                        py_cache[site.file] = ({}, {})
                 calls_map, refs_map = py_cache[site.file]
                 spans = sorted(set(calls_map.get(site.line, [])))
                 if not spans and site.edge_type != "call":
@@ -826,7 +830,7 @@ def compute_blast_radius(
     change_type: str = "signature",
     mutation_kind: str = "breaking_change",
     max_tokens: int = DEFAULT_MAX_TOKENS,
-    file_facts: dict[str, Any] | None = None,
+    file_facts: Mapping[str, Any] | None = None,
     full_result: tuple[
         str, list[str], list[dict[str, Any]], list[Any], list[Any]
     ] | None = None,

@@ -6,6 +6,7 @@ import json
 import os
 import sys
 from collections import defaultdict
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -106,7 +107,7 @@ def _prune_cached_entries(
 
 def load_or_build_coverage_map(
     repo_root: Path,
-    file_facts: dict[str, FileFacts],
+    file_facts: Mapping[str, FileFacts],
 ) -> dict[str, dict[str, list[str]]]:
     """Load cached symbol-keyed coverage map or ingest fresh coverage artifacts.
 
@@ -163,6 +164,7 @@ def load_or_build_coverage_map(
     if cached is not None and cached.get("sources") == current_sources:
         return _prune_cached_entries(cached.get("files"), valid_symbols, repo_root)
 
+    facts_dict = file_facts if isinstance(file_facts, dict) else dict(file_facts)
     merged: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     for art in artifacts:
         try:
@@ -171,7 +173,7 @@ def load_or_build_coverage_map(
             continue
         if art.name == ".coverage":
             parsed = parse_python_sqlite_coverage(
-                art, cov_mtime, repo_root, file_facts, known_test_files, src_mtimes
+                art, cov_mtime, repo_root, facts_dict, known_test_files, src_mtimes
             )
         else:
             try:
@@ -182,11 +184,11 @@ def load_or_build_coverage_map(
                 continue
             if "result" in payload:
                 parsed = parse_v8_report(
-                    payload, cov_mtime, repo_root, file_facts, known_test_files, src_mtimes
+                    payload, cov_mtime, repo_root, facts_dict, known_test_files, src_mtimes
                 )
             else:
                 parsed = parse_istanbul_report(
-                    payload, cov_mtime, repo_root, file_facts, known_test_files, src_mtimes
+                    payload, cov_mtime, repo_root, facts_dict, known_test_files, src_mtimes
                 )
         for src_file, sym_dict in parsed.items():
             for qname, tset in sym_dict.items():
@@ -228,7 +230,7 @@ def load_or_build_coverage_map(
 
 def merge_runtime_coverage_tests(
     repo_root: Path,
-    file_facts: dict[str, FileFacts],
+    file_facts: Mapping[str, FileFacts],
     source_symbols: list[str],
     affected_symbols: list[str],
     existing_tests: list[TestFileInfo],

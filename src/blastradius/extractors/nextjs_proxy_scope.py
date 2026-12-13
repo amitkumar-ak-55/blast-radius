@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -241,3 +242,107 @@ def reachable_functions(
             if target is not None and id(target) not in seen:
                 stack.append(target)
     return reachable
+
+
+def _unwrap_parens(node: tree_sitter.Node) -> tree_sitter.Node:
+    cur = node
+    while cur.type == "parenthesized_expression" and cur.named_children:
+        cur = cur.named_children[0]
+    return cur
+
+
+def _signature_route_bindings(
+    handler_params: tree_sitter.Node | None, src_bytes: bytes
+) -> tuple[set[str], set[str]]:
+    """Return ``(params_idents, context_idents)`` bound in handler formal parameters."""
+    params_idents: set[str] = set()
+    ctx_idents: set[str] = set()
+    if handler_params is None:
+        return params_idents, ctx_idents
+    for formal in handler_params.named_children:
+        pat = formal.child_by_field_name("pattern") or formal
+        if pat.type == "identifier":
+            ctx_idents.add(node_text(pat, src_bytes))
+        elif pat.type == "object_pattern":
+            for child in pat.named_children:
+                if child.type == "shorthand_property_identifier_pattern":
+                    if (ident := node_text(child, src_bytes)) == "params":
+                        params_idents.add(ident)
+                elif child.type == "pair_pattern":
+                    key, val = child.child_by_field_name("key"), child.child_by_field_name("value")
+                    if (
+                        key is not None and val is not None and val.type == "identifier"
+                        and node_text(key, src_bytes) == "params"
+                    ):
+                        params_idents.add(node_text(val, src_bytes))
+    return params_idents, ctx_idents
+
+
+def _is_trusted_params_member(
+    arg: tree_sitter.Node, param_name: str,
+    params_idents: set[str], ctx_idents: set[str], src_bytes: bytes,
+) -> bool:
+    """Match ``params.<p>``, ``(await params).<p>``, or ``(await ctx.params).<p>``."""
+    cur = _unwrap_parens(arg)
+    if cur.type != "member_expression":
+        return False
+    prop, obj = cur.child_by_field_name("property"), cur.child_by_field_name("object")
+    if prop is None or obj is None or node_text(prop, src_bytes) != param_name:
+        return False
+    raw_obj = _unwrap_parens(obj)
+    if raw_obj.type == "identifier":
+        return node_text(raw_obj, src_bytes) in params_idents
+    if raw_obj.type != "await_expression" or not raw_obj.named_children:
+        return False
+    awaited = _unwrap_parens(raw_obj.named_children[0])
+    if awaited.type == "identifier":
+        return node_text(awaited, src_bytes) in params_idents
+    if awaited.type == "member_expression":
+        a_prop = awaited.child_by_field_name("property")
+        a_obj = awaited.child_by_field_name("object")
+        return (
+            a_prop is not None and a_obj is not None and a_obj.type == "identifier"
+            and node_text(a_prop, src_bytes) == "params"
+            and node_text(a_obj, src_bytes) in ctx_idents
+        )
+    return False
+
+
+def helper_param_provenance(
+    handlers: list[tree_sitter.Node],
+    defs: dict[str, tree_sitter.Node],
+    param_name: str,
+    src_bytes: bytes,
+) -> dict[int, set[str]]:
+    """Map one-hop helper parameters fed by a handler's catch-all path."""
+    trusted: dict[int, set[str]] = {}
+    for handler in handlers:
+        handler_text = node_text(handler, src_bytes)
+        params_idents, ctx_idents = _signature_route_bindings(
+            handler.child_by_field_name("parameters"), src_bytes
+        )
+        destructured = bool(re.search(
+            rf"\bconst\s*\{{[^}}]*\b{re.escape(param_name)}\b[^}}]*\}}"
+            r"\s*=\s*(?:await\s+)?(?:\w+\.)?params\b", handler_text
+        ))
+        for call in direct_calls(handler):
+            callee = _callee_name(call, src_bytes)
+            target = defs.get(callee) if callee is not None else None
+            args = call.child_by_field_name("arguments")
+            params = target.child_by_field_name("parameters") if target is not None else None
+            if target is None or args is None or params is None:
+                continue
+            for arg, formal in zip(args.named_children, params.named_children, strict=False):
+                if formal.type not in ("required_parameter", "optional_parameter", "identifier"):
+                    continue
+                name = formal.child_by_field_name("pattern") or formal
+                if name.type != "identifier":
+                    continue
+                arg_text = node_text(arg, src_bytes)
+                direct = _is_trusted_params_member(
+                    arg, param_name, params_idents, ctx_idents, src_bytes
+                )
+                local = arg_text == param_name and destructured
+                if direct or local:
+                    trusted.setdefault(id(target), set()).add(node_text(name, src_bytes))
+    return trusted

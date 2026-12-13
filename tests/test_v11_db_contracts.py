@@ -512,13 +512,11 @@ def test_cache_round_trip_and_version(tmp_path: Path) -> None:
     graph, _, _ = ensure_graph_state(repo)
 
     from blastradius.cache import load_cache
-    from blastradius.cache_codec import CACHE_MAGIC, decode_binary_payload
 
-    raw_bytes = (repo / ".blastradius" / "cache.bin").read_bytes()
-    cache_raw = decode_binary_payload(raw_bytes, CACHE_MAGIC, _CACHE_VERSION)
-    assert cache_raw is not None
+    assert (repo / ".blastradius" / "cache.sqlite").is_file()
     assert _CACHE_VERSION == 12
-    assert len(load_cache(repo)) >= 2
+    cache_raw = load_cache(repo)
+    assert len(cache_raw) >= 2
 
     # serialize_file_facts / deserialize_file_facts symmetry on a DB-carrying file.
     facts = graph._file_facts["app/models.py"]
@@ -533,11 +531,10 @@ def test_cache_round_trip_and_version(tmp_path: Path) -> None:
     assert roundtrip.db_table_refs == facts.db_table_refs
 
     # Deterministic: a second index of the same repo yields byte-identical cache.
-    cached_bytes = (repo / ".blastradius" / "cache.bin").read_bytes()
+    cached_entries = load_cache(repo)
     _fresh(repo)
     ensure_graph_state(repo)
-    cached_bytes_again = (repo / ".blastradius" / "cache.bin").read_bytes()
-    assert cached_bytes == cached_bytes_again
+    assert cached_entries == load_cache(repo)
 
     # Stored file keys use POSIX forward slashes on every OS.
     assert all("\\" not in key for key in cache_raw)
