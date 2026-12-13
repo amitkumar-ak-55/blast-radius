@@ -8,7 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from blastradius.cache import load_pre_edit_snapshot
-from blastradius.indexer import FileFacts, language_for_file, parse_python_source
+from blastradius.indexer import (
+    FileFacts,
+    language_for_file,
+    parse_python_source,
+    read_source_file,
+)
 from blastradius.mounted_routes import mounted_server_endpoints
 
 
@@ -477,20 +482,24 @@ def run_repo_contract_checks(
             frontier = nxt
 
         for rel in sorted(needed_py | needed_ts_consumers | needed_ts_types):
-            p = repo_root / rel
-            if not p.is_file():
+            # Only read files that the current index validated. A tracked file
+            # replaced by an escaping symlink disappears from curr_facts; reading
+            # it here would leak external bytes. read_source_file re-resolves and
+            # enforces containment against repo_root as a TOCTOU backstop.
+            if rel not in curr_facts:
                 continue
-            try:
-                txt = p.read_text(encoding="utf-8-sig")
-            except (OSError, UnicodeDecodeError):
+            _posix, source_text, _lines, _warnings = read_source_file(
+                repo_root / rel, repo_root
+            )
+            if source_text is None:
                 unknown_scope += 1
                 continue
             if rel in needed_py:
-                py_consumers[rel] = txt
+                py_consumers[rel] = source_text
             if rel in needed_ts_types or rel in needed_ts_consumers:
-                ts_all_sources[rel] = txt
+                ts_all_sources[rel] = source_text
             if rel in needed_ts_consumers:
-                ts_consumers[rel] = txt
+                ts_consumers[rel] = source_text
 
     old_type_sources = {**ts_all_sources, **base_sources}
     checked_jsx: set[str] = set()

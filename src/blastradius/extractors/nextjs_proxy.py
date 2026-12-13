@@ -6,25 +6,25 @@ import re
 from typing import TYPE_CHECKING
 
 from blastradius.extractors.models import NextRewrite
+from blastradius.extractors.nextjs_proxy_scope import (
+    STATIC_TEMPLATE_CHILD_TYPES,
+    direct_calls as _iter_calls_in,
+    exported_handler_functions,
+    function_variable_inits,
+    module_function_defs,
+    module_variable_inits,
+    node_text as _text,
+    reachable_functions,
+    suffix_is_query_only as _suffix_is_query_only,
+    suffix_nodes_are_query_only as _suffix_nodes_are_query_only,
+    template_suffix as _template_suffix,
+)
 
 if TYPE_CHECKING:
     import tree_sitter
 
 _CATCHALL_SEG_RE = re.compile(r"^\[(?:\[\.\.\.|\.\.\.)([A-Za-z_][A-Za-z0-9_]*)\]\]?$")
-_HTTP_HANDLER_EXPORTS: frozenset[str] = frozenset({
-    "GET",
-    "POST",
-    "PUT",
-    "PATCH",
-    "DELETE",
-    "HEAD",
-    "OPTIONS",
-})
 _SCHEME_ORIGIN_RE = re.compile(r"^https?://[^/]+")
-
-
-def _text(node: tree_sitter.Node, src_bytes: bytes) -> str:
-    return src_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
 
 
 def _strip_quotes(raw: str) -> str:
@@ -69,44 +69,6 @@ def parse_app_router_catchall(file_posix: str) -> tuple[str, str] | None:
     if not prefix_segs:
         return None
     return "/" + "/".join(prefix_segs), match.group(1)
-
-
-def _has_exported_http_handler(root: tree_sitter.Node, src_bytes: bytes) -> bool:
-    for stmt in root.named_children:
-        if stmt.type != "export_statement":
-            continue
-        if any(ch.type == "default" for ch in stmt.children):
-            return True
-        decl = stmt.child_by_field_name("declaration")
-        if decl is None:
-            continue
-        if decl.type in ("function_declaration", "generator_function_declaration"):
-            nm = decl.child_by_field_name("name")
-            if nm is not None and _text(nm, src_bytes) in _HTTP_HANDLER_EXPORTS:
-                return True
-        elif decl.type in ("lexical_declaration", "variable_declaration"):
-            for d in decl.named_children:
-                if d.type == "variable_declarator":
-                    nm = d.child_by_field_name("name")
-                    if nm is not None and _text(nm, src_bytes) in _HTTP_HANDLER_EXPORTS:
-                        return True
-    return False
-
-
-def _collect_var_inits(
-    root: tree_sitter.Node, src_bytes: bytes
-) -> dict[str, list[tree_sitter.Node]]:
-    inits: dict[str, list[tree_sitter.Node]] = {}
-    stack = [root]
-    while stack:
-        cur = stack.pop()
-        if cur.type == "variable_declarator":
-            nm = cur.child_by_field_name("name")
-            val = cur.child_by_field_name("value")
-            if nm is not None and nm.type == "identifier" and val is not None:
-                inits.setdefault(_text(nm, src_bytes), []).append(val)
-        stack.extend(reversed(cur.named_children))
-    return inits
 
 
 def _is_param_join(
@@ -235,16 +197,20 @@ def _extract_proxy_dest_from_url(
         return None
     if cur.type == "template_string":
         parts: list[str | None] = []
-        for ch in cur.children:
-            if ch.type == "string_fragment":
+        children = list(cur.children)
+        for idx, ch in enumerate(children):
+            if ch.type in STATIC_TEMPLATE_CHILD_TYPES:
                 parts.append(_text(ch, src_bytes))
             elif ch.type == "template_substitution":
                 inner = ch.named_children[0] if ch.named_children else None
                 if inner is not None and _is_param_join(inner, param_name, var_inits, src_bytes):
                     dest_prefix = _dest_prefix_from_parts(parts, prefix_path)
-                    if dest_prefix is not None:
-                        return dest_prefix, cur.start_point.row + 1
-                    return None
+                    if dest_prefix is None:
+                        return None
+                    suffix = _template_suffix(children, idx + 1, src_bytes)
+                    if not _suffix_is_query_only(suffix):
+                        return None
+                    return dest_prefix, cur.start_point.row + 1
                 parts.append(None)
         return None
     if cur.type == "binary_expression":
@@ -252,12 +218,15 @@ def _extract_proxy_dest_from_url(
         if op is None or _text(op, src_bytes) != "+":
             return None
         parts_b: list[str | None] = []
-        for item in _flatten_plus(cur):
+        items = _flatten_plus(cur)
+        for idx, item in enumerate(items):
             if _is_param_join(item, param_name, var_inits, src_bytes):
                 dest_prefix = _dest_prefix_from_parts(parts_b, prefix_path)
-                if dest_prefix is not None:
-                    return dest_prefix, cur.start_point.row + 1
-                return None
+                if dest_prefix is None:
+                    return None
+                if not _suffix_nodes_are_query_only(items[idx + 1 :], src_bytes):
+                    return None
+                return dest_prefix, cur.start_point.row + 1
             if item.type == "string":
                 parts_b.append(_strip_quotes(_text(item, src_bytes)))
             else:
@@ -273,37 +242,49 @@ def extract_app_router_proxy_rewrites(
 ) -> list[NextRewrite]:
     """Emit app-scoped proxy strip rules for Next.js catch-all ``fetch`` forwarders."""
     parsed = parse_app_router_catchall(file_posix)
-    if parsed is None or not _has_exported_http_handler(root, src_bytes):
+    if parsed is None:
+        return []
+    handlers = exported_handler_functions(root, src_bytes)
+    if not handlers:
         return []
     prefix_path, param_name = parsed
-    var_inits = _collect_var_inits(root, src_bytes)
+    module_inits = module_variable_inits(root, src_bytes)
+    unit_funcs = reachable_functions(
+        handlers, module_function_defs(root, src_bytes), src_bytes
+    )
     rewrites: list[NextRewrite] = []
     seen: set[tuple[str, str, int]] = set()
-    stack = [root]
-    while stack:
-        cur = stack.pop()
-        if cur.type == "call_expression":
+    for func in unit_funcs:
+        var_inits = {**module_inits, **function_variable_inits(func, src_bytes)}
+        for cur in _iter_calls_in(func):
             fn = cur.child_by_field_name("function")
             args = cur.child_by_field_name("arguments")
-            if fn is not None and _text(fn, src_bytes) == "fetch" and args and args.named_children:
-                hit = _extract_proxy_dest_from_url(
-                    args.named_children[0], prefix_path, param_name, var_inits, src_bytes
+            if (
+                fn is None
+                or _text(fn, src_bytes) != "fetch"
+                or not args
+                or not args.named_children
+            ):
+                continue
+            hit = _extract_proxy_dest_from_url(
+                args.named_children[0], prefix_path, param_name, var_inits, src_bytes
+            )
+            if hit is None:
+                continue
+            dest_prefix, _expr_line = hit
+            line_no = cur.start_point.row + 1
+            source = f"{prefix_path}/:path*"
+            destination = f"{dest_prefix}/:path*"
+            key = (source, destination, line_no)
+            if key in seen:
+                continue
+            seen.add(key)
+            rewrites.append(
+                NextRewrite(
+                    source=source,
+                    destination=destination,
+                    file=file_posix,
+                    line=line_no,
                 )
-                if hit is not None:
-                    dest_prefix, _expr_line = hit
-                    line_no = cur.start_point.row + 1
-                    source = f"{prefix_path}/:path*"
-                    destination = f"{dest_prefix}/:path*"
-                    key = (source, destination, line_no)
-                    if key not in seen:
-                        seen.add(key)
-                        rewrites.append(
-                            NextRewrite(
-                                source=source,
-                                destination=destination,
-                                file=file_posix,
-                                line=line_no,
-                            )
-                        )
-        stack.extend(reversed(cur.named_children))
+            )
     return rewrites
