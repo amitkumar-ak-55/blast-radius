@@ -121,6 +121,7 @@ class ResolutionResult:
     core_edge_end: int | None = None
     fastapi_edge_range: tuple[int, int] | None = None
     db_edge_range: tuple[int, int] | None = None
+    unresolved_imports: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def _resolve_relative_import(from_file: str, module_str: str) -> str | None:
@@ -1568,6 +1569,25 @@ def resolve_references(
         contexts=contexts,
         ts_configs=ts_configs,
     )
+    unres_acc: dict[str, set[str]] = {}
+    stdlib_names: frozenset[str] = getattr(sys, "stdlib_module_names", frozenset())
+    for pf, ffacts in file_facts.items():
+        imap = import_map.get(pf, {})
+        for imp in ffacts.imports:
+            mod_top = imp.module.split(".", 1)[0]
+            if mod_top in stdlib_names:
+                continue
+            mod_tail = imp.module.rsplit(".", 1)[-1].rsplit("/", 1)[-1]
+            for nm, al in imp.names:
+                if (al or nm) not in imap:
+                    unres_acc.setdefault(nm, set()).add(pf)
+                    if mod_tail:
+                        unres_acc.setdefault(mod_tail, set()).add(pf)
+    unresolved_imports = {
+        k: tuple(sorted(v))
+        for k, v in unres_acc.items()
+        if len(v) <= 50
+    }
     for ctx in contexts.values():
         resolution_warnings.extend(ctx.warnings)
 
@@ -1801,4 +1821,5 @@ def resolve_references(
         core_edge_end=core_edge_end,
         fastapi_edge_range=fastapi_edge_range,
         db_edge_range=db_edge_range,
+        unresolved_imports=unresolved_imports,
     )

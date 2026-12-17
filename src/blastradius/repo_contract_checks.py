@@ -74,7 +74,7 @@ class _OverlayFactsMap(Mapping[str, FileFacts]):
 
 
 def _contract_fact_values(facts_map: Mapping[str, FileFacts]) -> list[FileFacts]:
-    if isinstance(facts_map, (LazyFileFactsMap, _OverlayFactsMap)):
+    if hasattr(facts_map, "files_with_contracts"):
         return [facts_map[p] for p in sorted(facts_map.files_with_contracts()) if p in facts_map]
     return list(facts_map.values())
 
@@ -360,17 +360,37 @@ def run_repo_contract_checks(
             else:
                 pre_git_discovery_failed = True
 
-    graph, _, stale = ensure_graph_state(repo_root, persist_cache=persist_cache)
-    curr_facts = graph._file_facts
-    curr_res = graph.resolution
-    ownership = graph._ownership_index
+    gl_state = None
+    if baseline_dir is None and baseline_sources is None and not pre_git_discovery_failed:
+        from blastradius.incremental_check import prepare_graphless_check_state
 
-    base_sources: dict[str, str] = {}
-    base_facts: Mapping[str, FileFacts] | None = None
-    base_root = repo_root
-    unknown_scope = len(stale)
-    unreadable_findings: list[ContractFinding] = []
-    discovery_failed = baseline_dir is not None and not baseline_dir.is_dir()
+        gl_state = prepare_graphless_check_state(repo_root, targets, _load_git_head_source)
+
+    if gl_state is not None:
+        curr_facts = gl_state.curr_facts
+        curr_res = gl_state.curr_res
+        ownership = gl_state.curr_ownership
+        base_facts = gl_state.base_facts
+        base_res = gl_state.base_res
+        base_ownership = gl_state.base_ownership
+        base_sources = gl_state.base_sources
+        targets = gl_state.targets
+        base_root = repo_root
+        unknown_scope = len(gl_state.stale)
+        unreadable_findings: list[ContractFinding] = []
+        discovery_failed = False
+    else:
+        graph, _, stale = ensure_graph_state(repo_root, persist_cache=persist_cache)
+        curr_facts = graph._file_facts
+        curr_res = graph.resolution
+        ownership = graph._ownership_index
+
+        base_sources = {}
+        base_facts = None
+        base_root = repo_root
+        unknown_scope = len(stale)
+        unreadable_findings = []
+        discovery_failed = baseline_dir is not None and not baseline_dir.is_dir()
     if baseline_dir is not None and baseline_dir.is_dir():
         base_root = baseline_dir
         base_facts = index_repo(baseline_dir)
@@ -410,7 +430,7 @@ def run_repo_contract_checks(
         for rel, txt in base_sources.items():
             cand_facts.set_override(rel, _parse_text_facts(rel, txt))
         base_facts = cand_facts
-    elif baseline_dir is None:
+    elif gl_state is None and baseline_dir is None:
         git_bin = shutil.which("git")
         if pre_git_checked:
             discovery_failed = pre_git_discovery_failed and not targets
@@ -481,19 +501,29 @@ def run_repo_contract_checks(
             ):
                 curr_client_eps.append(ep)
 
+    base_ownership_init: Any = None
+    base_res_init: Any = None
+    base_ownership = base_ownership_init
+    base_res = base_res_init
     base_server_eps: tuple[ContractEndpoint, ...] | None = None
-    base_ownership = None
-    base_res = None
+    if gl_state is not None:
+        base_ownership_val = gl_state.base_ownership
+        base_res_val = gl_state.base_res
+        base_server_eps = mounted_server_endpoints(
+            _contract_fact_values(gl_state.base_facts), base_res_val.resolved_routes
+        )
+        base_ownership = base_ownership_val
+        base_res = base_res_val
     scoped_baseline = (
         set(targets)
         if targets and baseline_dir is None and baseline_sources is None
         else None
     )
-    if base_facts is curr_facts:
+    if gl_state is None and base_facts is curr_facts:
         base_res = curr_res
         base_ownership = ownership
         base_server_eps = curr_server_eps
-    elif base_facts is not None:
+    elif gl_state is None and base_facts is not None:
         cached = cached_graph_state(repo_root)
         baseline_loaded = None
         if scoped_baseline is not None and cached is not None:
@@ -690,4 +720,6 @@ def run_repo_contract_checks(
             )
         )
 
+    if gl_state is not None and hasattr(gl_state.base_facts, "close"):
+        gl_state.base_facts.close()
     return summarize_contract_findings(findings, unknown_scope_count=unknown_scope)

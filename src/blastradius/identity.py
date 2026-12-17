@@ -64,6 +64,7 @@ class DeclarationIndex:
         self.by_qname: dict[str, list[str]] = {}
         self.collisions: dict[str, list[str]] = {}
         self._refs: dict[str, DeclRef] = {}
+        self._lazy_ref_nodes: dict[str, tuple[str, str]] | None = None
         self._keys_by_file_qname: dict[tuple[str, str], list[str]] = {}
         self._definitions_by_file: dict[str, list[tuple[Definition, str]]] = {}
 
@@ -142,4 +143,15 @@ class DeclarationIndex:
 
     def ref(self, key: str) -> DeclRef | None:
         """Return canonical reference metadata for a key."""
-        return self._refs.get(key)
+        cached = self._refs.get(key)
+        if cached is not None:
+            return cached
+        if self._lazy_ref_nodes is not None:
+            info = self._lazy_ref_nodes.get(key)
+            if info is not None:
+                file_path, disp = info
+                lang = language_for_file(file_path) if file_path else "python"
+                dr = DeclRef(key=key, language=lang, file=file_path, qualified_name=disp)
+                self._refs[key] = dr
+                return dr
+        return None
