@@ -42,8 +42,13 @@ def _pack_edge(e: ResolvedEdge) -> list[Any]:
     return row[:trim]
 
 
-def _unpack_edge(row: list[Any]) -> ResolvedEdge:
+def _unpack_edge(row: list[Any], strings: list[str] | None = None) -> ResolvedEdge:
     padded = list(row) + ["", False, "", "", ""][max(0, len(row) - 7) :]
+    if strings is not None:
+        for pos in (0, 1, 3, 4, 5, 6, 9, 10, 11):
+            val = padded[pos]
+            if isinstance(val, int):
+                padded[pos] = strings[val]
     return ResolvedEdge(
         source_file=str(padded[0]),
         source_name=str(padded[1]),
@@ -83,14 +88,24 @@ def serialize_resolved_snapshot(
             k: compact_dataclass(v) for k, v in resolution.pydantic_models.items()
         },
         "pydantic_models_by_key": {
-            k: compact_dataclass(v) for k, v in resolution.pydantic_models_by_key.items()
+            k: (
+                v.model_symbol
+                if v.model_symbol in resolution.pydantic_models
+                else compact_dataclass(v)
+            )
+            for k, v in resolution.pydantic_models_by_key.items()
         },
         "jsx_prop_slots": resolution.jsx_prop_slots,
         "component_props": {
             k: compact_dataclass(v) for k, v in resolution.component_props.items()
         },
         "component_props_by_key": {
-            k: compact_dataclass(v) for k, v in resolution.component_props_by_key.items()
+            k: (
+                v.component_symbol
+                if v.component_symbol in resolution.component_props
+                else compact_dataclass(v)
+            )
+            for k, v in resolution.component_props_by_key.items()
         },
         "extra_client_endpoints": [
             compact_dataclass(ep) for ep in resolution.extra_client_endpoints
@@ -137,7 +152,11 @@ def serialize_resolved_snapshot(
 
 
 def deserialize_resolved_snapshot(
-    data: dict[str, Any], facts_digest: str, config_digest: str
+    data: dict[str, Any],
+    facts_digest: str,
+    config_digest: str,
+    *,
+    skip_edges: bool = False,
 ) -> tuple[ResolutionResult, OwnershipIndex] | None:
     """Reconstruct ``(ResolutionResult, OwnershipIndex)`` if digests match cleanly."""
     if data.get("facts_digest") != facts_digest or data.get("config_digest") != config_digest:
@@ -158,29 +177,48 @@ def deserialize_resolved_snapshot(
     ownership.frontend_root_of_file = {
         str(k): str(v) for k, v in own_raw["frontend_root_of_file"].items()
     }
+    if skip_edges:
+        pm_map = {}
+        cp_map = {}
+    else:
+        pm_map = {k: deserialize_pydantic_model(v) for k, v in data["pydantic_models"].items()}
+        cp_map = {
+            k: deserialize_component_prop_spec(v) for k, v in data["component_props"].items()
+        }
+    edge_strings = data.get("edge_strings")
+    str_tbl = [str(s) for s in edge_strings] if isinstance(edge_strings, list) else None
     res = ResolutionResult(
-        edges=[_unpack_edge(row) for row in data["edges"]],
+        edges=[] if skip_edges else [_unpack_edge(row, str_tbl) for row in data.get("edges", [])],
         reexport_aliases={str(k): str(v) for k, v in data["reexport_aliases"].items()},
-        candidate_targets={
+        candidate_targets={} if skip_edges else {
             str(k): [(str(n), str(f)) for n, f in v]
-            for k, v in data["candidate_targets"].items()
+            for k, v in data.get("candidate_targets", {}).items()
         },
         resolved_routes={
             (str(r[0]), int(r[1]), str(r[2])): [decode_compact_endpoint(ep) for ep in r[3]]
             for r in data["resolved_routes"]
         },
-        pydantic_models={
-            k: deserialize_pydantic_model(v) for k, v in data["pydantic_models"].items()
-        },
-        pydantic_models_by_key={
-            k: deserialize_pydantic_model(v) for k, v in data["pydantic_models_by_key"].items()
+        pydantic_models=pm_map,
+        pydantic_models_by_key={} if skip_edges else {
+            k: pm_map[v]
+            if isinstance(v, str) and v in pm_map
+            else (
+                pm_map[v["model_symbol"]]
+                if isinstance(v, dict) and v.get("model_symbol") in pm_map
+                else deserialize_pydantic_model(v)
+            )
+            for k, v in data["pydantic_models_by_key"].items()
         },
         jsx_prop_slots={str(k): str(v) for k, v in data["jsx_prop_slots"].items()},
-        component_props={
-            k: deserialize_component_prop_spec(v) for k, v in data["component_props"].items()
-        },
-        component_props_by_key={
-            k: deserialize_component_prop_spec(v)
+        component_props=cp_map,
+        component_props_by_key={} if skip_edges else {
+            k: cp_map[v]
+            if isinstance(v, str) and v in cp_map
+            else (
+                cp_map[v["component_symbol"]]
+                if isinstance(v, dict) and v.get("component_symbol") in cp_map
+                else deserialize_component_prop_spec(v)
+            )
             for k, v in data["component_props_by_key"].items()
         },
         extra_client_endpoints=tuple(
@@ -249,4 +287,15 @@ def deserialize_resolved_snapshot(
             if data.get("db_edge_range") is not None else None
         ),
     )
+    if skip_edges:
+        object.__setattr__(
+            res,
+            "_lazy_pm_data",
+            (
+                data["pydantic_models"],
+                data["pydantic_models_by_key"],
+                data["component_props"],
+                data["component_props_by_key"],
+            ),
+        )
     return res, ownership

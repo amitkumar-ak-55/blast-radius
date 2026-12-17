@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import lzma
 import sqlite3
 import sys
 import zlib
@@ -45,7 +46,15 @@ __all__ = [
 ]
 
 _SQLITE_FILE_NAME = "cache.sqlite"
-_SCHEMA_VERSION = "4"
+_SCHEMA_VERSION = "5"
+_PAYLOAD_FORMAT_VERSION = "5"
+_KNOWN_LEGACY_FILES = (
+    "facts.bin",
+    "resolved.bin",
+    "resolved.head.json",
+    "index.json",
+    "cache.json",
+)
 
 
 class LazyFileFactsMap(_BaseLazyMap):
@@ -53,6 +62,29 @@ class LazyFileFactsMap(_BaseLazyMap):
 
     def _decode(self, blob: bytes) -> FileFacts:
         return _decode_facts_blob(blob)
+
+
+def _cleanup_known_legacy_files(cache_dir: Path) -> None:
+    """Remove only explicitly known legacy BlastRadius cache files."""
+    for name in _KNOWN_LEGACY_FILES:
+        candidate = cache_dir / name
+        if candidate.is_file():
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _check_versions(conn: sqlite3.Connection) -> bool:
+    rows = dict(
+        conn.execute(
+            "SELECT key, value FROM meta WHERE key IN ('schema_version', 'payload_format_version')"
+        ).fetchall()
+    )
+    return (
+        str(rows.get("schema_version", "")) == _SCHEMA_VERSION
+        and str(rows.get("payload_format_version", "")) == _PAYLOAD_FORMAT_VERSION
+    )
 
 
 def load_sqlite_index(
@@ -66,10 +98,7 @@ def load_sqlite_index(
         if not db_path.is_file():
             return None
         with _open_ro(db_path) as conn:
-            ver_row = conn.execute(
-                "SELECT value FROM meta WHERE key = 'schema_version'"
-            ).fetchone()
-            if ver_row is None or str(ver_row[0]) != _SCHEMA_VERSION:
+            if not _check_versions(conn):
                 return None
             hashes: dict[str, str] = {}
             warnings: dict[str, list[str]] = {}
@@ -89,9 +118,10 @@ def load_sqlite_index(
                     contract_files.add(p)
                 if stale_error:
                     stale_errors[p] = str(stale_error)
-                w_list = json.loads(str(warnings_json)) if warnings_json else []
-                if w_list:
-                    warnings[p] = [str(w) for w in w_list]
+                if warnings_json and warnings_json != "[]":
+                    w_list = json.loads(str(warnings_json))
+                    if w_list:
+                        warnings[p] = [str(w) for w in w_list]
             return hashes, warnings, contract_files, stale_errors, flags_map, db_path
     except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
         print(f"[blastradius] warning: cannot read sqlite cache: {exc}", file=sys.stderr)
@@ -101,20 +131,30 @@ def load_sqlite_index(
 def load_sqlite_resolved(
     repo_root: Path, slot: str, facts_digest: str, config_digest: str
 ) -> dict[str, Any] | None:
-    """Load and decompress a resolved snapshot slot if digests match."""
+    """Load and decompress a resolved snapshot slot if digests and versions match."""
     try:
         db_path = contained_cache_path(repo_root, _SQLITE_FILE_NAME)
         if not db_path.is_file():
             return None
         with _open_ro(db_path) as conn:
+            if not _check_versions(conn):
+                return None
             row = conn.execute(
-                "SELECT facts_digest, config_digest, payload_zlib "
-                "FROM resolved_snapshots WHERE slot = ?",
+                "SELECT s.facts_digest, s.config_digest, b.payload_zlib "
+                "FROM snapshot_slots s "
+                "JOIN snapshot_blobs b ON s.blob_key = b.blob_key "
+                "WHERE s.slot = ?",
                 (slot,),
             ).fetchone()
             if row is None or str(row[0]) != facts_digest or str(row[1]) != config_digest:
                 return None
-            data = json.loads(zlib.decompress(bytes(row[2])).decode("utf-8"))
+            raw_blob = bytes(row[2])
+            decompressed = (
+                lzma.decompress(raw_blob)
+                if raw_blob.startswith(b"\xfd7zXZ\x00")
+                else zlib.decompress(raw_blob)
+            )
+            data = json.loads(decompressed.decode("utf-8"))
             return data if isinstance(data, dict) else None
     except (OSError, sqlite3.Error, *_CORRUPT_EXCS) as exc:
         print(
@@ -131,6 +171,8 @@ def load_sqlite_head_meta(repo_root: Path) -> dict[str, Any] | None:
         if not db_path.is_file():
             return None
         with _open_ro(db_path) as conn:
+            if not _check_versions(conn):
+                return None
             row = conn.execute("SELECT value FROM meta WHERE key = 'head_meta'").fetchone()
             if row is None:
                 return None
@@ -140,10 +182,23 @@ def load_sqlite_head_meta(repo_root: Path) -> dict[str, Any] | None:
         return None
 
 
-def _init_schema(conn: sqlite3.Connection) -> None:
+def _init_schema(conn: sqlite3.Connection) -> bool:
+    """Ensure v5 schema exists; return True if older schema was reset."""
+    existing_tbl = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='file_facts'"
+    ).fetchone()
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    was_incompatible = False
+    try:
+        if not _check_versions(conn) and existing_tbl is not None:
+            was_incompatible = True
+            for tbl in ("file_facts", "resolved_snapshots", "snapshot_slots", "snapshot_blobs"):
+                conn.execute(f"DROP TABLE IF EXISTS {tbl}")
+            conn.execute("DELETE FROM meta")
+    except sqlite3.Error:
+        was_incompatible = True
     conn.execute(
         "CREATE TABLE IF NOT EXISTS file_facts ("
         "posix_path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, warnings_json TEXT NOT NULL, "
@@ -151,14 +206,23 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         "facts_zlib BLOB NOT NULL)"
     )
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS resolved_snapshots ("
+        "CREATE TABLE IF NOT EXISTS snapshot_blobs ("
+        "blob_key TEXT PRIMARY KEY, payload_zlib BLOB NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS snapshot_slots ("
         "slot TEXT PRIMARY KEY, facts_digest TEXT NOT NULL, "
-        "config_digest TEXT NOT NULL, payload_zlib BLOB NOT NULL)"
+        "config_digest TEXT NOT NULL, blob_key TEXT NOT NULL)"
     )
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
         (_SCHEMA_VERSION,),
     )
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('payload_format_version', ?)",
+        (_PAYLOAD_FORMAT_VERSION,),
+    )
+    return was_incompatible
 
 
 def save_sqlite_delta(
@@ -170,9 +234,10 @@ def save_sqlite_delta(
     head_meta: dict[str, Any] | None = None,
     reset_all: bool = False,
 ) -> bool:
-    """Persist changed/deleted file facts and optional resolved snapshot atomically."""
+    """Persist changed/deleted file facts and deduplicated resolved snapshot atomically."""
     try:
-        db_path = _ensure_cache_dir(repo_root) / _SQLITE_FILE_NAME
+        cache_dir = _ensure_cache_dir(repo_root)
+        db_path = cache_dir / _SQLITE_FILE_NAME
     except OSError as exc:
         print(f"[blastradius] warning: cannot prepare sqlite cache: {exc}", file=sys.stderr)
         return False
@@ -180,11 +245,13 @@ def save_sqlite_delta(
     def _write_once() -> None:
         conn = sqlite3.connect(str(db_path), timeout=10.0)
         try:
-            _init_schema(conn)
+            was_incompat = _init_schema(conn)
             with conn:
-                if reset_all:
+                if reset_all or was_incompat:
                     conn.execute("DELETE FROM file_facts")
-                    conn.execute("DELETE FROM resolved_snapshots")
+                    conn.execute("DELETE FROM snapshot_slots")
+                    conn.execute("DELETE FROM snapshot_blobs")
+                    _cleanup_known_legacy_files(cache_dir)
                 elif deleted_paths:
                     conn.executemany(
                         "DELETE FROM file_facts WHERE posix_path = ?",
@@ -203,16 +270,28 @@ def save_sqlite_delta(
                     conn.executemany(ins, rows)
                 if resolved_slot is not None:
                     slot, f_digest, c_digest, payload_zlib = resolved_slot
+                    blob_key = f"{f_digest}:{c_digest}"
+                    if payload_zlib:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO snapshot_blobs (blob_key, payload_zlib) "
+                            "VALUES (?, ?)",
+                            (blob_key, payload_zlib),
+                        )
                     conn.execute(
-                        "INSERT OR REPLACE INTO resolved_snapshots "
-                        "(slot, facts_digest, config_digest, payload_zlib) VALUES (?, ?, ?, ?)",
-                        (slot, f_digest, c_digest, payload_zlib),
+                        "INSERT OR REPLACE INTO snapshot_slots "
+                        "(slot, facts_digest, config_digest, blob_key) VALUES (?, ?, ?, ?)",
+                        (slot, f_digest, c_digest, blob_key),
+                    )
+                    conn.execute(
+                        "DELETE FROM snapshot_blobs "
+                        "WHERE blob_key NOT IN (SELECT blob_key FROM snapshot_slots)"
                     )
                 if head_meta is not None:
                     conn.execute(
                         "INSERT OR REPLACE INTO meta (key, value) VALUES ('head_meta', ?)",
                         (json.dumps(head_meta, sort_keys=True, separators=(",", ":")),),
                     )
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         finally:
             conn.close()
 
@@ -222,7 +301,7 @@ def save_sqlite_delta(
     except sqlite3.DatabaseError:
         try:
             db_path.unlink(missing_ok=True)
-            for suffix in ("-wal", "-shm"):
+            for suffix in ("-wal", "-shm", "-journal"):
                 Path(f"{db_path}{suffix}").unlink(missing_ok=True)
             _write_once()
             return True

@@ -213,6 +213,7 @@ def load_resolved_snapshot(
     *,
     baseline: bool = False,
     return_prebuilt: bool = False,
+    skip_edges: bool = False,
 ) -> Any:
     """Load persisted ``ResolutionResult`` + ``OwnershipIndex`` when digests match."""
     from blastradius.sqlite_cache import load_sqlite_resolved
@@ -221,10 +222,32 @@ def load_resolved_snapshot(
     sq_data = load_sqlite_resolved(repo_root, slot, facts_digest, config_digest)
     if sq_data is not None:
         try:
-            res_own = deserialize_resolved_snapshot(sq_data, facts_digest, config_digest)
+            if not skip_edges and not sq_data.get("edges"):
+                edges_slot = "clean_head_edges" if baseline else "latest_edges"
+                ed_data = load_sqlite_resolved(
+                    repo_root, edges_slot, f"{facts_digest}:edges", config_digest
+                )
+                if ed_data is not None and "edges" in ed_data:
+                    sq_data["edges"] = ed_data["edges"]
+                    if "edge_strings" in ed_data:
+                        sq_data["edge_strings"] = ed_data["edge_strings"]
+                    if "candidate_targets" in ed_data:
+                        sq_data["candidate_targets"] = ed_data["candidate_targets"]
+            res_own = deserialize_resolved_snapshot(
+                sq_data, facts_digest, config_digest, skip_edges=skip_edges
+            )
             if res_own is not None:
                 if return_prebuilt:
-                    return res_own[0], res_own[1], sq_data.get("prebuilt_graph")
+                    prebuilt = sq_data.get("prebuilt_graph")
+                    if isinstance(prebuilt, dict) and "edge_rows" not in prebuilt:
+                        ge_slot = "clean_head_graph_edges" if baseline else "latest_graph_edges"
+                        ge_digest = f"{facts_digest}:gedges"
+                        prebuilt["_lazy_edges_loader"] = (
+                            lambda r=repo_root, s=ge_slot, d=ge_digest, c=config_digest: (
+                                load_sqlite_resolved(r, s, d, c)
+                            )
+                        )
+                    return res_own[0], res_own[1], prebuilt
                 return res_own
         except (KeyError, TypeError, ValueError) as exc:
             print(f"[blastradius] warning: invalid sqlite resolved cache: {exc}", file=sys.stderr)
@@ -248,6 +271,33 @@ def load_resolved_snapshot(
         return None
 
 
+def _intern_edges_payload(edges: list[list[Any]]) -> dict[str, Any]:
+    """Intern repeated file/key strings in packed edges to cut JSON size."""
+    str_to_idx: dict[str, int] = {}
+    strings: list[str] = []
+
+    def _intern(val: Any) -> int | Any:
+        if not isinstance(val, str) or not val:
+            return val
+        idx = str_to_idx.get(val)
+        if idx is None:
+            idx = len(strings)
+            str_to_idx[val] = idx
+            strings.append(val)
+        return idx
+
+    interned: list[list[Any]] = []
+    for row in edges:
+        r = list(row)
+        for pos in (0, 1, 3, 4, 5, 6, 9, 10, 11):
+            if pos < len(r):
+                r[pos] = _intern(r[pos])
+        if len(r) > 7:
+            r[7] = ""
+        interned.append(r)
+    return {"edges": interned, "edge_strings": strings}
+
+
 def save_resolved_snapshot(
     repo_root: Path,
     facts_digest: str,
@@ -258,18 +308,57 @@ def save_resolved_snapshot(
     prebuilt_graph: dict[str, Any] | None = None,
 ) -> bool:
     """Atomically persist compact ``ResolutionResult`` + ``OwnershipIndex`` to ``cache.sqlite``."""
+    import lzma
     import zlib
     from blastradius.sqlite_cache import save_sqlite_delta
 
     try:
         payload = serialize_resolved_snapshot(facts_digest, config_digest, resolution, ownership)
+        edges_list = payload.pop("edges", [])
+        cand_targets = payload.pop("candidate_targets", {})
+        graph_edges_payload: dict[str, Any] | None = None
         if prebuilt_graph is not None:
-            payload["prebuilt_graph"] = prebuilt_graph
+            pb_copy = dict(prebuilt_graph)
+            graph_edges_payload = {
+                "file_table": pb_copy.pop("file_table", []),
+                "edge_rows": pb_copy.pop("edge_rows", []),
+                "candidate_sources": pb_copy.pop("candidate_sources", {}),
+            }
+            payload["prebuilt_graph"] = pb_copy
         raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        return save_sqlite_delta(
+        ok = save_sqlite_delta(
             repo_root,
-            resolved_slot=("latest", facts_digest, config_digest, zlib.compress(raw, level=1)),
+            resolved_slot=("latest", facts_digest, config_digest, zlib.compress(raw, level=9)),
         )
+        if ok and graph_edges_payload is not None:
+            ge_raw = json.dumps(
+                graph_edges_payload, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            save_sqlite_delta(
+                repo_root,
+                resolved_slot=(
+                    "latest_graph_edges",
+                    f"{facts_digest}:gedges",
+                    config_digest,
+                    lzma.compress(ge_raw, preset=6),
+                ),
+            )
+        if ok and (edges_list or cand_targets):
+            ep = _intern_edges_payload(edges_list)
+            ep["candidate_targets"] = cand_targets
+            edges_raw = json.dumps(
+                ep, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            save_sqlite_delta(
+                repo_root,
+                resolved_slot=(
+                    "latest_edges",
+                    f"{facts_digest}:edges",
+                    config_digest,
+                    lzma.compress(edges_raw, preset=6),
+                ),
+            )
+        return ok
     except (OSError, TypeError, ValueError) as exc:
         print(f"[blastradius] warning: cannot write resolved cache: {exc}", file=sys.stderr)
         return False
