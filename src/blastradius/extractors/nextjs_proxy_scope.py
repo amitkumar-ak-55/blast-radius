@@ -9,25 +9,14 @@ if TYPE_CHECKING:
     import tree_sitter
 
 HTTP_HANDLER_EXPORTS: frozenset[str] = frozenset({
-    "GET",
-    "POST",
-    "PUT",
-    "PATCH",
-    "DELETE",
-    "HEAD",
-    "OPTIONS",
+    "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS",
 })
-
 _FUNCTION_TYPES: frozenset[str] = frozenset({
-    "function_declaration",
-    "generator_function_declaration",
-    "function_expression",
-    "arrow_function",
-    "method_definition",
+    "function_declaration", "generator_function_declaration",
+    "function_expression", "arrow_function", "method_definition",
 })
 STATIC_TEMPLATE_CHILD_TYPES: frozenset[str] = frozenset({
-    "string_fragment",
-    "escape_sequence",
+    "string_fragment", "escape_sequence",
 })
 
 
@@ -313,14 +302,20 @@ def helper_param_provenance(
     defs: dict[str, tree_sitter.Node],
     param_name: str,
     src_bytes: bytes,
-) -> dict[int, set[str]]:
+) -> dict[tuple[int, int], set[str]]:
     """Map one-hop helper parameters fed by a handler's catch-all path."""
-    trusted: dict[int, set[str]] = {}
+    trusted: dict[tuple[int, int], set[str]] = {}
     for handler in handlers:
         handler_text = node_text(handler, src_bytes)
         params_idents, ctx_idents = _signature_route_bindings(
             handler.child_by_field_name("parameters"), src_bytes
         )
+        for m in re.finditer(
+            r"\b(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*(?:await\s+)?(?:([A-Za-z_]\w*)\.)?params\b",
+            handler_text,
+        ):
+            if m.group(2) is None or m.group(2) in ctx_idents:
+                params_idents.add(m.group(1))
         destructured = bool(re.search(
             rf"\bconst\s*\{{[^}}]*\b{re.escape(param_name)}\b[^}}]*\}}"
             r"\s*=\s*(?:await\s+)?(?:\w+\.)?params\b", handler_text
@@ -344,5 +339,7 @@ def helper_param_provenance(
                 )
                 local = arg_text == param_name and destructured
                 if direct or local:
-                    trusted.setdefault(id(target), set()).add(node_text(name, src_bytes))
+                    trusted.setdefault((target.start_byte, target.end_byte), set()).add(
+                        node_text(name, src_bytes)
+                    )
     return trusted
