@@ -7,6 +7,7 @@ import fnmatch
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -462,7 +463,15 @@ def _iter_files_git(
         if resolved_parent is None:
             continue
         fpath = repo_root.joinpath(*parts)
-        if _is_link_or_junction(fpath):
+        try:
+            st = os.lstat(fpath)
+        except OSError:
+            continue
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        is_reparse = stat.S_ISLNK(st.st_mode) or bool(
+            getattr(st, "st_file_attributes", 0) & reparse_flag
+        )
+        if is_reparse:
             try:
                 resolved = fpath.resolve()
             except OSError as exc:
@@ -478,7 +487,7 @@ def _iter_files_git(
                 continue
             real_key = str(resolved)
         else:
-            if not fpath.is_file():
+            if not stat.S_ISREG(st.st_mode):
                 continue
             real_key = str(resolved_parent / parts[-1])
         if real_key in seen_files:

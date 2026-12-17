@@ -108,8 +108,6 @@ def ensure_graph_state(
     contained_cache_path(repo_root)
     root_key = str(repo_root)
     now_ns = time.time_ns()
-    current_config_hashes = _collect_config_hashes(repo_root)
-    config_digest = _digest_pairs(current_config_hashes.items())
     raw_sources: dict[str, bytes] = {}
     prior_resolution = None
     prior_ownership = None
@@ -129,11 +127,17 @@ def ensure_graph_state(
             mem_graph, mem_facts, mem_hashes, mem_config_hashes = _graph_cache[root_key]
             prior_resolution = mem_graph.resolution
             prior_ownership = mem_graph._ownership_index
-            prior_config_matches = mem_config_hashes == current_config_hashes
             disk_entries = _disk_entries_cache.get(root_key, {})
+        prelisted_cfg: list[Path] = []
         current_hashes, path_map, cur_stats = _collect_current_file_states(
-            repo_root, bytes_out=raw_sources, known_hashes=mem_hashes
+            repo_root, bytes_out=raw_sources, known_hashes=mem_hashes,
+            config_paths_out=prelisted_cfg,
         )
+        current_config_hashes = _collect_config_hashes(
+            repo_root, prelisted_configs=prelisted_cfg or None
+        )
+        config_digest = _digest_pairs(current_config_hashes.items())
+        prior_config_matches = mem_config_hashes == current_config_hashes
         changed, deleted = get_stale_files(mem_hashes, current_hashes)
         if not changed and not deleted and prior_config_matches:
             preserve_head_resolved_snapshot(repo_root, mem_hashes, config_digest)
@@ -178,9 +182,15 @@ def ensure_graph_state(
         else:
             prior_hashes = {}
             base_facts = {}
+        prelisted_cfg = []
         current_hashes, path_map, cur_stats = _collect_current_file_states(
-            repo_root, bytes_out=raw_sources, known_hashes=prior_hashes
+            repo_root, bytes_out=raw_sources, known_hashes=prior_hashes,
+            config_paths_out=prelisted_cfg,
         )
+        current_config_hashes = _collect_config_hashes(
+            repo_root, prelisted_configs=prelisted_cfg or None
+        )
+        config_digest = _digest_pairs(current_config_hashes.items())
         changed, deleted = get_stale_files(prior_hashes, current_hashes)
 
     synced = sync_file_facts(
@@ -214,14 +224,18 @@ def ensure_graph_state(
     )
 
     facts_digest = _digest_pairs(synced.effective_hashes.items())
-    loaded = load_resolved_snapshot(repo_root, facts_digest, config_digest, return_prebuilt=True)
+    loaded = load_resolved_snapshot(
+        repo_root, facts_digest, config_digest, return_prebuilt=True, skip_edges=True
+    )
     if loaded is not None:
         resolution, ownership, prebuilt = loaded
         graph = build_graph(
             resolution, file_facts, repo_root, ownership_index=ownership, prebuilt_graph=prebuilt
         )
     else:
-        if (changed or deleted) and (prior_resolution is None or prior_prebuilt is None):
+        if (changed or deleted) and (
+            prior_resolution is None or prior_prebuilt is None or not prior_resolution.edges
+        ):
             prior_loaded = load_resolved_snapshot(
                 repo_root, _digest_pairs(prior_hashes.items()), config_digest, return_prebuilt=True
             )

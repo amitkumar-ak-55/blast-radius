@@ -236,7 +236,10 @@ class BlastGraph:
         ownership_index: OwnershipIndex | None = None,
         prebuilt_graph: dict[str, Any] | None = None,
     ) -> None:
-        self._graph: nx.MultiDiGraph = nx.MultiDiGraph()
+        self._nx_graph: nx.MultiDiGraph | None = (
+            nx.MultiDiGraph() if prebuilt_graph is None else None
+        )
+        self._lazy_snap: dict[str, Any] | None = None
         self.resolution = resolution
         self._file_facts = file_facts
         self._ownership_index: OwnershipIndex = (
@@ -245,17 +248,28 @@ class BlastGraph:
             else build_ownership_index(file_facts, repo_root)
         )
         self._reexport_aliases = resolution.reexport_aliases
-        self._pydantic_models: dict[str, PydanticModelInfo] = dict(resolution.pydantic_models)
-        self._structured_types: dict[str, StructuredTypeInfo] = dict(resolution.structured_types)
-        self._component_props: dict[str, ComponentPropSpec] = dict(resolution.component_props)
-        self._pydantic_models_by_key: dict[str, PydanticModelInfo] = dict(
-            getattr(resolution, "pydantic_models_by_key", {})
+        self._lazy_pm_data: tuple[Any, Any, Any, Any] | None = getattr(
+            resolution, "_lazy_pm_data", None
         )
+        self._pm_cache: dict[str, PydanticModelInfo] | None = (
+            None if self._lazy_pm_data is not None else dict(resolution.pydantic_models)
+        )
+        self._pm_by_key_cache: dict[str, PydanticModelInfo] | None = (
+            None
+            if self._lazy_pm_data is not None
+            else dict(getattr(resolution, "pydantic_models_by_key", {}))
+        )
+        self._cp_cache: dict[str, ComponentPropSpec] | None = (
+            None if self._lazy_pm_data is not None else dict(resolution.component_props)
+        )
+        self._cp_by_key_cache: dict[str, ComponentPropSpec] | None = (
+            None
+            if self._lazy_pm_data is not None
+            else dict(getattr(resolution, "component_props_by_key", {}))
+        )
+        self._structured_types: dict[str, StructuredTypeInfo] = dict(resolution.structured_types)
         self._structured_types_by_key: dict[str, StructuredTypeInfo] = dict(
             getattr(resolution, "structured_types_by_key", {})
-        )
-        self._component_props_by_key: dict[str, ComponentPropSpec] = dict(
-            getattr(resolution, "component_props_by_key", {})
         )
         self._boundary_violations: tuple[BoundaryViolation, ...] = resolution.boundary_violations
         self._db_contracts: tuple[DbContractRecord, ...] = tuple(resolution.db_contracts)
@@ -274,7 +288,7 @@ class BlastGraph:
         ] = {}
         self._high_fan_in_cache: dict[int, list[str]] = {}
         self.warnings: list[str] = list(resolution.warnings)
-        self._candidate_sources: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        self._candidate_sources: Mapping[str, list[tuple[str, dict[str, Any]]]] = {}
         self._candidate_groups: dict[str, list[str]] = {}
         self._env_by_key: dict[str, list[EnvKeyRef]] = {}
         self._state_by_key: dict[tuple[str, str], list[StateAccess]] = {}
@@ -313,6 +327,78 @@ class BlastGraph:
             resolution.resolved_routes,
             resolution.extra_client_endpoints,
         )
+
+    def _ensure_pm_loaded(self) -> None:
+        if self._pm_cache is not None:
+            return
+        raw = self._lazy_pm_data
+        if raw is None:
+            self._pm_cache = {}
+            self._pm_by_key_cache = {}
+            self._cp_cache = {}
+            self._cp_by_key_cache = {}
+            return
+        from blastradius.extractors.models import (
+            deserialize_component_prop_spec,
+            deserialize_pydantic_model,
+        )
+
+        raw_pm, raw_pm_k, raw_cp, raw_cp_k = raw
+        pm = {k: deserialize_pydantic_model(v) for k, v in raw_pm.items()}
+        cp = {k: deserialize_component_prop_spec(v) for k, v in raw_cp.items()}
+        self._pm_cache = pm
+        self._pm_by_key_cache = {
+            k: pm[v] if isinstance(v, str) and v in pm else (
+                pm[v["model_symbol"]] if isinstance(v, dict) and v.get("model_symbol") in pm
+                else deserialize_pydantic_model(v)
+            )
+            for k, v in raw_pm_k.items()
+        }
+        self._cp_cache = cp
+        self._cp_by_key_cache = {
+            k: cp[v] if isinstance(v, str) and v in cp else (
+                cp[v["component_symbol"]]
+                if isinstance(v, dict) and v.get("component_symbol") in cp
+                else deserialize_component_prop_spec(v)
+            )
+            for k, v in raw_cp_k.items()
+        }
+        self._lazy_pm_data = None
+
+    @property
+    def _pydantic_models(self) -> dict[str, PydanticModelInfo]:
+        self._ensure_pm_loaded()
+        assert self._pm_cache is not None
+        return self._pm_cache
+
+    @property
+    def _pydantic_models_by_key(self) -> dict[str, PydanticModelInfo]:
+        self._ensure_pm_loaded()
+        assert self._pm_by_key_cache is not None
+        return self._pm_by_key_cache
+
+    @property
+    def _component_props(self) -> dict[str, ComponentPropSpec]:
+        self._ensure_pm_loaded()
+        assert self._cp_cache is not None
+        return self._cp_cache
+
+    @property
+    def _component_props_by_key(self) -> dict[str, ComponentPropSpec]:
+        self._ensure_pm_loaded()
+        assert self._cp_by_key_cache is not None
+        return self._cp_by_key_cache
+
+    @property
+    def _graph(self) -> nx.MultiDiGraph:
+        if self._nx_graph is None:
+            g = nx.MultiDiGraph()
+            if self._lazy_snap is not None:
+                from blastradius.graph_snapshot import materialize_nx_graph
+
+                materialize_nx_graph(g, self._lazy_snap)
+            self._nx_graph = g
+        return self._nx_graph
 
     def _declaration_counts(
         self,
@@ -463,6 +549,7 @@ class BlastGraph:
             )
             if edge.candidate_group:
                 if source is not None:
+                    assert isinstance(self._candidate_sources, dict)
                     self._candidate_sources.setdefault(edge.candidate_group, []).append((source, {
                         "edge_type": "call", "confidence": "name-match-only",
                         "source_line": edge.source_line, "source_file": edge.source_file,
