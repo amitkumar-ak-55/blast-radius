@@ -64,19 +64,38 @@ def preserve_head_resolved_snapshot(
         conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
         try:
             row = conn.execute(
-                "SELECT facts_digest, config_digest, payload_zlib "
-                "FROM resolved_snapshots WHERE slot = 'latest'"
+                "SELECT facts_digest, config_digest "
+                "FROM snapshot_slots WHERE slot = 'latest'"
+            ).fetchone()
+            erow = conn.execute(
+                "SELECT facts_digest, config_digest "
+                "FROM snapshot_slots WHERE slot = 'latest_edges'"
+            ).fetchone()
+            gerow = conn.execute(
+                "SELECT facts_digest, config_digest "
+                "FROM snapshot_slots WHERE slot = 'latest_graph_edges'"
             ).fetchone()
         finally:
             conn.close()
         if row is None:
             return False
         metadata = {"commit": commit, "config_digest": config_digest, "hashes": hashes}
-        return save_sqlite_delta(
+        ok = save_sqlite_delta(
             repo_root,
-            resolved_slot=("clean_head", str(row[0]), str(row[1]), bytes(row[2])),
+            resolved_slot=("clean_head", str(row[0]), str(row[1]), b""),
             head_meta=metadata,
         )
+        if ok and erow is not None:
+            save_sqlite_delta(
+                repo_root,
+                resolved_slot=("clean_head_edges", str(erow[0]), str(erow[1]), b""),
+            )
+        if ok and gerow is not None:
+            save_sqlite_delta(
+                repo_root,
+                resolved_slot=("clean_head_graph_edges", str(gerow[0]), str(gerow[1]), b""),
+            )
+        return ok
     except (OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
         logging.warning("cannot preserve HEAD snapshot: %s", exc)
         return False

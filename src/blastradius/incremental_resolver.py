@@ -85,6 +85,17 @@ def resolve_incremental(
 
     bare_names = changed_bare_names(prior_res, changed_set, deleted, file_facts)
     recompute_files = set(changed_set) - deleted
+    unres = getattr(prior_res, "unresolved_imports", {})
+    if unres:
+        for bn in bare_names:
+            for sf in unres.get(bn, ()):
+                if sf in current_hashes:
+                    recompute_files.add(sf)
+        for cf in changed - deleted:
+            mod_tail = module_path_for_file(cf).rsplit(".", 1)[-1]
+            for sf in unres.get(mod_tail, ()):
+                if sf in current_hashes:
+                    recompute_files.add(sf)
     for e in prior_res.edges[: prior_res.core_edge_end]:
         if e.source_file not in current_hashes:
             continue
