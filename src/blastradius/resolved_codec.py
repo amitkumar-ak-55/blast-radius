@@ -138,6 +138,7 @@ def serialize_resolved_snapshot(
         "core_edge_end": resolution.core_edge_end,
         "fastapi_edge_range": resolution.fastapi_edge_range,
         "db_edge_range": resolution.db_edge_range,
+        "unresolved_imports": {k: list(v) for k, v in resolution.unresolved_imports.items()},
         "ownership": {
             "file_service": ownership.file_service,
             "service_roots": sorted(ownership.service_roots),
@@ -286,6 +287,10 @@ def deserialize_resolved_snapshot(
             (int(data["db_edge_range"][0]), int(data["db_edge_range"][1]))
             if data.get("db_edge_range") is not None else None
         ),
+        unresolved_imports={
+            str(k): tuple(str(x) for x in v)
+            for k, v in data.get("unresolved_imports", {}).items()
+        },
     )
     if skip_edges:
         object.__setattr__(

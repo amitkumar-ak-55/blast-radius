@@ -33,7 +33,7 @@ def serialize_prebuilt_graph(graph: BlastGraph) -> dict[str, Any]:
             int(data.get("line_end", 0)),
             data.get("kind", "function"),
             data.get("signature", ""),
-            data.get("docstring", ""),
+            "",
             list(data.get("decorators") or []),
             dict(data.get("parameter_annotations") or {}),
             data.get("return_annotation", ""),

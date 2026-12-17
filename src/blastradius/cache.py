@@ -233,6 +233,8 @@ def load_resolved_snapshot(
                         sq_data["edge_strings"] = ed_data["edge_strings"]
                     if "candidate_targets" in ed_data:
                         sq_data["candidate_targets"] = ed_data["candidate_targets"]
+                    if "unresolved_imports" in ed_data:
+                        sq_data["unresolved_imports"] = ed_data["unresolved_imports"]
             res_own = deserialize_resolved_snapshot(
                 sq_data, facts_digest, config_digest, skip_edges=skip_edges
             )
@@ -316,6 +318,7 @@ def save_resolved_snapshot(
         payload = serialize_resolved_snapshot(facts_digest, config_digest, resolution, ownership)
         edges_list = payload.pop("edges", [])
         cand_targets = payload.pop("candidate_targets", {})
+        unres_imports = payload.pop("unresolved_imports", {})
         graph_edges_payload: dict[str, Any] | None = None
         if prebuilt_graph is not None:
             pb_copy = dict(prebuilt_graph)
@@ -343,9 +346,10 @@ def save_resolved_snapshot(
                     lzma.compress(ge_raw, preset=6),
                 ),
             )
-        if ok and (edges_list or cand_targets):
+        if ok and (edges_list or cand_targets or unres_imports):
             ep = _intern_edges_payload(edges_list)
             ep["candidate_targets"] = cand_targets
+            ep["unresolved_imports"] = unres_imports
             edges_raw = json.dumps(
                 ep, separators=(",", ":"), ensure_ascii=False
             ).encode("utf-8")
