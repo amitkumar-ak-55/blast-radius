@@ -39,7 +39,10 @@ def _chmod_rw(func: Any, path: str, exc: BaseException) -> None:
 
 def _warm_and_cold(warm: Path, cold: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     if cold.exists():
-        shutil.rmtree(cold, onexc=_chmod_rw)
+        kw: dict[str, Any] = (
+            {"onexc": _chmod_rw} if sys.version_info >= (3, 12) else {"onerror": _chmod_rw}
+        )
+        shutil.rmtree(cold, **kw)
     shutil.copytree(warm, cold, ignore=shutil.ignore_patterns(".blastradius"))
     return run_repo_contract_checks(warm), run_repo_contract_checks(cold, persist_cache=False)
 
