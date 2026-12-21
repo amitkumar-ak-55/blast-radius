@@ -274,12 +274,9 @@ def extract_app_router_proxy_rewrites(
         return []
     prefix_path, param_name = parsed
     module_inits = module_variable_inits(root, src_bytes)
-    unit_funcs = reachable_functions(
-        handlers, module_function_defs(root, src_bytes), src_bytes
-    )
-    trusted_by_func = helper_param_provenance(
-        handlers, module_function_defs(root, src_bytes), param_name, src_bytes
-    )
+    mod_defs = module_function_defs(root, src_bytes)
+    unit_funcs = reachable_functions(handlers, mod_defs, src_bytes)
+    trusted_by_func = helper_param_provenance(handlers, mod_defs, param_name, src_bytes)
     rewrites: list[NextRewrite] = []
     seen: set[tuple[str, str, int]] = set()
     for func in unit_funcs:
@@ -296,7 +293,9 @@ def extract_app_router_proxy_rewrites(
                 continue
             hit = _extract_proxy_dest_from_url(
                 args.named_children[0], prefix_path, param_name, var_inits, src_bytes,
-                trusted_params=frozenset(trusted_by_func.get(id(func), ())),
+                trusted_params=frozenset(
+                    trusted_by_func.get((func.start_byte, func.end_byte), ())
+                ),
             )
             if hit is None:
                 continue

@@ -10,8 +10,6 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-import networkx as nx
-
 from blastradius.call_sites import (
     CallSiteRecord,
     merge_call_sites,
@@ -28,6 +26,8 @@ from blastradius.service_ownership import (
 )
 
 if TYPE_CHECKING:
+    import networkx as nx
+
     from blastradius.extractors.db_resolver import DbContractRecord
     from blastradius.extractors.models import (
         ComponentPropSpec,
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     )
     from blastradius.extractors.nextjs_resolver import BoundaryViolation
     from blastradius.indexer import ContractEndpoint, EnvKeyRef, FileFacts, StateAccess
+    from blastradius.lazy_graph_view import IndexedSnapView
     from blastradius.resolver import ResolutionResult, ResolvedEdge
 
 CONFIDENCE_ORDER: dict[str, int] = {
@@ -236,7 +237,14 @@ class BlastGraph:
         ownership_index: OwnershipIndex | None = None,
         prebuilt_graph: dict[str, Any] | None = None,
     ) -> None:
-        self._graph: nx.MultiDiGraph = nx.MultiDiGraph()
+        if prebuilt_graph is None:
+            import networkx as nx
+
+            self._nx_graph: nx.MultiDiGraph | None = nx.MultiDiGraph()
+        else:
+            self._nx_graph = None
+        self._lazy_snap: dict[str, Any] | None = None
+        self._snap_view: IndexedSnapView | None = None
         self.resolution = resolution
         self._file_facts = file_facts
         self._ownership_index: OwnershipIndex = (
@@ -245,17 +253,28 @@ class BlastGraph:
             else build_ownership_index(file_facts, repo_root)
         )
         self._reexport_aliases = resolution.reexport_aliases
-        self._pydantic_models: dict[str, PydanticModelInfo] = dict(resolution.pydantic_models)
-        self._structured_types: dict[str, StructuredTypeInfo] = dict(resolution.structured_types)
-        self._component_props: dict[str, ComponentPropSpec] = dict(resolution.component_props)
-        self._pydantic_models_by_key: dict[str, PydanticModelInfo] = dict(
-            getattr(resolution, "pydantic_models_by_key", {})
+        self._lazy_pm_data: tuple[Any, Any, Any, Any] | None = getattr(
+            resolution, "_lazy_pm_data", None
         )
+        self._pm_cache: dict[str, PydanticModelInfo] | None = (
+            None if self._lazy_pm_data is not None else dict(resolution.pydantic_models)
+        )
+        self._pm_by_key_cache: dict[str, PydanticModelInfo] | None = (
+            None
+            if self._lazy_pm_data is not None
+            else dict(getattr(resolution, "pydantic_models_by_key", {}))
+        )
+        self._cp_cache: dict[str, ComponentPropSpec] | None = (
+            None if self._lazy_pm_data is not None else dict(resolution.component_props)
+        )
+        self._cp_by_key_cache: dict[str, ComponentPropSpec] | None = (
+            None
+            if self._lazy_pm_data is not None
+            else dict(getattr(resolution, "component_props_by_key", {}))
+        )
+        self._structured_types: dict[str, StructuredTypeInfo] = dict(resolution.structured_types)
         self._structured_types_by_key: dict[str, StructuredTypeInfo] = dict(
             getattr(resolution, "structured_types_by_key", {})
-        )
-        self._component_props_by_key: dict[str, ComponentPropSpec] = dict(
-            getattr(resolution, "component_props_by_key", {})
         )
         self._boundary_violations: tuple[BoundaryViolation, ...] = resolution.boundary_violations
         self._db_contracts: tuple[DbContractRecord, ...] = tuple(resolution.db_contracts)
@@ -265,6 +284,7 @@ class BlastGraph:
         self._bare_name_index: dict[str, list[str]] = {}
         self._file_to_symbols: dict[str, list[str]] = {}
         self._display_index: dict[str, list[str]] = {}
+        self._snap_indexes_built: bool = True
         self._key_to_node: dict[str, str] = {}
         self._node_to_key: dict[str, str] = {}
         self._callers_cache: dict[str, tuple[CallerInfo, ...]] = {}
@@ -274,7 +294,7 @@ class BlastGraph:
         ] = {}
         self._high_fan_in_cache: dict[int, list[str]] = {}
         self.warnings: list[str] = list(resolution.warnings)
-        self._candidate_sources: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        self._candidate_sources: Mapping[str, list[tuple[str, dict[str, Any]]]] = {}
         self._candidate_groups: dict[str, list[str]] = {}
         self._env_by_key: dict[str, list[EnvKeyRef]] = {}
         self._state_by_key: dict[tuple[str, str], list[StateAccess]] = {}
@@ -313,6 +333,86 @@ class BlastGraph:
             resolution.resolved_routes,
             resolution.extra_client_endpoints,
         )
+
+    def _ensure_pm_loaded(self) -> None:
+        if self._pm_cache is not None:
+            return
+        raw = self._lazy_pm_data
+        if raw is None:
+            self._pm_cache = {}
+            self._pm_by_key_cache = {}
+            self._cp_cache = {}
+            self._cp_by_key_cache = {}
+            return
+        from blastradius.extractors.models import (
+            deserialize_component_prop_spec,
+            deserialize_pydantic_model,
+        )
+
+        raw_pm, raw_pm_k, raw_cp, raw_cp_k = raw
+        pm = {k: deserialize_pydantic_model(v) for k, v in raw_pm.items()}
+        cp = {k: deserialize_component_prop_spec(v) for k, v in raw_cp.items()}
+        self._pm_cache = pm
+        self._pm_by_key_cache = {
+            k: pm[v] if isinstance(v, str) and v in pm else (
+                pm[v["model_symbol"]] if isinstance(v, dict) and v.get("model_symbol") in pm
+                else deserialize_pydantic_model(v)
+            )
+            for k, v in raw_pm_k.items()
+        }
+        self._cp_cache = cp
+        self._cp_by_key_cache = {
+            k: cp[v] if isinstance(v, str) and v in cp else (
+                cp[v["component_symbol"]]
+                if isinstance(v, dict) and v.get("component_symbol") in cp
+                else deserialize_component_prop_spec(v)
+            )
+            for k, v in raw_cp_k.items()
+        }
+        self._lazy_pm_data = None
+
+    @property
+    def _pydantic_models(self) -> dict[str, PydanticModelInfo]:
+        self._ensure_pm_loaded()
+        assert self._pm_cache is not None
+        return self._pm_cache
+
+    @property
+    def _pydantic_models_by_key(self) -> dict[str, PydanticModelInfo]:
+        self._ensure_pm_loaded()
+        assert self._pm_by_key_cache is not None
+        return self._pm_by_key_cache
+
+    @property
+    def _component_props(self) -> dict[str, ComponentPropSpec]:
+        self._ensure_pm_loaded()
+        assert self._cp_cache is not None
+        return self._cp_cache
+
+    @property
+    def _component_props_by_key(self) -> dict[str, ComponentPropSpec]:
+        self._ensure_pm_loaded()
+        assert self._cp_by_key_cache is not None
+        return self._cp_by_key_cache
+
+    @property
+    def _graph(self) -> nx.MultiDiGraph:
+        if self._nx_graph is None:
+            import networkx as nx
+
+            g = nx.MultiDiGraph()
+            if self._lazy_snap is not None:
+                from blastradius.graph_snapshot import materialize_nx_graph
+
+                materialize_nx_graph(g, self._lazy_snap)
+            self._nx_graph = g
+        return self._nx_graph
+
+    def _ensure_symbol_indexes(self) -> None:
+        if not self._snap_indexes_built and self._lazy_snap is not None:
+            from blastradius.graph_snapshot import populate_symbol_indexes
+
+            populate_symbol_indexes(self)
 
     def _declaration_counts(
         self,
@@ -463,6 +563,7 @@ class BlastGraph:
             )
             if edge.candidate_group:
                 if source is not None:
+                    assert isinstance(self._candidate_sources, dict)
                     self._candidate_sources.setdefault(edge.candidate_group, []).append((source, {
                         "edge_type": "call", "confidence": "name-match-only",
                         "source_line": edge.source_line, "source_file": edge.source_file,
@@ -490,14 +591,27 @@ class BlastGraph:
                 _order=order,
             )
 
+    def _has_node(self, node_id: str) -> bool:
+        if self._nx_graph is None and self._snap_view is not None:
+            return self._snap_view.has_node(node_id)
+        return node_id in self._graph
+
+    def _node_field(self, node_id: str, col: int, field_name: str, default: Any = "") -> Any:
+        if self._nx_graph is None and self._snap_view is not None:
+            return self._snap_view.node_field(node_id, col, default)
+        return self._graph.nodes.get(node_id, {}).get(field_name, default)
+
     def _iter_incoming_edges(self, symbol: str) -> list[tuple[str, dict[str, Any]]]:
         """Return (predecessor, edge_attrs) pairs for all multi-edges targeting symbol."""
         results: list[tuple[str, dict[str, Any]]] = []
-        pred_map = self._graph._pred.get(symbol)
-        if pred_map:
-            for pred, edge_dict in pred_map.items():
-                for attrs in edge_dict.values():
-                    results.append((pred, attrs))
+        if self._nx_graph is None and self._snap_view is not None:
+            results = self._snap_view.incoming_edges(symbol)
+        else:
+            pred_map = self._graph._pred.get(symbol)
+            if pred_map:
+                for pred, edge_dict in pred_map.items():
+                    for attrs in edge_dict.values():
+                        results.append((pred, attrs))
         groups = self._candidate_groups.get(symbol)
         if groups:
             for group in groups:
@@ -515,19 +629,31 @@ class BlastGraph:
 
     def iter_edges(self) -> Iterator[tuple[str, str, dict[str, Any]]]:
         """Stream logical edges, including unmaterialized candidate matches."""
-        yield from self._graph.edges(data=True)
+        if self._nx_graph is None and self._snap_view is not None:
+            from blastradius.lazy_graph_view import edge_row_to_pair, ensure_snap_edges_loaded
+
+            snap = self._snap_view._snap
+            ensure_snap_edges_loaded(snap)
+            ftbl: list[str] | None = snap.get("file_table")
+            nids, nrows = self._snap_view.node_ids, self._snap_view.node_rows
+            for erow in snap["edge_rows"]:
+                yield edge_row_to_pair(erow, nids, nrows, ftbl)
+        else:
+            yield from self._graph.edges(data=True)
         for target, groups in self._candidate_groups.items():
+            target_file = str(self._node_field(target, 1, "file", ""))
             for group in groups:
                 for source, attrs in self._candidate_sources.get(group, []):
                     yield source, target, {
-                        **attrs, "target_file": self._graph.nodes[target].get("file", ""),
+                        **attrs, "target_file": target_file,
                         "target_key": self._node_to_key.get(target, ""),
                     }
 
     def _resolve_symbol_nodes(self, symbol: str) -> list[str]:
         """Resolve a node id, dotted display name, or bare name to canonical node ids."""
-        if symbol in self._graph:
+        if self._has_node(symbol):
             return [symbol]
+        self._ensure_symbol_indexes()
         nodes = self._display_index.get(symbol)
         if nodes:
             return sorted(nodes)
@@ -541,10 +667,10 @@ class BlastGraph:
         cached = self._callers_cache.get(node_id)
         if cached is not None:
             return list(cached)
-        if node_id not in self._graph:
+        if not self._has_node(node_id):
             return []
 
-        node_kind = self._graph.nodes[node_id].get("kind", "")
+        node_kind = str(self._node_field(node_id, 4, "kind", ""))
         target_name = self.display_name(node_id)
         allowed_types = (
             {"call", "type_ref", "inheritance", "pydantic_field", "jsx_prop"}
@@ -557,9 +683,8 @@ class BlastGraph:
             etype = attrs.get("edge_type", "")
             if etype not in allowed_types:
                 continue
-            pred_data = self._graph.nodes.get(pred, {})
-            pred_kind = pred_data.get("kind", "")
-            pred_file = attrs.get("source_file", pred_data.get("file", ""))
+            pred_kind = str(self._node_field(pred, 4, "kind", ""))
+            pred_file = str(attrs.get("source_file") or self._node_field(pred, 1, "file", ""))
             display_fn = _display_name_in_file(
                 self.display_name(pred), pred_file, pred_kind
             )
@@ -568,7 +693,9 @@ class BlastGraph:
                     etype,
                     CallerInfo(
                         file=pred_file,
-                        line=attrs.get("source_line", pred_data.get("line_start", 0)),
+                        line=int(
+                            attrs.get("source_line") or self._node_field(pred, 2, "line_start", 0)
+                        ),
                         enclosing_function=display_fn,
                         confidence=attrs.get("confidence", "name-match-only"),
                         snippet=attrs.get("snippet", ""),
@@ -698,7 +825,11 @@ class BlastGraph:
             allowed_edge_types if allowed_edge_types is not None else _TRAVERSAL_EDGE_TYPES
         )
 
-        nodes_dict = self._graph._node
+        use_snap = self._nx_graph is None and self._snap_view is not None
+        snap_view = self._snap_view
+        snap_ctx = snap_view.incoming_context() if (use_snap and snap_view is not None) else None
+        nodes_dict = None if use_snap else self._graph._node
+        pred_adj = None if use_snap else self._graph._pred
         labels: dict[str, list[tuple[int, int, int]]] = {symbol: [(0, 0, 0)]}
         min_depth: dict[str, int] = {}
         best_record: dict[str, tuple[int, int, str, int, str, str]] = {}
@@ -707,17 +838,52 @@ class BlastGraph:
         queue: deque[tuple[str, int, str, int]] = deque([(symbol, 0, "direct", 0)])
         conf_order = CONFIDENCE_ORDER
         transparent_types = _TRANSPARENT_EDGE_TYPES
-        pred_adj = self._graph._pred
 
         while queue:
             current, depth, cur_conf, hops = queue.popleft()
             if (depth, conf_order.get(cur_conf, 99), hops) not in labels[current]:
                 continue
-            cur_is_closure = (
-                ".<locals>." in nodes_dict.get(current, {}).get("display_name", current)
-            )
-            for pred, attrs in self._iter_incoming_edges(current):
-                etype = attrs.get("edge_type", "")
+            if use_snap and snap_view is not None:
+                cur_disp = str(snap_view.node_field(current, 0, current))
+            else:
+                assert nodes_dict is not None
+                cur_disp = str(nodes_dict.get(current, {}).get("display_name", current))
+            cur_is_closure = ".<locals>." in cur_disp
+            if use_snap and snap_view is not None and snap_ctx is not None:
+                inc_tuples = snap_view.incoming_edge_tuples_ctx(current, snap_ctx)
+                if groups := self._candidate_groups.get(current):
+                    for group in groups:
+                        for pred, attrs in self._candidate_sources.get(group, []):
+                            inc_tuples.append((
+                                pred,
+                                str(attrs.get("edge_type", "")),
+                                str(attrs.get("confidence", "name-match-only")),
+                                int(attrs.get("source_line", 0) or 0),
+                                str(attrs.get("source_file", "")),
+                                bool(attrs.get("is_mock", False)),
+                                int(attrs.get("_order", 0)),
+                            ))
+                    if len(inc_tuples) > 1:
+                        first_ord: dict[str, int] = {}
+                        for tup in inc_tuples:
+                            prev_o = first_ord.get(tup[0])
+                            if prev_o is None or tup[6] < prev_o:
+                                first_ord[tup[0]] = tup[6]
+                        inc_tuples.sort(key=lambda t: (first_ord[t[0]], t[6]))
+            else:
+                inc_tuples = [
+                    (
+                        pred,
+                        str(attrs.get("edge_type", "")),
+                        str(attrs.get("confidence", "name-match-only")),
+                        int(attrs.get("source_line", 0) or 0),
+                        str(attrs.get("source_file", "")),
+                        bool(attrs.get("is_mock", False)),
+                        int(attrs.get("_order", 0)),
+                    )
+                    for pred, attrs in self._iter_incoming_edges(current)
+                ]
+            for pred, etype, edge_conf, raw_line, raw_sf, is_mock_edge, _ord in inc_tuples:
                 is_closure_inject = etype == "depends_inject" and cur_is_closure
                 is_transparent = etype in transparent_types or is_closure_inject
                 if not is_transparent and etype not in active_edge_types:
@@ -725,7 +891,6 @@ class BlastGraph:
                 if pred == symbol:
                     continue
 
-                edge_conf = attrs.get("confidence", "name-match-only")
                 if is_transparent:
                     next_depth = max(1, depth) if is_closure_inject else depth
                     next_hops = hops + 1
@@ -752,10 +917,19 @@ class BlastGraph:
                         combined = _worst_confidence(cur_conf, edge_conf)
                         eff_conf = "via-import" if combined == "direct" else combined
 
-                pred_data = nodes_dict.get(pred, {})
-                callsite_file = str(attrs.get("source_file") or pred_data.get("file", ""))
-                callsite_line = int(attrs.get("source_line") or pred_data.get("line_start", 0))
-                if bool(attrs.get("is_mock", False)):
+                if use_snap and snap_view is not None:
+                    p_idx = snap_view.node_idx.get(pred)
+                    p_row = snap_view.node_rows[p_idx] if p_idx is not None else None
+                    p_file = str(p_row[1]) if p_row is not None else ""
+                    p_line = int(p_row[2]) if p_row is not None else 0
+                else:
+                    assert nodes_dict is not None
+                    pred_data = nodes_dict.get(pred, {})
+                    p_file = str(pred_data.get("file", ""))
+                    p_line = int(pred_data.get("line_start", 0))
+                callsite_file = raw_sf or p_file
+                callsite_line = raw_line or p_line
+                if is_mock_edge:
                     mock_nodes.add(pred)
 
                 site_records.setdefault(pred, []).append(
@@ -772,8 +946,15 @@ class BlastGraph:
                 if prev_rec is None or cand_key < prev_rec:
                     best_record[pred] = cand_key
 
-                if next_depth >= max_depth and not pred_adj.get(pred):
-                    continue
+                if next_depth >= max_depth:
+                    if use_snap and snap_view is not None and snap_ctx is not None:
+                        p_idx_chk = snap_ctx[5].get(pred)
+                        has_pred_edges = p_idx_chk is not None and p_idx_chk in snap_ctx[0]
+                    else:
+                        assert pred_adj is not None
+                        has_pred_edges = bool(pred_adj.get(pred))
+                    if not has_pred_edges:
+                        continue
                 existing_labels = labels.get(pred)
                 if existing_labels is not None:
                     if any(
@@ -798,25 +979,49 @@ class BlastGraph:
         best_record.pop(symbol, None)
         min_depth.pop(symbol, None)
 
-        affected_by_file_has_defs = {
-            nodes_dict[node].get("file", "")
-            for node in best_record
-            if nodes_dict.get(node, {}).get("kind", "")
-            not in ("module", "jsx_prop_slot", "pydantic_field_slot", "db_table_slot")
-        }
+        affected_by_file_has_defs: set[str] = set()
+        for node in best_record:
+            if use_snap and snap_view is not None:
+                idx = snap_view.node_idx.get(node)
+                if idx is None:
+                    continue
+                row = snap_view.node_rows[idx]
+                if row[4] not in (
+                    "module", "jsx_prop_slot", "pydantic_field_slot", "db_table_slot"
+                ):
+                    affected_by_file_has_defs.add(str(row[1]))
+            else:
+                assert nodes_dict is not None
+                ndata = nodes_dict.get(node, {})
+                if ndata.get("kind", "") not in (
+                    "module", "jsx_prop_slot", "pydantic_field_slot", "db_table_slot"
+                ):
+                    affected_by_file_has_defs.add(str(ndata.get("file", "")))
 
         result: list[AffectedInfo] = []
         for node, rec in best_record.items():
-            node_data = nodes_dict.get(node, {})
-            kind = node_data.get("kind", "")
+            if use_snap and snap_view is not None:
+                idx = snap_view.node_idx.get(node)
+                if idx is None:
+                    continue
+                row = snap_view.node_rows[idx]
+                kind = str(row[4])
+                file_path = str(row[1])
+                disp = str(row[0])
+                line_start = int(row[2])
+            else:
+                assert nodes_dict is not None
+                node_data = nodes_dict.get(node, {})
+                kind = str(node_data.get("kind", ""))
+                file_path = str(node_data.get("file", ""))
+                disp = str(node_data.get("display_name", node))
+                line_start = int(node_data.get("line_start", 0))
             if kind in ("jsx_prop_slot", "pydantic_field_slot"):
                 continue
-            file_path = node_data.get("file", "")
             if not file_path:
                 continue
             if kind == "module" and file_path in affected_by_file_has_defs:
                 continue
-            disp = node_data.get("display_name", node)
             display_fn = _display_name_in_file(disp, file_path, kind)
             _rec_rank, rec_depth, rec_file, rec_line, rec_etype, rec_conf = rec
             mdepth = min_depth.get(node, rec_depth)
@@ -849,7 +1054,7 @@ class BlastGraph:
                     file=file_path,
                     function=display_fn,
                     qualified_name=disp,
-                    line=node_data.get("line_start", 0),
+                    line=line_start,
                     depth=mdepth,
                     confidence=rec_conf,
                     best_depth=max(1, rec_depth),
@@ -876,6 +1081,7 @@ class BlastGraph:
 
     def find_definitions(self, name: str) -> list[NodeInfo]:
         """Look up definition nodes by qualified name, re-export alias, suffix, or bare name."""
+        self._ensure_symbol_indexes()
         candidates: list[str] = []
 
         canonical = self._reexport_aliases.get(name, name)
@@ -900,10 +1106,12 @@ class BlastGraph:
         result: list[NodeInfo] = []
         seen: set[str] = set()
         for node_id in candidates:
-            if node_id in seen or node_id not in self._graph:
+            if node_id in seen:
+                continue
+            data = self.get_node_data(node_id)
+            if data is None:
                 continue
             seen.add(node_id)
-            data = self._graph.nodes[node_id]
             if data.get("kind") == "module":
                 continue
             display = self.display_name(node_id)
@@ -934,18 +1142,20 @@ class BlastGraph:
         affected_entries: list[AffectedInfo],
     ) -> list[TestFileInfo]:
         """Find test files connected via graph edges to source or affected symbols."""
+        use_snap = self._nx_graph is None and self._snap_view is not None
+        snap_view = self._snap_view
         source_set: set[str] = set()
         for sym in source_symbols:
-            if sym in self._graph:
+            if self._has_node(sym):
                 source_set.add(sym)
             elif (by_key := self.node_for_key(sym)) is not None:
                 source_set.add(by_key)
             else:
                 source_set.update(self._resolve_symbol_nodes(sym))
-        nodes_dict = self._graph._node
+        nodes_dict = None if use_snap else self._graph._node
         affected_map: dict[str, str] = {}
         for entry in affected_entries:
-            if entry.key and entry.key in nodes_dict:
+            if entry.key and self._has_node(entry.key):
                 node: str | None = entry.key
             else:
                 node = self.node_for_key(entry.key) if entry.key else None
@@ -955,7 +1165,7 @@ class BlastGraph:
                     (
                         cand
                         for cand in nodes
-                        if nodes_dict.get(cand, {}).get("file") == entry.file
+                        if str(self._node_field(cand, 1, "file", "")) == entry.file
                     ),
                     nodes[0] if nodes else "",
                 )
@@ -963,14 +1173,24 @@ class BlastGraph:
                 affected_map[node] = entry.confidence
         target_set = source_set | set(affected_map)
 
+        snap_ctx = snap_view.incoming_context() if (use_snap and snap_view is not None) else None
         test_incoming: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         for target in target_set:
-            if target not in nodes_dict:
+            if not self._has_node(target):
                 continue
-            for pred, _, attrs in self._graph.in_edges(target, data=True):
-                pred_file = attrs.get("source_file") or nodes_dict.get(pred, {}).get("file", "")
-                if pred_file and is_test_file(pred_file):
+            if use_snap and snap_view is not None and snap_ctx is not None:
+                for pred, attrs in snap_view.incoming_test_edges_ctx(
+                    target, is_test_file, snap_ctx
+                ):
                     test_incoming.setdefault(target, []).append((pred, attrs))
+            else:
+                assert nodes_dict is not None
+                for pred, _, attrs in self._graph.in_edges(target, data=True):
+                    pred_file = (
+                        attrs.get("source_file") or nodes_dict.get(pred, {}).get("file", "")
+                    )
+                    if pred_file and is_test_file(pred_file):
+                        test_incoming.setdefault(target, []).append((pred, attrs))
         candidate_test_sources: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         for target in target_set:
             for group in self._candidate_groups.get(target, []):
@@ -979,8 +1199,10 @@ class BlastGraph:
                         (pred, attrs)
                         for pred, attrs in self._candidate_sources.get(group, [])
                         if is_test_file(
-                            attrs.get("source_file")
-                            or nodes_dict.get(pred, {}).get("file", "")
+                            str(
+                                attrs.get("source_file")
+                                or self._node_field(pred, 1, "file", "")
+                            )
                         )
                     ]
                 test_incoming.setdefault(target, []).extend(candidate_test_sources[group])
@@ -989,14 +1211,15 @@ class BlastGraph:
         file_conf: dict[str, str] = {}
 
         for target in target_set:
-            if target not in self._graph:
+            if not self._has_node(target):
                 continue
             is_source = target in source_set
             target_short = self.display_name(target).rsplit(".", 1)[-1]
 
             for pred, attrs in test_incoming.get(target, []):
-                pred_data = nodes_dict.get(pred, {})
-                pred_file = attrs.get("source_file", pred_data.get("file", ""))
+                pred_file = str(
+                    attrs.get("source_file") or self._node_field(pred, 1, "file", "")
+                )
                 if not pred_file or not is_test_file(pred_file):
                     continue
 
@@ -1197,6 +1420,7 @@ class BlastGraph:
                         is_mock=False,
                         source_key=self._node_to_key.get(cli_node, ""),
                         target_key=self._node_to_key.get(srv_node, ""),
+                        _order=-1,
                     )
 
     def get_hidden_contracts(
@@ -1394,12 +1618,13 @@ class BlastGraph:
 
     def file_symbols(self, posix_file: str) -> list[str]:
         """Return canonical node ids of all non-module definitions in posix_file."""
+        self._ensure_symbol_indexes()
         return list(self._file_to_symbols.get(posix_file, []))
 
     def display_name(self, symbol: str) -> str:
         """Return the dotted display name for a canonical node id or dotted name."""
-        if symbol in self._graph:
-            return str(self._graph.nodes[symbol].get("display_name", symbol))
+        if self._has_node(symbol):
+            return str(self._node_field(symbol, 0, "display_name", symbol))
         return symbol
 
     def key_for_symbol(self, symbol: str) -> str:
@@ -1417,10 +1642,16 @@ class BlastGraph:
 
     def is_ambiguous_display(self, name: str) -> bool:
         """Return True when more than one canonical declaration shares a display name."""
+        self._ensure_symbol_indexes()
         return len(self._display_index.get(name, [])) > 1
 
     def get_node_data(self, symbol: str) -> dict[str, Any] | None:
         """Return raw node attributes, or None if not found."""
+        if self._nx_graph is None and self._snap_view is not None:
+            if (direct := self._snap_view.node_attrs(symbol)) is not None:
+                return direct
+            nodes = self._resolve_symbol_nodes(symbol)
+            return self._snap_view.node_attrs(nodes[0]) if nodes else None
         if symbol in self._graph:
             return dict(self._graph.nodes[symbol])
         nodes = self._resolve_symbol_nodes(symbol)
@@ -1437,15 +1668,18 @@ class BlastGraph:
         mod_key = self._identity.module_keys.get(posix_file)
         if mod_key and mod_key in self._key_to_node:
             return self._key_to_node[mod_key]
+        self._ensure_symbol_indexes()
         mod_qn = module_path_for_file(posix_file)
         for node in self._display_index.get(mod_qn, []):
-            data = self._graph.nodes.get(node, {})
-            if data.get("kind") == "module" and data.get("file") == posix_file:
+            if self._node_field(node, 4, "kind", "") == "module" and (
+                self._node_field(node, 1, "file", "") == posix_file
+            ):
                 return node
         return None
 
     def high_fan_in_files(self, threshold: int = 5) -> list[str]:
         """Return sorted files containing a symbol with at least ``threshold`` callers."""
+        self._ensure_symbol_indexes()
         cached = self._high_fan_in_cache.get(threshold)
         if cached is not None:
             return list(cached)

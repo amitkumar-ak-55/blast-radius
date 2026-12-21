@@ -12,11 +12,10 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from blastradius.extractors.db_resolver import DbContractRecord, resolve_db_contracts
-from blastradius.extractors.fastapi_resolver import resolve_fastapi_pydantic
-from blastradius.extractors.nextjs_resolver import (
-    BoundaryViolation, NextJsResolution, resolve_nextjs_react,
-)
+if TYPE_CHECKING:
+    from blastradius.extractors.db_resolver import DbContractRecord
+    from blastradius.extractors.nextjs_resolver import BoundaryViolation
+
 from blastradius.extractors.structured_types_inheritance import resolve_structured_inheritance
 from blastradius.identity import DeclarationIndex
 from blastradius.python_roots import (
@@ -121,6 +120,8 @@ class ResolutionResult:
     core_edge_end: int | None = None
     fastapi_edge_range: tuple[int, int] | None = None
     db_edge_range: tuple[int, int] | None = None
+    unresolved_imports: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    reexport_importers: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def _resolve_relative_import(from_file: str, module_str: str) -> str | None:
@@ -319,9 +320,10 @@ def _strip_jsonc(raw: str) -> str:
     return "".join(cleaned)
 
 
-def _norm_posix_rel(base_dir: PurePosixPath, rel_spec: str) -> str | None:
+def _norm_posix_rel(base_dir: PurePosixPath | str, rel_spec: str) -> str | None:
     """Resolve a POSIX relative specifier without escaping repo_root."""
-    parts = [p for p in base_dir.parts if p not in ("", ".")]
+    base_str = base_dir if isinstance(base_dir, str) else base_dir.as_posix()
+    parts = [p for p in base_str.split("/") if p not in ("", ".")]
     for seg in rel_spec.replace("\\", "/").split("/"):
         if seg in ("", "."):
             continue
@@ -1542,6 +1544,7 @@ def resolve_references(
     *,
     restrict_call_sources: set[str] | None = None,
     reuse_nextjs: ResolutionResult | None = None,
+    source_overrides: dict[str, bytes] | None = None,
 ) -> ResolutionResult:
     """Resolve imports, calls, type annotations, and inheritance across a repo.
 
@@ -1551,6 +1554,10 @@ def resolve_references(
     ordinary edges are already known from the current resolution.
     ``reuse_nextjs`` keeps the exact Next.js domain result for Python-only edits.
     """
+    from blastradius.extractors.db_resolver import resolve_db_contracts
+    from blastradius.extractors.fastapi_resolver import resolve_fastapi_pydantic
+    from blastradius.extractors.nextjs_resolver import NextJsResolution, resolve_nextjs_react
+
     module_index, qualified_index, bare_index = _build_indexes(file_facts)
     qualified_suffix_index = _build_qualified_suffix_index(qualified_index)
     candidate_targets: dict[str, list[tuple[str, str]]] = {}
@@ -1567,6 +1574,30 @@ def resolve_references(
         repo_root=repo_root,
         contexts=contexts,
         ts_configs=ts_configs,
+    )
+    unres_acc: dict[str, set[str]] = {}
+    stdlib_names: frozenset[str] = getattr(sys, "stdlib_module_names", frozenset())
+    for pf, ffacts in file_facts.items():
+        imap = import_map.get(pf, {})
+        for imp in ffacts.imports:
+            mod_top = imp.module.split(".", 1)[0]
+            if mod_top in stdlib_names:
+                continue
+            mod_tail = imp.module.rsplit(".", 1)[-1].rsplit("/", 1)[-1]
+            for nm, al in imp.names:
+                if (al or nm) not in imap:
+                    unres_acc.setdefault(nm, set()).add(pf)
+                    if mod_tail:
+                        unres_acc.setdefault(mod_tail, set()).add(pf)
+    unresolved_imports = {
+        k: tuple(sorted(v))
+        for k, v in unres_acc.items()
+        if len(v) <= 50
+    }
+    from blastradius.incremental_helpers import collect_reexport_importers
+
+    reexport_importers = collect_reexport_importers(
+        file_facts, import_map, module_index, ts_configs=ts_configs
     )
     for ctx in contexts.values():
         resolution_warnings.extend(ctx.warnings)
@@ -1653,6 +1684,7 @@ def resolve_references(
                 f, spec, file_facts, ts_configs
             ),
             repo_root=repo_root,
+            source_overrides=source_overrides,
         )
     nextjs_start = len(edges)
     edges.extend(nj_res.edges)
@@ -1801,4 +1833,6 @@ def resolve_references(
         core_edge_end=core_edge_end,
         fastapi_edge_range=fastapi_edge_range,
         db_edge_range=db_edge_range,
+        unresolved_imports=unresolved_imports,
+        reexport_importers=reexport_importers,
     )

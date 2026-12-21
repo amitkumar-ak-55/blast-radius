@@ -1,11 +1,12 @@
 """Shared repository snapshots for verification and graph queries."""
 from __future__ import annotations
 
+import importlib
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from threading import RLock
-from typing import Any
+from typing import Any, cast
 
 from blastradius.cache import (
     build_cache_entry,
@@ -23,26 +24,28 @@ from blastradius.file_hashing import (
 )
 from blastradius.fingerprints import digest_pairs as _digest_pairs
 from blastradius.graph import BlastGraph, build_graph
-from blastradius.graph_snapshot import serialize_prebuilt_graph
-from blastradius.head_snapshot_cache import preserve_head_resolved_snapshot
-from blastradius.incremental_resolver import resolve_incremental
-from blastradius.indexer import FileFacts, index_repo
-from blastradius.resolver import resolve_references
-from blastradius.snapshot_sync import stale_error_message as _stale_error_message, sync_file_facts
+from blastradius.head_snapshot_cache import (
+    load_disk_index_and_hash as _load_disk_index_and_hash,
+    preserve_head_resolved_snapshot,
+)
+from blastradius.indexer import FileFacts
+from blastradius.snapshot_sync import (
+    stale_error_message as _stale_error_message,
+    sync_file_facts,
+    try_build_from_prebuilt_or_inc as _try_prebuilt_or_inc,
+)
 from blastradius.sqlite_cache import (
     LazyFileFactsMap,
     compute_facts_flags,
-    load_sqlite_index,
+    load_sqlite_index_status,
     save_sqlite_delta,
 )
+from blastradius.sqlite_errors import sqlite_stat_sig as _sqlite_stat_sig
 
 __all__ = [
-    "_collect_config_hashes",
-    "_collect_current_file_states",
-    "_collect_current_hashes",
-    "_hash_indexable_file",
-    "cached_graph_state",
-    "ensure_graph_state",
+    "_collect_config_hashes", "_collect_current_file_states", "_collect_current_hashes",
+    "_hash_indexable_file", "cached_graph_state", "ensure_graph_state",
+    "invalidate_cached_graph_state",
 ]
 
 _GRAPH_CACHE_MAX_REPOS = 4
@@ -51,8 +54,20 @@ _graph_cache: dict[
     str, tuple[BlastGraph, Mapping[str, FileFacts], dict[str, str], dict[str, str]]
 ] = {}
 _stat_cache: dict[str, tuple[int, dict[str, tuple[int, int, str]]]] = {}
+_db_sig_cache: dict[str, tuple[int, int] | None] = {}
 _stale_files_cache: dict[str, list[dict[str, str]]] = {}
 _disk_entries_cache: dict[str, dict[str, Any]] = {}
+
+
+_ALL_CACHES = (_graph_cache, _stat_cache, _db_sig_cache, _stale_files_cache, _disk_entries_cache)
+
+
+def invalidate_cached_graph_state(repo_root: Path) -> None:
+    """Drop in-memory cached state for ``repo_root`` so next load reads fresh SQLite."""
+    root_key = str(repo_root.resolve())
+    with _CACHE_LOCK:
+        for d in _ALL_CACHES:
+            d.pop(root_key, None)
 
 
 def _remember_repo_state(
@@ -65,10 +80,8 @@ def _remember_repo_state(
         _graph_cache[root_key] = state
         while len(_graph_cache) > _GRAPH_CACHE_MAX_REPOS:
             oldest = next(iter(_graph_cache))
-            _graph_cache.pop(oldest, None)
-            _stat_cache.pop(oldest, None)
-            _stale_files_cache.pop(oldest, None)
-            _disk_entries_cache.pop(oldest, None)
+            for d in _ALL_CACHES:
+                d.pop(oldest, None)
 
 
 def cached_graph_state(
@@ -77,6 +90,27 @@ def cached_graph_state(
     """Return the in-memory snapshot for repo_root, if this process has one."""
     with _CACHE_LOCK:
         return _graph_cache.get(str(repo_root.resolve()))
+
+
+_LAZY_EXPORTS: dict[str, str] = {
+    "resolve_references": "blastradius.resolver",
+    "resolve_incremental": "blastradius.incremental_resolver",
+    "index_repo": "blastradius.indexer",
+    "serialize_prebuilt_graph": "blastradius.graph_snapshot",
+}
+
+
+def _resolve_fn() -> Callable[..., Any]:
+    existing = globals().get("resolve_references")
+    if existing is not None:
+        return cast(Callable[..., Any], existing)
+    return cast(Callable[..., Any], __getattr__("resolve_references"))
+
+
+def __getattr__(name: str) -> Any:
+    if (mod_name := _LAZY_EXPORTS.get(name)) is not None:
+        return getattr(importlib.import_module(mod_name), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _collect_warnings(file_facts: Mapping[str, FileFacts]) -> list[str]:
@@ -99,8 +133,10 @@ def ensure_graph_state(
     """Return (BlastGraph, warnings, stale_files) preserving LKG facts on syntax errors."""
     repo_root = repo_root.resolve()
     if not persist_cache:
+        from blastradius.indexer import index_repo
+
         fresh_facts = index_repo(repo_root)
-        graph = build_graph(resolve_references(fresh_facts, repo_root), fresh_facts, repo_root)
+        graph = build_graph(_resolve_fn()(fresh_facts, repo_root), fresh_facts, repo_root)
         return graph, _collect_warnings(fresh_facts) + list(graph.warnings), [
             {"file": rel, "error": _stale_error_message(f, rel)}
             for rel, f in sorted(fresh_facts.items()) if f.parse_status == "parse_error_stale"
@@ -108,8 +144,6 @@ def ensure_graph_state(
     contained_cache_path(repo_root)
     root_key = str(repo_root)
     now_ns = time.time_ns()
-    current_config_hashes = _collect_config_hashes(repo_root)
-    config_digest = _digest_pairs(current_config_hashes.items())
     raw_sources: dict[str, bytes] = {}
     prior_resolution = None
     prior_ownership = None
@@ -118,46 +152,78 @@ def ensure_graph_state(
     use_sqlite = writer is save_cache
 
     db_path: Path | None = None
-    disk_warnings: dict[str, list[str]] = {}
-    disk_contracts: set[str] = set()
     disk_stale: dict[str, str] = {}
     disk_flags: dict[str, int] = {}
     disk_entries: dict[str, Any] = {}
 
-    if root_key in _graph_cache:
+    sqlite_locked = False
+    mem_usable = root_key in _graph_cache
+    if mem_usable and use_sqlite:
+        cached_db = contained_cache_path(repo_root, "cache.sqlite")
+        cached_facts = _graph_cache[root_key][1]
+        if _sqlite_stat_sig(cached_db) != _db_sig_cache.get(root_key) or (
+            isinstance(cached_facts, LazyFileFactsMap) and cached_facts._gen_stale
+        ):
+            invalidate_cached_graph_state(repo_root)
+            mem_usable = False
+
+    if mem_usable:
         with _CACHE_LOCK:
             mem_graph, mem_facts, mem_hashes, mem_config_hashes = _graph_cache[root_key]
             prior_resolution = mem_graph.resolution
             prior_ownership = mem_graph._ownership_index
-            prior_config_matches = mem_config_hashes == current_config_hashes
             disk_entries = _disk_entries_cache.get(root_key, {})
+        prelisted_cfg: list[Path] = []
         current_hashes, path_map, cur_stats = _collect_current_file_states(
-            repo_root, bytes_out=raw_sources, known_hashes=mem_hashes
+            repo_root, bytes_out=raw_sources, known_hashes=mem_hashes,
+            config_paths_out=prelisted_cfg,
         )
+        current_config_hashes = _collect_config_hashes(
+            repo_root, prelisted_configs=prelisted_cfg or None
+        )
+        config_digest = _digest_pairs(current_config_hashes.items())
+        prior_config_matches = mem_config_hashes == current_config_hashes
         changed, deleted = get_stale_files(mem_hashes, current_hashes)
         if not changed and not deleted and prior_config_matches:
-            preserve_head_resolved_snapshot(repo_root, mem_hashes, config_digest)
+            preserve_head_resolved_snapshot(
+                repo_root, mem_hashes, config_digest, config_hashes=current_config_hashes
+            )
             with _CACHE_LOCK:
                 _stat_cache[root_key] = (now_ns, cur_stats)
+                _db_sig_cache[root_key] = _sqlite_stat_sig(
+                    contained_cache_path(repo_root, "cache.sqlite")
+                )
                 stale = list(_stale_files_cache.get(root_key, []))
             return mem_graph, _collect_warnings(mem_facts) + list(mem_graph.warnings), stale
         if not changed and not deleted:
-            mat_facts = (
-                mem_facts.materialize_all()
-                if isinstance(mem_facts, LazyFileFactsMap)
-                else dict(mem_facts)
+            mem_fd = _digest_pairs(mem_hashes.items())
+            head_loaded = load_resolved_snapshot(
+                repo_root, mem_fd, config_digest,
+                baseline=True, return_prebuilt=True, skip_edges=True,
             )
-            resolution = resolve_references(mat_facts, repo_root)
-            graph = build_graph(resolution, mat_facts, repo_root=repo_root)
-            save_resolved_snapshot(
-                repo_root, _digest_pairs(mem_hashes.items()), config_digest,
-                resolution, graph._ownership_index, prebuilt_graph=serialize_prebuilt_graph(graph),
-            )
+            if isinstance(head_loaded, tuple) and len(head_loaded) == 3:
+                res, own, pb = head_loaded
+                graph = build_graph(
+                    res, mem_facts, repo_root=repo_root, ownership_index=own, prebuilt_graph=pb
+                )
+            else:
+                mat_facts = (
+                    mem_facts.materialize_all()
+                    if isinstance(mem_facts, LazyFileFactsMap) else dict(mem_facts)
+                )
+                resolution = _resolve_fn()(mat_facts, repo_root)
+                graph = build_graph(resolution, mat_facts, repo_root=repo_root)
+                save_resolved_snapshot(
+                    repo_root, mem_fd, config_digest, resolution, graph._ownership_index,
+                    prebuilt_graph=__getattr__("serialize_prebuilt_graph")(graph),
+                )
             _remember_repo_state(
                 root_key, (graph, mem_facts, dict(mem_hashes), current_config_hashes)
             )
             with _CACHE_LOCK:
                 _stat_cache[root_key] = (now_ns, cur_stats)
+                db_p = contained_cache_path(repo_root, "cache.sqlite")
+                _db_sig_cache[root_key] = _sqlite_stat_sig(db_p)
                 stale = list(_stale_files_cache.get(root_key, []))
             return graph, _collect_warnings(mem_facts) + list(graph.warnings), stale
         base_facts: Mapping[str, FileFacts] = mem_facts
@@ -168,18 +234,15 @@ def ensure_graph_state(
         else:
             disk_flags = {p: compute_facts_flags(p, f) for p, f in mem_facts.items()}
     else:
-        sq_idx = load_sqlite_index(repo_root) if use_sqlite else None
-        if sq_idx is not None:
-            prior_hashes, disk_warnings, disk_contracts, disk_stale, disk_flags, db_path = sq_idx
-            base_facts = LazyFileFactsMap(
-                prior_hashes, disk_warnings, db_path,
-                contract_files=disk_contracts, file_flags=disk_flags, repo_root=repo_root,
-            )
-        else:
-            prior_hashes = {}
-            base_facts = {}
-        current_hashes, path_map, cur_stats = _collect_current_file_states(
-            repo_root, bytes_out=raw_sources, known_hashes=prior_hashes
+        (
+            sqlite_locked, prior_hashes, disk_stale, disk_flags, db_path,
+            base_facts, current_hashes, path_map, cur_stats,
+            current_config_hashes, config_digest,
+        ) = _load_disk_index_and_hash(
+            repo_root, use_sqlite=use_sqlite, raw_sources=raw_sources,
+            collect_states_fn=_collect_current_file_states,
+            collect_cfg_fn=_collect_config_hashes,
+            load_idx_fn=load_sqlite_index_status, digest_fn=_digest_pairs,
         )
         changed, deleted = get_stale_files(prior_hashes, current_hashes)
 
@@ -191,11 +254,15 @@ def ensure_graph_state(
     if isinstance(base_facts, LazyFileFactsMap):
         base_facts.close()
 
-    cache_write_ok = True
-    if changed or deleted:
+    facts_digest = _digest_pairs(synced.effective_hashes.items())
+    cache_write_ok = not sqlite_locked
+    if sqlite_locked:
+        synced.lkg_warnings.append("cache database is locked; running with in-memory index")
+    elif changed or deleted:
         if use_sqlite:
             cache_write_ok = save_sqlite_delta(
-                repo_root, changed_facts=synced.changed_to_save, deleted_paths=deleted
+                repo_root, changed_facts=synced.changed_to_save, deleted_paths=deleted,
+                reset_all=(not prior_hashes), facts_digest=facts_digest,
             )
             db_path = contained_cache_path(repo_root, "cache.sqlite")
         else:
@@ -209,94 +276,71 @@ def ensure_graph_state(
             preloaded=synced.preloaded_facts, contract_files=synced.unchanged_contracts,
             file_flags=synced.unchanged_flags, repo_root=repo_root,
         )
-        if use_sqlite and db_path is not None and db_path.is_file()
+        if use_sqlite and not sqlite_locked and db_path is not None and db_path.is_file()
         else synced.preloaded_facts
     )
 
-    facts_digest = _digest_pairs(synced.effective_hashes.items())
-    loaded = load_resolved_snapshot(repo_root, facts_digest, config_digest, return_prebuilt=True)
-    if loaded is not None:
-        resolution, ownership, prebuilt = loaded
-        graph = build_graph(
-            resolution, file_facts, repo_root, ownership_index=ownership, prebuilt_graph=prebuilt
+    cached_entry = _graph_cache.get(root_key)
+    built_graph, forced_corrupt = (
+        (None, False) if sqlite_locked or not use_sqlite else _try_prebuilt_or_inc(
+            repo_root=repo_root, file_facts=file_facts, prior_hashes=prior_hashes,
+            effective_hashes=synced.effective_hashes, facts_digest=facts_digest,
+            config_digest=config_digest, changed=changed, deleted=deleted,
+            disk_flags=disk_flags, prior_resolution=prior_resolution,
+            prior_ownership=prior_ownership, prior_prebuilt=prior_prebuilt,
+            prior_config_matches=prior_config_matches, cache_write_ok=cache_write_ok,
+            build_graph_fn=build_graph, load_resolved_fn=load_resolved_snapshot,
+            save_resolved_fn=save_resolved_snapshot, digest_fn=_digest_pairs,
+            resolve_inc_fn=__getattr__("resolve_incremental"),
+            serialize_fn=__getattr__("serialize_prebuilt_graph"),
+            cached_graph=cached_entry[0] if cached_entry is not None else None,
+            save_delta_fn=save_sqlite_delta,
+            current_config_hashes=current_config_hashes,
         )
+    )
+    if built_graph is not None:
+        graph = built_graph
     else:
-        if (changed or deleted) and (prior_resolution is None or prior_prebuilt is None):
-            prior_loaded = load_resolved_snapshot(
-                repo_root, _digest_pairs(prior_hashes.items()), config_digest, return_prebuilt=True
-            )
-            if prior_loaded is not None:
-                prior_resolution, prior_ownership, prior_prebuilt = prior_loaded
-        if prior_prebuilt is None and root_key in _graph_cache:
-            prior_prebuilt = serialize_prebuilt_graph(_graph_cache[root_key][0])
-
-        inc = (
-            resolve_incremental(
-                repo_root, file_facts, prior_resolution, prior_ownership, prior_prebuilt,
-                changed, deleted, synced.effective_hashes, disk_flags,
-                prior_config_matches=prior_config_matches,
-            )
-            if prior_resolution is not None and prior_ownership is not None
-            else None
+        mat_facts = (
+            file_facts.materialize_all() if isinstance(file_facts, LazyFileFactsMap)
+            else dict(file_facts)
         )
-        if inc is not None:
-            resolution, ownership, updated_prebuilt = inc
-            graph = build_graph(
-                resolution, file_facts, repo_root,
-                ownership_index=ownership, prebuilt_graph=updated_prebuilt,
+        corrupt = forced_corrupt or (
+            isinstance(file_facts, LazyFileFactsMap) and file_facts._corrupt_detected
+        )
+        resolution = _resolve_fn()(mat_facts, repo_root, source_overrides=raw_sources or None)
+        raw_sources.clear()
+        graph = build_graph(resolution, mat_facts, repo_root)
+        if corrupt and use_sqlite and cache_write_ok and not sqlite_locked:
+            re_facts = {p: (synced.effective_hashes[p], mat_facts[p]) for p in mat_facts}
+            save_sqlite_delta(
+                repo_root, changed_facts=re_facts, reset_all=True, facts_digest=facts_digest
             )
-            if isinstance(file_facts, LazyFileFactsMap) and file_facts._corrupt_detected:
-                mat_facts = file_facts.materialize_all()
-                save_sqlite_delta(
-                    repo_root,
-                    changed_facts={
-                        p: (synced.effective_hashes[p], mat_facts[p]) for p in mat_facts
-                    },
-                    reset_all=True,
-                )
-            if cache_write_ok:
-                save_resolved_snapshot(
-                    repo_root, facts_digest, config_digest, resolution, graph._ownership_index,
-                    prebuilt_graph=updated_prebuilt or serialize_prebuilt_graph(graph),
-                )
+        if use_sqlite and cache_write_ok and not sqlite_locked and db_path and db_path.is_file():
+            all_w = {p: list(f.warnings) for p, f in mat_facts.items() if f.warnings}
+            file_facts = LazyFileFactsMap(
+                synced.effective_hashes, all_w, db_path, preloaded=None,
+                contract_files=synced.unchanged_contracts,
+                file_flags=synced.unchanged_flags, repo_root=repo_root,
+            )
         else:
-            mat_facts = (
-                file_facts.materialize_all()
-                if isinstance(file_facts, LazyFileFactsMap)
-                else dict(file_facts)
+            file_facts = mat_facts
+        if cache_write_ok and not sqlite_locked:
+            save_resolved_snapshot(
+                repo_root, facts_digest, config_digest, resolution, graph._ownership_index,
+                prebuilt_graph=__getattr__("serialize_prebuilt_graph")(graph),
             )
-            corrupt = isinstance(file_facts, LazyFileFactsMap) and file_facts._corrupt_detected
-            resolution = resolve_references(mat_facts, repo_root)
-            graph = build_graph(resolution, mat_facts, repo_root)
-            file_facts = (
-                LazyFileFactsMap(
-                    synced.unchanged_hashes, synced.unchanged_warnings, db_path,
-                    preloaded=mat_facts, contract_files=synced.unchanged_contracts,
-                    file_flags=synced.unchanged_flags, repo_root=repo_root,
-                )
-                if use_sqlite and db_path is not None and db_path.is_file()
-                else mat_facts
-            )
-            if corrupt and use_sqlite and cache_write_ok:
-                save_sqlite_delta(
-                    repo_root,
-                    changed_facts={
-                        p: (synced.effective_hashes[p], mat_facts[p]) for p in mat_facts
-                    },
-                    reset_all=True,
-                )
-            if cache_write_ok:
-                save_resolved_snapshot(
-                    repo_root, facts_digest, config_digest, resolution, graph._ownership_index,
-                    prebuilt_graph=serialize_prebuilt_graph(graph),
-                )
-    preserve_head_resolved_snapshot(repo_root, synced.effective_hashes, config_digest)
+    if cache_write_ok and not sqlite_locked:
+        preserve_head_resolved_snapshot(
+            repo_root, synced.effective_hashes, config_digest, config_hashes=current_config_hashes
+        )
     warnings = _collect_warnings(file_facts) + synced.lkg_warnings + list(graph.warnings)
     _remember_repo_state(
         root_key, (graph, file_facts, synced.effective_hashes, current_config_hashes)
     )
     with _CACHE_LOCK:
         _stat_cache[root_key] = (now_ns, cur_stats)
+        _db_sig_cache[root_key] = _sqlite_stat_sig(contained_cache_path(repo_root, "cache.sqlite"))
         _stale_files_cache[root_key] = list(synced.stale_files)
         _disk_entries_cache[root_key] = synced.new_cache_entries
     return graph, warnings, synced.stale_files

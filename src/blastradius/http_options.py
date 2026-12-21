@@ -1,9 +1,12 @@
 """Bounded property lookup for literal request options and one adapter binding."""
 
-from dataclasses import dataclass
-from typing import Literal
+from __future__ import annotations
 
-from tree_sitter import Node
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from tree_sitter import Node
 
 
 @dataclass(frozen=True)

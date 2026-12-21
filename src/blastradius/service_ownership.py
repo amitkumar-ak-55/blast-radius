@@ -115,23 +115,7 @@ def build_ownership_index(
             index.file_service[file] = file if parent_dir in multi_app_dirs else parent_dir
     index.service_roots = frozenset(index.file_service.values())
 
-    service_ports: dict[str, int] = {}
-    if repo_root is not None:
-        dockerfile_ports: dict[Path, int | None] = {}
-        for _file, sr in sorted(index.file_service.items()):
-            sr_dir = _pdir(sr) if sr.endswith(".py") else sr
-            cur_dir = repo_root if sr_dir in ("", ".") else (repo_root / sr_dir)
-            port: int | None = None
-            while True:
-                dockerfile = cur_dir / "Dockerfile"
-                if dockerfile not in dockerfile_ports:
-                    dockerfile_ports[dockerfile] = _dockerfile_launch_port(repo_root, dockerfile)
-                port = dockerfile_ports[dockerfile]
-                if port is not None or cur_dir == repo_root or cur_dir.parent == cur_dir:
-                    break
-                cur_dir = cur_dir.parent
-            if port is not None:
-                service_ports.setdefault(sr, port)
+    service_ports = compute_service_ports(index.file_service, repo_root)
 
     config_files = _find_app_configs(repo_root) if repo_root is not None else []
     cfg_dirs = _config_rel_dirs(config_files, repo_root) if repo_root is not None else []
@@ -183,6 +167,53 @@ def build_ownership_index(
         if len(hints) == 1:
             index.frontend_service_hint[root] = next(iter(hints))
     return index
+
+
+def compute_service_ports(
+    file_service: Mapping[str, str], repo_root: Path | None
+) -> dict[str, int]:
+    """Infer advertised backend service ports from nearby Dockerfiles."""
+    service_ports: dict[str, int] = {}
+    if repo_root is None:
+        return service_ports
+    repo_root = repo_root.resolve()
+    dockerfile_ports: dict[Path, int | None] = {}
+    for _file, sr in sorted(file_service.items()):
+        sr_dir = _pdir(sr) if sr.endswith(".py") else sr
+        cur_dir = repo_root if sr_dir in ("", ".") else (repo_root / sr_dir)
+        port: int | None = None
+        while True:
+            dockerfile = cur_dir / "Dockerfile"
+            if dockerfile not in dockerfile_ports:
+                dockerfile_ports[dockerfile] = _dockerfile_launch_port(repo_root, dockerfile)
+            port = dockerfile_ports[dockerfile]
+            if port is not None or cur_dir == repo_root or cur_dir.parent == cur_dir:
+                break
+            cur_dir = cur_dir.parent
+        if port is not None:
+            service_ports.setdefault(sr, port)
+    return service_ports
+
+
+def recorroborate_rewrites(
+    rewrites: Mapping[str, tuple[tuple[NextRewrite, str], ...]],
+    file_service: Mapping[str, str],
+    repo_root: Path | None,
+) -> tuple[dict[str, tuple[tuple[NextRewrite, str], ...]], dict[str, str]]:
+    """Re-compute rewrite service corroboration using ``file_service`` ports."""
+    service_ports = compute_service_ports(file_service, repo_root)
+    out_rewrites = {
+        root: tuple(
+            (rw, _rewrite_corroborated_service(rw, service_ports) or "") for rw, _ in pairs
+        )
+        for root, pairs in rewrites.items()
+    }
+    hints_by_root: dict[str, str] = {}
+    for root, rules in out_rewrites.items():
+        hints = {h for _, h in rules if h}
+        if len(hints) == 1:
+            hints_by_root[root] = next(iter(hints))
+    return out_rewrites, hints_by_root
 
 
 def _dockerfile_launch_port(repo_root: Path, dockerfile: Path) -> int | None:

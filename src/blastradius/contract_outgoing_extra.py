@@ -1,0 +1,311 @@
+"""Scoped Python call-target extraction and extended HTTP outgoing checks."""
+
+from __future__ import annotations
+
+import ast
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
+
+from blastradius.service_ownership import (
+    FrontendCall,
+    OwnershipIndex,
+    corroborated_service_for_request,
+    match_http_service_ownership,
+)
+
+if TYPE_CHECKING:
+    from blastradius.http_wrapper_trace import TracedHttpCall
+    from blastradius.indexer import ContractEndpoint, FileFacts
+
+
+def collect_client_endpoints(
+    facts_map: Mapping[str, FileFacts],
+    res: Any,
+    traced_calls: list[TracedHttpCall],
+) -> list[ContractEndpoint]:
+    """Collect effective client endpoints after wrapper overrides and dynamic suppression."""
+    client_override_keys = {
+        (ep.file, ep.line, ep.symbol) for ep in res.extra_client_endpoints
+    }
+    suppressed_exact: set[tuple[str, int]] = set(getattr(res, "suppressed_client_sites", ()))
+    resolved_paths_by_line: dict[tuple[str, int], set[str]] = {}
+    resolved_fetch_by_path: dict[tuple[str, int, str], str] = {}
+    resolved_fetch_by_line: dict[tuple[str, int], list[str]] = {}
+    for tc in traced_calls:
+        if tc.receiver == "fetch" and tc.status == "resolved":
+            norm_tc = tc.path.split("?", 1)[0].rstrip("/") or "/"
+            resolved_paths_by_line.setdefault((tc.file, tc.line), set()).add(norm_tc)
+            if tc.method:
+                resolved_fetch_by_path[(tc.file, tc.line, norm_tc)] = tc.method
+                resolved_fetch_by_line.setdefault((tc.file, tc.line), []).append(tc.method)
+        elif tc.receiver == "fetch" and tc.status == "indeterminate":
+            suppressed_exact.add((tc.file, tc.line))
+
+    raw_out: list[ContractEndpoint] = list(res.extra_client_endpoints)
+    if hasattr(facts_map, "files_with_contracts"):
+        c_keys = sorted(facts_map.files_with_contracts())
+        if hasattr(facts_map, "prefetch"):
+            facts_map.prefetch(c_keys)
+        facts_iter = [facts_map[p] for p in c_keys if p in facts_map]
+    else:
+        facts_iter = list(facts_map.values())
+    for facts in facts_iter:
+        for ep in facts.contract_endpoints:
+            if ep.role != "client":
+                continue
+            if ep.protocol != "http":
+                raw_out.append(ep)
+                continue
+            if (ep.file, ep.line, ep.symbol) in client_override_keys:
+                continue
+            norm_p = ep.path.split("?", 1)[0].rstrip("/") or "/"
+            if (ep.file, ep.line) in suppressed_exact and norm_p not in resolved_paths_by_line.get(
+                (ep.file, ep.line), ()
+            ):
+                continue
+            if ep.method.upper() == "ANY":
+                meth = resolved_fetch_by_path.get((ep.file, ep.line, norm_p))
+                if meth is None and len(resolved_fetch_by_line.get((ep.file, ep.line), ())) == 1:
+                    meth = resolved_fetch_by_line[(ep.file, ep.line)][0]
+                if meth is not None:
+                    raw_out.append(replace(ep, method=meth))
+                    continue
+            raw_out.append(ep)
+
+    # Collapse duplicate (file, line, symbol, path) where rewrite trace emits both ANY and GET.
+    specific_sites = {
+        (ep.file, ep.line, ep.symbol, ep.path.split("?", 1)[0].rstrip("/") or "/")
+        for ep in raw_out
+        if ep.protocol == "http" and ep.method.upper() != "ANY"
+    }
+    return [
+        ep
+        for ep in raw_out
+        if ep.protocol != "http"
+        or ep.method.upper() != "ANY"
+        or (ep.file, ep.line, ep.symbol, ep.path.split("?", 1)[0].rstrip("/") or "/")
+        not in specific_sites
+    ]
+
+
+def dotted_attr_chain(node: ast.expr) -> list[str] | None:
+    """Return ``['a', 'b', 'c']`` for ``a.b.c`` rooted at ``ast.Name``, else None."""
+    parts: list[str] = []
+    cur: ast.expr = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name) or not parts:
+        return None
+    parts.append(cur.id)
+    parts.reverse()
+    return parts
+
+
+def _match_targets(pattern: ast.AST) -> set[str]:
+    if isinstance(pattern, ast.MatchAs):
+        out = _match_targets(pattern.pattern) if pattern.pattern else set()
+        if pattern.name:
+            out.add(pattern.name)
+        return out
+    if isinstance(pattern, ast.MatchStar):
+        return {pattern.name} if pattern.name else set()
+    if isinstance(pattern, ast.MatchSequence):
+        out = set()
+        for p in pattern.patterns:
+            out.update(_match_targets(p))
+        return out
+    if isinstance(pattern, ast.MatchMapping):
+        out = {pattern.rest} if pattern.rest else set()
+        for p in pattern.patterns:
+            out.update(_match_targets(p))
+        return out
+    if isinstance(pattern, ast.MatchClass):
+        out = set()
+        for p in (*pattern.patterns, *pattern.kwd_patterns):
+            out.update(_match_targets(p))
+        return out
+    if isinstance(pattern, ast.MatchOr):
+        out = set()
+        for p in pattern.patterns:
+            out.update(_match_targets(p))
+        return out
+    return set()
+
+
+def iter_python_calls_with_scope(
+    node: ast.AST,
+    local_scope: frozenset[str],
+    enclosing: str,
+    out: list[tuple[ast.Call, str, frozenset[str]]],
+) -> None:
+    """Collect ``ast.Call`` nodes with enclosing scope label and shadowed local names."""
+    from blastradius.contract_checks import _target_names
+
+    if isinstance(node, ast.Call):
+        out.append((node, enclosing, local_scope))
+        iter_python_calls_with_scope(node.func, local_scope, enclosing, out)
+        for a in node.args:
+            iter_python_calls_with_scope(a, local_scope, enclosing, out)
+        for kw in node.keywords:
+            iter_python_calls_with_scope(kw.value, local_scope, enclosing, out)
+        return
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for dec in node.decorator_list:
+            iter_python_calls_with_scope(dec, local_scope, enclosing, out)
+        for d_expr in (*node.args.defaults, *node.args.kw_defaults):
+            if d_expr is not None:
+                iter_python_calls_with_scope(d_expr, local_scope, enclosing, out)
+        fn_scope = set(local_scope)
+        for p_arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+            fn_scope.add(p_arg.arg)
+        if node.args.vararg:
+            fn_scope.add(node.args.vararg.arg)
+        if node.args.kwarg:
+            fn_scope.add(node.args.kwarg.arg)
+        for stmt in node.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                fn_scope.add(stmt.name)
+            elif isinstance(stmt, ast.NamedExpr):
+                fn_scope.add(stmt.target.id)
+        frozen = frozenset(fn_scope)
+        next_enc = f"{enclosing}.{node.name}" if enclosing else node.name
+        for stmt in node.body:
+            iter_python_calls_with_scope(stmt, frozen, next_enc, out)
+        return
+    if isinstance(node, ast.ClassDef):
+        for dec in node.decorator_list:
+            iter_python_calls_with_scope(dec, local_scope, enclosing, out)
+        for base in node.bases:
+            iter_python_calls_with_scope(base, local_scope, enclosing, out)
+        for kw in node.keywords:
+            iter_python_calls_with_scope(kw.value, local_scope, enclosing, out)
+        next_enc = f"{enclosing}.{node.name}" if enclosing else node.name
+        for stmt in node.body:
+            iter_python_calls_with_scope(stmt, local_scope, next_enc, out)
+        return
+    if isinstance(node, ast.Lambda):
+        for d_expr in (*node.args.defaults, *node.args.kw_defaults):
+            if d_expr is not None:
+                iter_python_calls_with_scope(d_expr, local_scope, enclosing, out)
+        lam_scope = set(local_scope)
+        for p_arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+            lam_scope.add(p_arg.arg)
+        if node.args.vararg:
+            lam_scope.add(node.args.vararg.arg)
+        if node.args.kwarg:
+            lam_scope.add(node.args.kwarg.arg)
+        iter_python_calls_with_scope(node.body, frozenset(lam_scope), enclosing, out)
+        return
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        iter_python_calls_with_scope(node.iter, local_scope, enclosing, out)
+        for_scope = local_scope | _target_names(node.target)
+        for stmt in (*node.body, *node.orelse):
+            iter_python_calls_with_scope(stmt, for_scope, enclosing, out)
+        return
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        comp_scope = set(local_scope)
+        for gen in node.generators:
+            iter_python_calls_with_scope(gen.iter, frozenset(comp_scope), enclosing, out)
+            comp_scope.update(_target_names(gen.target))
+            for if_n in gen.ifs:
+                iter_python_calls_with_scope(if_n, frozenset(comp_scope), enclosing, out)
+        for ch in ast.iter_child_nodes(node):
+            if ch not in node.generators:
+                iter_python_calls_with_scope(ch, frozenset(comp_scope), enclosing, out)
+        return
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        w_scope = set(local_scope)
+        for item in node.items:
+            iter_python_calls_with_scope(item.context_expr, local_scope, enclosing, out)
+            if item.optional_vars is not None:
+                w_scope.update(_target_names(item.optional_vars))
+        for stmt in node.body:
+            iter_python_calls_with_scope(stmt, frozenset(w_scope), enclosing, out)
+        return
+    if isinstance(node, ast.ExceptHandler):
+        ex_scope = local_scope | ({node.name} if node.name else set())
+        for stmt in node.body:
+            iter_python_calls_with_scope(stmt, ex_scope, enclosing, out)
+        return
+    if isinstance(node, ast.Match):
+        iter_python_calls_with_scope(node.subject, local_scope, enclosing, out)
+        for case in node.cases:
+            c_scope = local_scope | _match_targets(case.pattern)
+            if case.guard is not None:
+                iter_python_calls_with_scope(case.guard, c_scope, enclosing, out)
+            for stmt in case.body:
+                iter_python_calls_with_scope(stmt, c_scope, enclosing, out)
+        return
+    for ch in ast.iter_child_nodes(node):
+        iter_python_calls_with_scope(ch, local_scope, enclosing, out)
+
+
+def module_unsafe_binding(tree: ast.Module, local_name: str) -> str | None:
+    """Check module-level / import ambiguity without blaming unrelated fn parameters."""
+    from blastradius.contract_removal_lattice import (
+        index_module_unsafe_bindings,
+        lookup_unsafe_binding,
+    )
+
+    return lookup_unsafe_binding(index_module_unsafe_bindings(tree), local_name)
+
+
+def match_call_target(
+    call_node: ast.Call,
+    local_scope: frozenset[str],
+    sym_matching: Mapping[str, str],
+    mod_aliases: Mapping[str, str],
+    producer_file: str,
+) -> tuple[str, str] | None:
+    """Return ``(unsafe_check_root, orig_symbol)`` if call targets ``producer_file``."""
+    if isinstance(call_node.func, ast.Name):
+        loc = call_node.func.id
+        if loc not in local_scope and loc in sym_matching:
+            return (loc, sym_matching[loc])
+        return None
+    if isinstance(call_node.func, ast.Attribute):
+        chain = dotted_attr_chain(call_node.func)
+        if chain is None or chain[0] in local_scope or len(chain) < 2:
+            return None
+        prefix = ".".join(chain[:-1])
+        if mod_aliases.get(prefix) == producer_file:
+            return (chain[0], chain[-1])
+    return None
+
+
+def detect_wrong_method_http_break(
+    ep: Any,
+    norm_path: str,
+    method: str,
+    *,
+    changed_files: set[str] | None,
+    baseline_client_endpoints: tuple[Any, ...] | None,
+    curr_by_path: Mapping[str, list[Any]],
+    ownership_index: OwnershipIndex,
+    param_seg_re: Any,
+) -> bool:
+    """Return True if an edited file calls a mounted static path with wrong HTTP method."""
+    if baseline_client_endpoints is None or ep.protocol != "http" or method == "ANY":
+        return False
+    if changed_files is None or ep.file not in changed_files:
+        return False
+    if not ep.path.startswith("/") or "*" in ep.path:
+        return False
+    path_cands = curr_by_path.get(norm_path, [])
+    if not path_cands:
+        return False
+    froot = ownership_index.frontend_root_of_file.get(ep.file)
+    evid = corroborated_service_for_request(froot, ep.path, ownership_index)
+    dec = match_http_service_ownership(
+        FrontendCall(ep.path, "ANY", froot, evid), tuple(path_cands), ownership_index
+    )
+    if dec.status != "owned":
+        return False
+    base_keys = {
+        (b.method.upper(), param_seg_re.sub("{}", b.path.split("?", 1)[0].rstrip("/") or "/"))
+        for b in baseline_client_endpoints
+        if b.file == ep.file and b.protocol == "http"
+    }
+    return (method, norm_path) not in base_keys

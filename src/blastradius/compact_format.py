@@ -187,23 +187,19 @@ def project_blast_radius_compact(
             "score": full_res.get("risk_score"),
         }
     for opt in (
-        "truncated",
         "omitted_direct_sites",
         "migration_advisory",
         "recovery_hint",
         "contracts",
     ):
         if full_res.get(opt):
-            if opt == "omitted_direct_sites":
-                out[opt] = int(full_res[opt])
-            elif opt == "truncated":
-                out[opt] = bool(full_res[opt])
-            else:
-                out[opt] = full_res[opt]
+            out[opt] = int(full_res[opt]) if opt == "omitted_direct_sites" else full_res[opt]
 
     for skey in _BLAST_SAFETY_KEYS:
         val = full_res.get(skey)
         if not val:
+            if skey in ("test_files", "blind_spots"):
+                out[skey] = []
             continue
         if skey == "test_files":
             out["test_files"] = [

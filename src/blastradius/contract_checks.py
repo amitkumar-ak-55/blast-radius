@@ -54,20 +54,25 @@ class ContractFinding:
 
 
 def summarize_contract_findings(
-    findings: list[ContractFinding], unknown_scope_count: int = 0
+    findings: list[ContractFinding],
+    unknown_scope_count: int = 0,
+    *,
+    assessed_scope_count: int = 0,
 ) -> dict[str, Any]:
     """Aggregate findings into a mixed-scope summary without collapsing unknowns."""
     sorted_f = sorted(findings, key=lambda f: (f.file, f.line, f.kind, f.status))
     has_break = any(f.status == "confirmed_break" for f in sorted_f)
     total_unknown = unknown_scope_count + sum(1 for f in sorted_f if f.status == "indeterminate")
-    checked = sum(1 for f in sorted_f if f.status != "indeterminate")
+    checked = sum(1 for f in sorted_f if f.status != "indeterminate") + max(
+        0, assessed_scope_count
+    )
     overall = "compatible" if checked else "not_applicable"
     if total_unknown:
         overall = "indeterminate"
     if has_break:
         overall = "confirmed_break"
     return {
-        "applicable": bool(checked or sorted_f),
+        "applicable": bool(checked or total_unknown),
         "checks_summary": {
             "contract_checks": {"compatible": "passed", "confirmed_break": "failed"}.get(
                 overall, overall
@@ -288,10 +293,26 @@ def check_python_signature_contracts(
     new_src: str,
     consumer_sources: dict[str, str],
     imported_module_aliases: dict[str, dict[str, tuple[str, str]]],
+    *,
+    old_consumer_sources: Mapping[str, str] | None = None,
+    old_imported_module_aliases: Mapping[str, dict[str, tuple[str, str]]] | None = None,
+    module_aliases: Mapping[str, dict[str, str]] | None = None,
+    old_module_aliases: Mapping[str, dict[str, str]] | None = None,
 ) -> list[ContractFinding]:
     """Compare pre/post Python standalone signatures against stable-binding calls."""
+    from collections import Counter
+
+    from blastradius.contract_outgoing_extra import (
+        iter_python_calls_with_scope,
+        match_call_target,
+        module_unsafe_binding,
+    )
+    from blastradius.contract_outgoing_flow import inspect_py_producer_surface
+
     old_sigs, old_inelig = _extract_py_sigs(old_src)
-    new_sigs, new_inelig = _extract_py_sigs(new_src)
+    new_sigs, new_inelig, new_non_sig, new_dyn = inspect_py_producer_surface(
+        new_src, producer_file
+    )
     findings: list[ContractFinding] = []
     for cfile, csrc in sorted(consumer_sources.items()):
         matching = {
@@ -299,23 +320,70 @@ def check_python_signature_contracts(
             for loc, (tgt, orig) in imported_module_aliases.get(cfile, {}).items()
             if tgt == producer_file
         }
-        if not matching:
+        mod_map = (module_aliases or {}).get(cfile, {})
+        has_mod = producer_file in mod_map.values()
+        if not matching and not has_mod:
             continue
         try:
             tree = ast.parse(csrc)
         except SyntaxError:
             continue
-        unsafe = {loc: _has_unsafe_binding(tree, loc) for loc in matching}
-        calls: list[ast.Call] = []
-        _iter_scoped_calls(tree, frozenset(), calls)
-        for node in calls:
-            if not isinstance(node.func, ast.Name):
+        check_roots = set(matching) | {
+            p.split(".", 1)[0] for p, tgt in mod_map.items() if tgt == producer_file
+        }
+        unsafe = {loc: module_unsafe_binding(tree, loc) for loc in check_roots}
+        calls: list[tuple[ast.Call, str, frozenset[str]]] = []
+        iter_python_calls_with_scope(tree, frozenset(), "", calls)
+
+        old_broken: Counter[tuple[str, str, int, tuple[str, ...]]] = Counter()
+        old_csrc = (old_consumer_sources or {}).get(cfile)
+        if old_csrc is not None:
+            try:
+                old_tree = ast.parse(old_csrc)
+            except SyntaxError:
+                old_tree = None
+            if old_tree is not None:
+                o_matching = {
+                    loc: orig
+                    for loc, (tgt, orig) in (
+                        old_imported_module_aliases or imported_module_aliases
+                    )
+                    .get(cfile, {})
+                    .items()
+                    if tgt == producer_file
+                }
+                o_mod_map = (old_module_aliases or module_aliases or {}).get(cfile, {})
+                o_roots = set(o_matching) | {
+                    p.split(".", 1)[0] for p, tgt in o_mod_map.items() if tgt == producer_file
+                }
+                o_unsafe = {loc: module_unsafe_binding(old_tree, loc) for loc in o_roots}
+                o_calls: list[tuple[ast.Call, str, frozenset[str]]] = []
+                iter_python_calls_with_scope(old_tree, frozenset(), "", o_calls)
+                for onode, oscope, olocal in o_calls:
+                    ohit = match_call_target(onode, olocal, o_matching, o_mod_map, producer_file)
+                    if ohit is None:
+                        continue
+                    oloc, oorig = ohit
+                    has_ou = any(isinstance(a, ast.Starred) for a in onode.args) or any(
+                        k.arg is None for k in onode.keywords
+                    )
+                    if o_unsafe.get(oloc) is None and not has_ou and oorig in old_sigs:
+                        okws = tuple(k.arg for k in onode.keywords if k.arg is not None)
+                        ok_old, _ = _binds_cleanly(old_sigs[oorig], len(onode.args), okws)
+                        if not ok_old:
+                            old_broken[(oscope, oorig, len(onode.args), okws)] += 1
+
+        for node, scope, local_sc in calls:
+            hit = match_call_target(node, local_sc, matching, mod_map, producer_file)
+            if hit is None:
                 continue
-            if (loc := node.func.id) not in matching:
-                continue
-            orig, ln = matching[loc], getattr(node, "lineno", 0)
+            loc, orig = hit
+            ln = getattr(node, "lineno", 0)
             ev = {"function": orig, "producer_file": producer_file}
-            if unsafe[loc] is not None:
+            has_unp = any(isinstance(a, ast.Starred) for a in node.args) or any(
+                k.arg is None for k in node.keywords
+            )
+            if unsafe.get(loc) is not None:
                 rsn = unsafe[loc] or "unsafe_binding"
                 findings.append(
                     ContractFinding("python_signature", "indeterminate", cfile, ln, rsn, ev)
@@ -326,7 +394,33 @@ def check_python_signature_contracts(
                     ContractFinding("python_signature", "indeterminate", cfile, ln, rsn, ev)
                 )
             elif orig not in old_sigs:
-                continue
+                if orig not in new_sigs:
+                    if new_src and not new_dyn and orig not in new_non_sig:
+                        findings.append(
+                            ContractFinding(
+                                "python_signature",
+                                "confirmed_break",
+                                cfile,
+                                ln,
+                                f"missing symbol {orig!r} in {producer_file}",
+                                ev,
+                            )
+                        )
+                    continue
+                if has_unp:
+                    findings.append(
+                        ContractFinding(
+                            "python_signature", "indeterminate", cfile, ln, "call_unpacking", ev
+                        )
+                    )
+                else:
+                    kws = tuple(k.arg for k in node.keywords if k.arg is not None)
+                    new_ok, new_err = _binds_cleanly(new_sigs[orig], len(node.args), kws)
+                    st_new: ContractStatus = "compatible" if new_ok else "confirmed_break"
+                    rsn_new = "signature_compatible" if new_ok else new_err
+                    findings.append(
+                        ContractFinding("python_signature", st_new, cfile, ln, rsn_new, ev)
+                    )
             elif orig not in new_sigs:
                 if orig in new_inelig:
                     findings.append(
@@ -334,9 +428,7 @@ def check_python_signature_contracts(
                             "python_signature", "indeterminate", cfile, ln, new_inelig[orig], ev
                         )
                     )
-                elif any(isinstance(a, ast.Starred) for a in node.args) or any(
-                    k.arg is None for k in node.keywords
-                ):
+                elif has_unp:
                     findings.append(
                         ContractFinding(
                             "python_signature", "indeterminate", cfile, ln, "call_unpacking", ev
@@ -353,9 +445,7 @@ def check_python_signature_contracts(
                             ev,
                         )
                     )
-            elif any(isinstance(a, ast.Starred) for a in node.args) or any(
-                k.arg is None for k in node.keywords
-            ):
+            elif has_unp:
                 findings.append(
                     ContractFinding(
                         "python_signature", "indeterminate", cfile, ln, "call_unpacking", ev
@@ -363,19 +453,23 @@ def check_python_signature_contracts(
                 )
             else:
                 kws = tuple(k.arg for k in node.keywords if k.arg is not None)
-                old_ok, _ = _binds_cleanly(old_sigs[orig], len(node.args), kws)
                 new_ok, new_err = _binds_cleanly(new_sigs[orig], len(node.args), kws)
-                st: ContractStatus = (
-                    "confirmed_break"
-                    if (old_ok and not new_ok)
-                    else ("compatible" if new_ok else "indeterminate")
-                )
-                if st == "confirmed_break":
-                    rsn = new_err
-                elif st == "compatible":
+                if new_ok:
+                    st: ContractStatus = "compatible"
                     rsn = "signature_compatible"
+                elif old_csrc is not None:
+                    fp = (scope, orig, len(node.args), kws)
+                    if old_broken[fp] > 0:
+                        old_broken[fp] -= 1
+                        st, rsn = "indeterminate", "pre_existing_mismatch"
+                    else:
+                        st, rsn = "confirmed_break", new_err
                 else:
-                    rsn = "pre_existing_mismatch"
+                    old_ok, _ = _binds_cleanly(old_sigs[orig], len(node.args), kws)
+                    if old_ok:
+                        st, rsn = "confirmed_break", new_err
+                    else:
+                        st, rsn = "indeterminate", "pre_existing_mismatch"
                 findings.append(ContractFinding("python_signature", st, cfile, ln, rsn, ev))
     return findings
 
@@ -392,11 +486,16 @@ def check_http_contract_diffs(
     traced_calls: list[TracedHttpCall] | None = None,
     baseline_ownership_index: OwnershipIndex | None = None,
     rewrite_evidence: Mapping[tuple[str, int, str, str], Mapping[str, Any]] | None = None,
+    *,
+    baseline_client_endpoints: tuple[ContractEndpoint, ...] | None = None,
+    changed_files: set[str] | None = None,
 ) -> list[ContractFinding]:
     """Compare pre/post HTTP server routes against all current client calls."""
+    from blastradius.contract_outgoing import compute_disappeared_owned_by_symbol
+    from blastradius.contract_outgoing_extra import detect_wrong_method_http_break
+
     base_own = baseline_ownership_index or ownership_index
     findings: list[ContractFinding] = []
-    seen_calls: set[tuple[str, int, str, str]] = set()
     if baseline_server_endpoints is None:
         if current_client_endpoints:
             ep0 = current_client_endpoints[0]
@@ -417,24 +516,45 @@ def check_http_contract_diffs(
                 )
         return findings
 
-    base_by_key: dict[tuple[str, str], list[ContractEndpoint]] = {}
-    base_by_path: dict[str, list[ContractEndpoint]] = {}
-    for ep in baseline_server_endpoints:
-        np = _norm_http(ep.path)
-        base_by_key.setdefault((ep.method.upper(), np), []).append(ep)
-        base_by_path.setdefault(np, []).append(ep)
     curr_by_key: dict[tuple[str, str], list[ContractEndpoint]] = {}
     curr_by_path: dict[str, list[ContractEndpoint]] = {}
     for ep in current_server_endpoints:
         np = _norm_http(ep.path)
         curr_by_key.setdefault((ep.method.upper(), np), []).append(ep)
         curr_by_path.setdefault(np, []).append(ep)
+    if baseline_server_endpoints is current_server_endpoints:
+        base_by_key = curr_by_key
+        base_by_path = curr_by_path
+    else:
+        base_by_key = {}
+        base_by_path = {}
+        for ep in baseline_server_endpoints:
+            np = _norm_http(ep.path)
+            base_by_key.setdefault((ep.method.upper(), np), []).append(ep)
+            base_by_path.setdefault(np, []).append(ep)
+    same_http_baseline = (
+        base_own is ownership_index
+        and (
+            baseline_server_endpoints is current_server_endpoints
+            or (base_by_key == curr_by_key and base_by_path == curr_by_path)
+        )
+    )
+    disappeared_owned, base_counts_by_fs, curr_counts_by_fs = compute_disappeared_owned_by_symbol(
+        baseline_client_endpoints,
+        current_client_endpoints,
+        base_by_key,
+        base_by_path,
+        base_own,
+        changed_files,
+        _PARAM_SEG_RE,
+    )
 
-    for ep in sorted(current_client_endpoints, key=lambda e: (e.file, e.line, e.method, e.path)):
+    suppressed_rewrite_originals: set[tuple[str, int, str, str]] = set()
+    deferred_unowned: list[tuple[ContractEndpoint, tuple[str, int, str, str], dict[str, Any]]] = []
+    for ep in sorted(
+        current_client_endpoints, key=lambda e: (e.file, e.line, e.symbol, e.method, e.path)
+    ):
         key = (ep.file, ep.line, ep.method.upper(), _norm_http(ep.path))
-        if key in seen_calls:
-            continue
-        seen_calls.add(key)
         froot = ownership_index.frontend_root_of_file.get(ep.file)
         evid = corroborated_service_for_request(froot, ep.path, ownership_index)
         fcall = FrontendCall(ep.path, key[2], froot, evid)
@@ -444,20 +564,25 @@ def check_http_contract_diffs(
             else curr_by_key.get((key[2], key[3]), [])
         )
         curr_dec = match_http_service_ownership(fcall, tuple(ccands), ownership_index)
-        bcands = (
-            base_by_path.get(key[3], [])
-            if key[2] == "ANY"
-            else base_by_key.get((key[2], key[3]), [])
-        )
-        base_froot = base_own.frontend_root_of_file.get(ep.file)
-        base_evid = corroborated_service_for_request(base_froot, ep.path, base_own)
-        base_fcall = FrontendCall(ep.path, key[2], base_froot, base_evid)
-        base_dec = match_http_service_ownership(base_fcall, tuple(bcands), base_own)
+        if same_http_baseline:
+            base_dec = curr_dec
+        else:
+            bcands = (
+                base_by_path.get(key[3], [])
+                if key[2] == "ANY"
+                else base_by_key.get((key[2], key[3]), [])
+            )
+            base_froot = base_own.frontend_root_of_file.get(ep.file)
+            base_evid = corroborated_service_for_request(base_froot, ep.path, base_own)
+            base_fcall = FrontendCall(ep.path, key[2], base_froot, base_evid)
+            base_dec = match_http_service_ownership(base_fcall, tuple(bcands), base_own)
         ev: dict[str, Any] = {"method": key[2], "path": ep.path}
         rw_ev = (rewrite_evidence or {}).get((ep.file, ep.line, key[2], ep.path))
         if rw_ev is not None:
             ev["rewrite"] = dict(rw_ev)
         if curr_dec.status == "owned":
+            if rw_ev is not None and isinstance(orig_p := rw_ev.get("original_path"), str):
+                suppressed_rewrite_originals.add((ep.file, ep.line, key[2], orig_p))
             if base_dec.status == "ambiguous" and evid is None:
                 findings.append(
                     ContractFinding(
@@ -472,6 +597,8 @@ def check_http_contract_diffs(
                     )
                 )
         elif curr_dec.status == "ambiguous":
+            if rw_ev is not None and isinstance(orig_p := rw_ev.get("original_path"), str):
+                suppressed_rewrite_originals.add((ep.file, ep.line, key[2], orig_p))
             findings.append(
                 ContractFinding(
                     "http_contract", "indeterminate", ep.file, ep.line,
@@ -494,6 +621,56 @@ def check_http_contract_diffs(
                         "ambiguous_service_ownership", ev,
                     )
                 )
+            else:
+                deferred_unowned.append((ep, key, ev))
+    for ep, key, ev in deferred_unowned:
+        if (ep.file, ep.line, key[2], ep.path) in suppressed_rewrite_originals:
+            continue
+        fs = (ep.file, ep.symbol)
+        has_wrong_meth = detect_wrong_method_http_break(
+            ep,
+            key[3],
+            key[2],
+            changed_files=changed_files,
+            baseline_client_endpoints=baseline_client_endpoints,
+            curr_by_path=curr_by_path,
+            ownership_index=ownership_index,
+            param_seg_re=_PARAM_SEG_RE,
+        ) and (
+            (b_fs := base_counts_by_fs.get(fs)) is None
+            or (c_fs := curr_counts_by_fs.get(fs)) is None
+            or b_fs.get((key[2], key[3]), 0) < c_fs.get((key[2], key[3]), 0)
+        )
+        if has_wrong_meth:
+            if disappeared_owned.get(fs, 0) > 0:
+                disappeared_owned[fs] -= 1
+            findings.append(
+                ContractFinding(
+                    "http_contract",
+                    "confirmed_break",
+                    ep.file,
+                    ep.line,
+                    f"wrong HTTP method {key[2]} for mounted route {ep.path}",
+                    ev,
+                )
+            )
+        elif (
+            (changed_files is None or ep.file in changed_files)
+            and ep.path.startswith("/")
+            and "*" not in ep.path
+            and disappeared_owned.get(fs, 0) > 0
+        ):
+            disappeared_owned[fs] -= 1
+            findings.append(
+                ContractFinding(
+                    "http_contract",
+                    "confirmed_break",
+                    ep.file,
+                    ep.line,
+                    f"mutated HTTP call {key[2]} {ep.path} matches no backend route",
+                    ev,
+                )
+            )
     for tc in traced_calls or ():
         if tc.status == "indeterminate":
             findings.append(

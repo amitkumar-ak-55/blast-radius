@@ -452,7 +452,14 @@ def verify_edit_impact_result(
     with verification_baseline(repo_root, candidates, lines, spans) as (baseline_status, snap):
         if snap is not None:
             target = snap["target_file"]
-            check_targets = [(snap["target_file"], snap["modified_lines"])]
+            snap_lines = list(snap["modified_lines"])
+            if not snap_lines and snap.get("modified_line_ranges"):
+                snap_lines = [
+                    ln
+                    for lo, hi in snap["modified_line_ranges"]
+                    for ln in range(int(lo), int(hi) + 1)
+                ]
+            check_targets = [(snap["target_file"], snap_lines)]
         elif target is not None:
             hunk_lines = next((h.lines for h in diff_hunks if h.file == target), [])
             check_targets = [(target, lines or hunk_lines)]
@@ -466,9 +473,19 @@ def verify_edit_impact_result(
 
     target_file_set = {target} if target is not None else set()
     all_affected = snap["predicted_sites"] if snap else []
-    predicted_test_set = {t.file for t in snap["predicted_tests"]} if snap else set()
+    pred_truncated = bool(snap and snap.get("predictions_truncated"))
+    predicted_test_set = (
+        set(snap["predicted_test_files"])
+        if snap and "predicted_test_files" in snap
+        else ({t.file for t in snap["predicted_tests"]} if snap else set())
+    )
+    raw_pred_files = (
+        snap["predicted_files"]
+        if snap and "predicted_files" in snap
+        else [a.file for a in all_affected]
+    )
     predicted_affected_files = {
-        a.file for a in all_affected if not is_test_file(a.file)
+        f for f in raw_pred_files if not is_test_file(f)
     } - target_file_set
 
     change_type_mismatch_warnings: list[dict[str, Any]] = []
@@ -501,30 +518,42 @@ def verify_edit_impact_result(
     )
     warnings.extend(test_summary.warnings)
 
+    if pred_truncated:
+        warnings.append(
+            "prediction file list exceeded session budget; file recall/precision omitted"
+        )
     actual_changed_files = sorted(f for f in observed if not is_test_file(f))
     actual_changed_set = set(actual_changed_files) - target_file_set
     hit_files = sorted(predicted_affected_files & actual_changed_set)
-    missed_files = sorted(actual_changed_set - predicted_affected_files) if snap else []
+    missed_files = (
+        []
+        if (not snap or pred_truncated)
+        else sorted(actual_changed_set - predicted_affected_files)
+    )
     unmodified_predicted_files = sorted(predicted_affected_files - actual_changed_set)
 
     actual_failed_set = set(test_summary.failed_files)
     actual_passed_set = set(test_summary.passed_files)
 
     predicted_test_hits = sorted(predicted_test_set & actual_failed_set)
-    missed_test_files = sorted(actual_failed_set - predicted_test_set) if snap else []
+    missed_test_files = (
+        [] if (not snap or pred_truncated) else sorted(actual_failed_set - predicted_test_set)
+    )
     passed_predicted_tests = sorted(predicted_test_set & actual_passed_set)
 
     file_recall = (
-        round(len(hit_files) / len(actual_changed_set), 4) if snap and actual_changed_set else None
+        round(len(hit_files) / len(actual_changed_set), 4)
+        if snap and actual_changed_set and not pred_truncated
+        else None
     )
     file_precision = (
         round(len(hit_files) / len(predicted_affected_files), 4)
-        if predicted_affected_files
+        if predicted_affected_files and not pred_truncated
         else None
     )
     test_recall = (
         round(len(predicted_test_hits) / len(actual_failed_set), 4)
-        if snap and actual_failed_set
+        if snap and actual_failed_set and not pred_truncated
         else None
     )
 

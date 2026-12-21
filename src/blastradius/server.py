@@ -4,16 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import inspect
 import json
 import logging
 import os
 import sys
 from collections.abc import Callable
-from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Literal, TypeVar, cast
-from urllib.parse import unquote, urlparse
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 try:
     from mcp.server.mcpserver import Context, MCPServer
@@ -28,84 +25,43 @@ except ImportError:  # pragma: no cover — compatibility with mcp v1.x
         RootsCapability = None  # type: ignore[assignment,misc]
         ToolAnnotations = None  # type: ignore[assignment,misc]
 
-from blastradius import snapshot_service
-from blastradius.snapshot_service import _collect_config_hashes as _collect_config_hashes
-from blastradius.snapshot_service import _stale_files_cache as _stale_files_cache
-from blastradius.snapshot_service import _disk_entries_cache as _disk_entries_cache
-from blastradius.snapshot_service import _graph_cache as _graph_cache
-from blastradius.blast import (
-    DEFAULT_CAP,
-    DEFAULT_MAX_TOKENS,
-    _compute_blast_radius_full,
-    canonicalize_dict,
-    compute_blast_radius,
-    get_symbol_callers_result,
-    get_symbol_context_result,
-    get_type_definition_result,
-    normalize_rel_filepath,
-    normalize_scope,
-    parse_modified_lines,
-)
-from blastradius.cache import (
-    _SESSION_SITE_CAP,
-    build_cache_entry,
-    record_pre_edit_snapshot,
-    save_cache,
-)
-from blastradius.coverage_map import merge_runtime_coverage_tests
-from blastradius.git_cochange import get_cochange_suggestions
-from blastradius.graph import BlastGraph
-from blastradius.indexer import read_source_file
-from blastradius.response_budget import enforce_response_budget
-from blastradius.risk import (
-    assess_change_risk_result,
-    get_hidden_contracts_result,
-    score_prediction,
-    validate_risk_target,
-)
-from blastradius.trace_error import trace_error_result
-from blastradius.verify import get_calibration_status_result, verify_edit_impact_result
-from blastradius.architecture import get_architecture_view_result
-from blastradius.compact_format import (
-    project_blast_radius_compact,
-    project_symbol_context_compact,
-    project_verify_compact,
-)
+if TYPE_CHECKING:
+    from blastradius.graph import BlastGraph
 
-_anyio_to_thread: Any
-try:
-    from anyio import to_thread as _anyio_to_thread
-except ImportError:  # pragma: no cover — stdlib fallback below
-    _anyio_to_thread = None
+DEFAULT_CAP = 50
+DEFAULT_MAX_TOKENS = 3500
+
+
+def _canon(value: dict[str, Any]) -> dict[str, Any]:
+    from blastradius.blast import canonicalize_dict
+
+    return canonicalize_dict(value)
+
 
 logger = logging.getLogger("blastradius")
 _T = TypeVar("_T")
 VALID_PROFILES: tuple[str, ...] = ("full", "core")
 VALID_OUTPUT_PROFILES: tuple[str, ...] = ("full", "compact")
-_READ_ONLY_TOOL = (
-    ToolAnnotations.model_validate(
-        {
+_READ_ONLY_TOOL: Any = None
+_CALIBRATION_WRITE_TOOL: Any = None
+
+
+def _get_tool_annotations() -> tuple[Any, Any]:
+    global _READ_ONLY_TOOL, _CALIBRATION_WRITE_TOOL
+    if _READ_ONLY_TOOL is None and ToolAnnotations is not None:
+        _READ_ONLY_TOOL = ToolAnnotations.model_validate({
             "readOnlyHint": True,
             "destructiveHint": False,
             "idempotentHint": True,
             "openWorldHint": False,
-        }
-    )
-    if ToolAnnotations is not None
-    else None
-)
-_CALIBRATION_WRITE_TOOL = (
-    ToolAnnotations.model_validate(
-        {
+        })
+        _CALIBRATION_WRITE_TOOL = ToolAnnotations.model_validate({
             "readOnlyHint": False,
             "destructiveHint": False,
             "idempotentHint": False,
             "openWorldHint": False,
-        }
-    )
-    if ToolAnnotations is not None
-    else None
-)
+        })
+    return _READ_ONLY_TOOL, _CALIBRATION_WRITE_TOOL
 
 
 def _configure_logging() -> None:
@@ -120,6 +76,8 @@ def _configure_logging() -> None:
 
 def _file_uri_to_path(uri: str) -> Path | None:
     """Convert a file:// URI to a local Path across Windows and POSIX."""
+    from urllib.parse import unquote, urlparse
+
     parsed = urlparse(str(uri))
     if parsed.scheme != "file":
         return None
@@ -235,9 +193,12 @@ async def _extract_mcp_roots(ctx: Any | None) -> list[Path]:
 
 
 def ensure_graph_state(repo_root: Path) -> tuple[BlastGraph, list[str], list[dict[str, str]]]:
-    return snapshot_service.ensure_graph_state(
-        repo_root, writer=save_cache, pack=build_cache_entry
-    )
+    from blastradius import snapshot_service as _snap
+    from blastradius.cache import build_cache_entry as _default_pack, save_cache as _default_save
+
+    writer = globals().get("save_cache") or _default_save
+    pack = globals().get("build_cache_entry") or _default_pack
+    return _snap.ensure_graph_state(repo_root, writer=writer, pack=pack)
 
 
 def ensure_graph(repo_root: Path) -> tuple[BlastGraph, list[str]]:
@@ -254,6 +215,8 @@ def run_get_symbol_callers(
     mcp_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Synchronous implementation of ``get_symbol_callers``."""
+    from blastradius.blast import canonicalize_dict, get_symbol_callers_result, normalize_scope
+
     try:
         repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
         if not symbol_name or not symbol_name.strip():
@@ -294,6 +257,24 @@ def run_get_blast_radius(
     view: str = "summary",
 ) -> dict[str, Any]:
     """Synchronous implementation of consolidated ``get_blast_radius``."""
+    from blastradius import snapshot_service as _snap
+    from dataclasses import asdict
+    from blastradius.blast import (
+        _compute_blast_radius_full as _default_full_blast,
+        canonicalize_dict,
+        compute_blast_radius,
+        normalize_rel_filepath,
+        parse_modified_lines,
+    )
+    _compute_full = globals().get("_compute_blast_radius_full") or _default_full_blast
+    from blastradius.cache import _SESSION_SITE_CAP, record_pre_edit_snapshot
+    from blastradius.compact_format import project_blast_radius_compact
+    from blastradius.coverage_map import merge_runtime_coverage_tests
+    from blastradius.git_cochange import get_cochange_suggestions
+    from blastradius.indexer import read_source_file
+    from blastradius.response_budget import enforce_response_budget
+    from blastradius.risk import score_prediction, validate_risk_target
+
     compact_view = cast(Literal["summary", "evidence", "patch"], view)
     repo_root_resolved: Path | None = None
     prediction_objs: list[Any] | None = None
@@ -306,33 +287,44 @@ def run_get_blast_radius(
         repo_root_resolved = repo_root
         rel_filepath = normalize_rel_filepath(filepath, repo_root)
         parsed_lines = parse_modified_lines(modified_lines)
-        graph, warnings, stale_files = ensure_graph_state(repo_root)
-        validate_risk_target(rel_filepath, parsed_lines, graph)
-        cached = snapshot_service.cached_graph_state(repo_root)
-        mem_facts = cached[1] if cached is not None else {}
-        mem_hashes = cached[2] if cached is not None else {}
-        prediction = _compute_blast_radius_full(
-            rel_filepath, parsed_lines, graph, repo_root, change_type, mutation_kind
-        )
-        result = compute_blast_radius(
-            rel_filepath,
-            parsed_lines,
-            graph,
-            cap=cap,
-            repo_root=repo_root,
-            change_type=change_type,
-            mutation_kind=mutation_kind,
-            max_tokens=max_tokens,
-            file_facts=mem_facts,
-            full_result=prediction,
-        )
-        is_breaking_default = (change_type, mutation_kind) == ("signature", "breaking_change")
-        breaking = (
-            prediction
-            if is_breaking_default
-            else _compute_blast_radius_full(rel_filepath, parsed_lines, graph, repo_root)
-        )
-        risk_res = score_prediction(breaking, graph, cap, repo_root, calibrated)
+        for _attempt in range(2):
+            try:
+                graph, warnings, stale_files = ensure_graph_state(repo_root)
+                validate_risk_target(rel_filepath, parsed_lines, graph)
+                cached = _snap.cached_graph_state(repo_root)
+                mem_facts = cached[1] if cached is not None else {}
+                mem_hashes = cached[2] if cached is not None else {}
+                prediction = _compute_full(
+                    rel_filepath, parsed_lines, graph, repo_root, change_type, mutation_kind
+                )
+                result = compute_blast_radius(
+                    rel_filepath,
+                    parsed_lines,
+                    graph,
+                    cap=cap,
+                    repo_root=repo_root,
+                    change_type=change_type,
+                    mutation_kind=mutation_kind,
+                    max_tokens=max_tokens,
+                    file_facts=mem_facts,
+                    full_result=prediction,
+                )
+                is_breaking_default = (change_type, mutation_kind) == (
+                    "signature", "breaking_change"
+                )
+                breaking = (
+                    prediction
+                    if is_breaking_default
+                    else _compute_full(rel_filepath, parsed_lines, graph, repo_root)
+                )
+                risk_res = score_prediction(breaking, graph, cap, repo_root, calibrated)
+                break
+            except ValueError as exc:
+                from blastradius.sqlite_errors import CacheCorruptionError
+
+                if not isinstance(exc, CacheCorruptionError) or _attempt == 1:
+                    raise
+                _snap.invalidate_cached_graph_state(repo_root)
         static_affected_files = {
             str(entry.get("file", ""))
             for entry in result.get("affected", [])
@@ -360,7 +352,7 @@ def run_get_blast_radius(
             _, symbols, _, sites, static_tests = prediction
             prediction_objs = list(sites)
             tests = result["test_files"]
-            if len(tests) == cap and result["truncated"]:
+            if len(tests) == cap:
                 tests = [
                     asdict(t)
                     for t in merge_runtime_coverage_tests(
@@ -372,7 +364,6 @@ def run_get_blast_radius(
                         graph=graph,
                     )
                 ]
-            high_fan_in = graph.high_fan_in_files()
             target_hash = mem_hashes.get(rel_filepath)
             target_facts = mem_facts.get(rel_filepath)
             if target_hash is None or target_facts is None:
@@ -393,7 +384,11 @@ def run_get_blast_radius(
                 risk_factors=risk_res["factors"],
                 breaking_files=sorted({s.file for s in breaking[3]}),
                 edit_scope=result.get("edit_scope"),
-                high_fan_in_files=high_fan_in,
+                high_fan_in_files=None,
+                predicted_files=sorted({s.file for s in sites}),
+                predicted_test_files=sorted(
+                    {t["file"] for t in tests if isinstance(t, dict) and "file" in t}
+                ),
             ):
                 warnings.append("could not persist pre-edit baseline")
     except (ValueError, OSError, KeyError) as exc:
@@ -461,20 +456,33 @@ def run_get_symbol_context(
     output_profile: Literal["full", "compact"] = "full",
 ) -> dict[str, Any]:
     """Synchronous implementation of consolidated ``get_symbol_context``."""
+    from blastradius.blast import canonicalize_dict, get_symbol_context_result, normalize_scope
+    from blastradius.compact_format import project_symbol_context_compact
+
     try:
         repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
         if not symbol or not symbol.strip():
             raise ValueError("symbol must not be empty")
         norm_scope = normalize_scope(scope, repo_root)
-        graph, warnings = ensure_graph(repo_root)
-        result = get_symbol_context_result(
-            symbol,
-            graph,
-            scope=norm_scope,
-            include_body=include_body,
-            cap=cap,
-            repo_root=repo_root,
-        )
+        for _attempt in range(2):
+            try:
+                graph, warnings = ensure_graph(repo_root)
+                result = get_symbol_context_result(
+                    symbol,
+                    graph,
+                    scope=norm_scope,
+                    include_body=include_body,
+                    cap=cap,
+                    repo_root=repo_root,
+                )
+                break
+            except ValueError as exc:
+                from blastradius import snapshot_service as _snap
+                from blastradius.sqlite_errors import CacheCorruptionError
+
+                if not isinstance(exc, CacheCorruptionError) or _attempt == 1:
+                    raise
+                _snap.invalidate_cached_graph_state(repo_root)
     except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "ambiguous": False,
@@ -500,6 +508,8 @@ def run_get_type_definition(
     mcp_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Synchronous implementation of ``get_type_definition``."""
+    from blastradius.blast import canonicalize_dict, get_type_definition_result
+
     try:
         repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
         if not symbol or not symbol.strip():
@@ -525,6 +535,9 @@ def run_trace_error(
     mcp_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Synchronous implementation of ``trace_error``."""
+    from blastradius.blast import canonicalize_dict
+    from blastradius.trace_error import trace_error_result
+
     try:
         repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
         graph, graph_warnings = ensure_graph(repo_root)
@@ -556,6 +569,9 @@ def run_get_architecture_view(
     mcp_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Synchronous implementation of ``get_architecture_view``."""
+    from blastradius.architecture import get_architecture_view_result
+    from blastradius.blast import canonicalize_dict
+
     try:
         repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
         graph, warnings = ensure_graph(repo_root)
@@ -590,6 +606,9 @@ def run_assess_change_risk(
     calibrated: bool = False,
 ) -> dict[str, Any]:
     """Synchronous implementation of ``assess_change_risk``."""
+    from blastradius.blast import canonicalize_dict, normalize_rel_filepath, parse_modified_lines
+    from blastradius.risk import assess_change_risk_result
+
     try:
         repo_root = resolve_repo_root(
             repo_path, mcp_roots=mcp_roots, hint_filepath=filepath
@@ -642,24 +661,38 @@ def run_verify_edit_impact(
     output_profile: Literal["full", "compact"] = "full",
 ) -> dict[str, Any]:
     """Synchronous implementation of ``verify_edit_impact``."""
+    from blastradius.blast import canonicalize_dict
+    from blastradius.compact_format import project_verify_compact
+    from blastradius.verify import verify_edit_impact_result
+
     try:
         repo_root = resolve_repo_root(
             repo_path, mcp_roots=mcp_roots, hint_filepath=filepath
         )
-        graph, graph_warnings, stale_files = ensure_graph_state(repo_root)
-        result = verify_edit_impact_result(
-            graph=graph,
-            repo_root=repo_root,
-            filepath=filepath,
-            modified_lines=modified_lines,
-            diff_text=diff_text,
-            test_output=test_output,
-            failed_tests=failed_tests,
-            passed_tests=passed_tests,
-            record_calibration=record_calibration,
-            run_typecheck=run_typecheck,
-            cap=cap,
-        )
+        for _attempt in range(2):
+            try:
+                graph, graph_warnings, stale_files = ensure_graph_state(repo_root)
+                result = verify_edit_impact_result(
+                    graph=graph,
+                    repo_root=repo_root,
+                    filepath=filepath,
+                    modified_lines=modified_lines,
+                    diff_text=diff_text,
+                    test_output=test_output,
+                    failed_tests=failed_tests,
+                    passed_tests=passed_tests,
+                    record_calibration=record_calibration,
+                    run_typecheck=run_typecheck,
+                    cap=cap,
+                )
+                break
+            except ValueError as exc:
+                from blastradius import snapshot_service as _snap
+                from blastradius.sqlite_errors import CacheCorruptionError
+
+                if not isinstance(exc, CacheCorruptionError) or _attempt == 1:
+                    raise
+                _snap.invalidate_cached_graph_state(repo_root)
         result["stale_files"] = stale_files
     except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
@@ -707,6 +740,9 @@ def run_get_calibration_status(
     mcp_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Synchronous implementation of ``get_calibration_status``."""
+    from blastradius.blast import canonicalize_dict
+    from blastradius.verify import get_calibration_status_result
+
     try:
         repo_root = resolve_repo_root(repo_path, mcp_roots=mcp_roots)
         result = get_calibration_status_result(repo_root)
@@ -733,6 +769,9 @@ def run_get_hidden_contracts(
     mcp_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Synchronous implementation of ``get_hidden_contracts``."""
+    from blastradius.blast import canonicalize_dict
+    from blastradius.risk import get_hidden_contracts_result
+
     try:
         repo_root = resolve_repo_root(
             repo_path, mcp_roots=mcp_roots, hint_filepath=filepath
@@ -760,6 +799,8 @@ def run_get_hidden_contracts(
 
 def _supports_structured_output_kwarg(server_obj: MCPServer) -> bool:
     """Return True if installed mcp SDK's ``tool()`` supports ``structured_output``."""
+    import inspect
+
     try:
         return "structured_output" in inspect.signature(server_obj.tool).parameters
     except (ValueError, TypeError):
@@ -790,9 +831,12 @@ async def _offload(
     if not _has_running_loop():
         return fn(**kwargs)
     bound = functools.partial(fn, **kwargs)
-    if _anyio_to_thread is not None:
+    try:
+        from anyio import to_thread as _anyio_to_thread
+
         return cast(_T, await _anyio_to_thread.run_sync(bound))
-    return cast(_T, await asyncio.to_thread(bound))
+    except ImportError:
+        return cast(_T, await asyncio.to_thread(bound))
 
 
 def _resolve_profile_env() -> tuple[Literal["full", "core"], Literal["full", "compact"]]:
@@ -809,6 +853,7 @@ def create_mcp_server(
     view: Literal["summary", "evidence", "patch"] = "summary",
 ) -> MCPServer:
     """Construct an MCPServer with the requested tool profile and output serialization."""
+    _READ_ONLY_TOOL, _CALIBRATION_WRITE_TOOL = _get_tool_annotations()
     server_obj = MCPServer("BlastRadius")
     use_compact = output_profile == "compact"
     has_struct_flag = _supports_structured_output_kwarg(server_obj)
@@ -1066,10 +1111,6 @@ def create_mcp_server(
     return server_obj
 
 
-_INIT_PROFILE, _INIT_OUTPUT_PROFILE = _resolve_profile_env()
-mcp = create_mcp_server(profile=_INIT_PROFILE, output_profile=_INIT_OUTPUT_PROFILE)
-
-
 async def get_blast_radius(
     filepath: str,
     modified_lines: int | list[int] | str,
@@ -1177,6 +1218,34 @@ async def get_architecture_view(
     )
 
 
+def __getattr__(name: str) -> Any:
+    """Lazily expose snapshot caches, codecs, and default MCP instance without slowing startup."""
+    if name == "mcp":
+        prof, out_prof = _resolve_profile_env()
+        srv = create_mcp_server(profile=prof, output_profile=out_prof)
+        globals()["mcp"] = srv
+        return srv
+    if name in (
+        "snapshot_service",
+        "_graph_cache",
+        "_stale_files_cache",
+        "_disk_entries_cache",
+        "_collect_config_hashes",
+    ):
+        from blastradius import snapshot_service as _snap
+
+        return _snap if name == "snapshot_service" else getattr(_snap, name)
+    if name in ("save_cache", "build_cache_entry"):
+        from blastradius import cache as _cache
+
+        return getattr(_cache, name)
+    if name in ("_compute_blast_radius_full", "canonicalize_dict"):
+        from blastradius import blast as _blast
+
+        return getattr(_blast, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def main(
     profile: Literal["full", "core"] | None = None,
     output_profile: Literal["full", "compact"] | None = None,
@@ -1187,8 +1256,15 @@ def main(
     env_prof, env_out = _resolve_profile_env()
     eff_prof = profile or env_prof
     eff_out = output_profile or env_out
-    if view == "summary" and (eff_prof, eff_out) == (_INIT_PROFILE, _INIT_OUTPUT_PROFILE):
-        mcp.run()
+    existing = globals().get("mcp")
+    if (
+        existing is not None
+        and view == "summary"
+        and (eff_prof, eff_out) == _resolve_profile_env()
+    ):
+        existing.run()
+    elif profile is None and output_profile is None and view == "summary":
+        __getattr__("mcp").run()
     else:
         create_mcp_server(profile=eff_prof, output_profile=eff_out, view=view).run()
 

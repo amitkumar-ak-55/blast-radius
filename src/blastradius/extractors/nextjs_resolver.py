@@ -67,6 +67,8 @@ def resolve_nextjs_react(
     resolve_symbol: SymbolResolver,
     resolve_ts_file: TsFileResolver,
     repo_root: Path | None = None,
+    *,
+    source_overrides: dict[str, bytes] | None = None,
 ) -> NextJsResolution:
     """Resolve Next.js App Router links, JSX props, API wrappers, mocks, and boundaries."""
     from blastradius.resolver import ResolvedEdge
@@ -415,7 +417,10 @@ def resolve_nextjs_react(
     # 4b. Bounded adapter -> transport -> fetch HTTP wrapper tracing
     traced_calls = tuple(
         trace_http_wrapper_calls(
-            file_facts, resolve_ts_file, repo_root=repo_root_resolved
+            file_facts,
+            resolve_ts_file,
+            repo_root=repo_root_resolved,
+            source_overrides=source_overrides,
         )
     )
     for traced in traced_calls:

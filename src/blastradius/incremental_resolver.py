@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -12,11 +11,21 @@ from blastradius.extractors.fastapi_resolver import resolve_fastapi_pydantic
 from blastradius.extractors.nextjs_resolver import resolve_nextjs_react
 from blastradius.graph_snapshot_update import update_prebuilt_graph
 from blastradius.identity import DeclarationIndex
+from blastradius.incremental_helpers import (
+    collect_recompute_files,
+    filter_deleted_fastapi,
+    filter_deleted_nextjs,
+    update_reexport_importers as _update_reexport_importers,
+    update_unresolved_imports as _update_unresolved_imports,
+)
 from blastradius.incremental_scope import (
+    ALL_TS_EXTENSIONS,
     DISQUALIFYING_FLAGS,
+    OverlayFactsMap,
     changed_bare_names,
     expand_import_targets,
     is_special_file,
+    prune_stale_reexports,
     resolve_domain_flags,
     update_ownership,
     updated_candidate_targets,
@@ -24,7 +33,6 @@ from blastradius.incremental_scope import (
 from blastradius.indexer import FileFacts, module_path_for_file
 from blastradius.python_roots import build_contexts, context_for_file
 from blastradius.resolver import (
-    TS_EXTENSIONS,
     ResolutionResult,
     _build_import_map,
     _build_indexes,
@@ -40,9 +48,11 @@ from blastradius.service_ownership import OwnershipIndex
 from blastradius.sqlite_cache import (
     FLAG_CONTRACTS,
     FLAG_DB,
+    FLAG_ENV,
     FLAG_FASTAPI,
     FLAG_NEXTJS,
     FLAG_SYS_PATH,
+    FLAG_TS_HTTP,
     LazyFileFactsMap,
     compute_facts_flags,
 )
@@ -74,7 +84,7 @@ def resolve_incremental(
     ):
         return None
     all_py = all(f.endswith(".py") for f in changed_set)
-    all_ts = all(f.endswith((*TS_EXTENSIONS, ".d.ts")) for f in changed_set)
+    all_ts = all(f.endswith(ALL_TS_EXTENSIONS) for f in changed_set)
     if not (all_py or all_ts):
         return None
     for f in changed_set:
@@ -82,40 +92,72 @@ def resolve_incremental(
             return None
         if f not in deleted and (compute_facts_flags(f, file_facts[f]) & DISQUALIFYING_FLAGS):
             return None
+        if f in deleted or f not in old_flags:
+            parent_dir = f.rsplit("/", 1)[0] if "/" in f else ""
+            if parent_dir and f"{parent_dir}/__init__.py" in current_hashes:
+                return None
 
     bare_names = changed_bare_names(prior_res, changed_set, deleted, file_facts)
-    recompute_files = set(changed_set) - deleted
-    for e in prior_res.edges[: prior_res.core_edge_end]:
-        if e.source_file not in current_hashes:
-            continue
-        if e.target_file in changed_set:
-            recompute_files.add(e.source_file)
-        elif e.candidate_group and e.candidate_group.partition(":")[2] in bare_names:
-            recompute_files.add(e.source_file)
+    recompute_files = collect_recompute_files(
+        prior_res, changed, changed_set, deleted, bare_names, current_hashes, file_facts
+    )
+    if prior_res.structured_types and any(
+        e.source_file in recompute_files or e.target_file in (recompute_files | deleted)
+        for e in prior_res.edges[prior_res.db_edge_range[1] :]
+    ):
+        return None
 
     need_fastapi, need_nextjs, need_db = resolve_domain_flags(
-        changed_set, deleted, all_py, all_ts, prior_res, old_flags, file_facts
+        changed_set,
+        deleted,
+        all_py,
+        all_ts,
+        prior_res,
+        old_flags,
+        file_facts,
+        recompute_files=recompute_files,
     )
-    all_mod_index = {module_path_for_file(p): p for p in sorted(current_hashes)}
-    needed = expand_import_targets(recompute_files, file_facts, current_hashes, all_mod_index)
-    if isinstance(file_facts, LazyFileFactsMap):
+    has_src_pkg = "src/__init__.py" in current_hashes
+    all_mod_index: dict[str, str] = {}
+    for p in sorted(current_hashes):
+        mp = module_path_for_file(p)
+        all_mod_index[mp] = p
+        if not has_src_pkg and mp.startswith("src."):
+            all_mod_index.setdefault(mp[4:], p)
+    ts_configs = _load_ts_path_config(repo_root)
+    needed = expand_import_targets(
+        recompute_files, file_facts, current_hashes, all_mod_index, ts_configs
+    )
+    if has_src_pkg:
+        needed.add("src/__init__.py")
+    if isinstance(file_facts, (LazyFileFactsMap, OverlayFactsMap)):
         needed |= file_facts.files_with_flag(FLAG_SYS_PATH) & set(current_hashes)
         if need_fastapi:
-            fa_seeds = (
-                file_facts.files_with_flag(FLAG_CONTRACTS | FLAG_FASTAPI) & set(current_hashes)
+            fa_seeds = {
+                p for p in file_facts.files_with_flag(FLAG_CONTRACTS | FLAG_FASTAPI | FLAG_ENV)
+                if p in current_hashes and p.endswith(".py")
+            }
+            needed |= expand_import_targets(
+                fa_seeds, file_facts, current_hashes, all_mod_index, ts_configs
             )
-            needed |= expand_import_targets(fa_seeds, file_facts, current_hashes, all_mod_index)
         if need_db:
-            needed |= file_facts.files_with_flag(FLAG_DB) & set(current_hashes)
+            db_seeds = file_facts.files_with_flag(FLAG_DB) & set(current_hashes)
+            needed |= expand_import_targets(
+                db_seeds, file_facts, current_hashes, all_mod_index, ts_configs
+            )
         if need_nextjs:
             ts_seeds = {
-                p for p in file_facts.files_with_flag(FLAG_NEXTJS | FLAG_CONTRACTS)
-                if p in current_hashes and p.endswith((*TS_EXTENSIONS, ".d.ts"))
+                p for p in file_facts.files_with_flag(FLAG_NEXTJS | FLAG_CONTRACTS | FLAG_TS_HTTP)
+                if p in current_hashes and p.endswith(ALL_TS_EXTENSIONS)
             }
-            needed |= expand_import_targets(ts_seeds, file_facts, current_hashes, all_mod_index)
+            needed |= expand_import_targets(
+                ts_seeds, file_facts, current_hashes, all_mod_index, ts_configs
+            )
     else:
         needed = set(current_hashes)
 
+    if hasattr(file_facts, "prefetch"):
+        file_facts.prefetch(p for p in needed if p in current_hashes)
     scoped_facts = {p: file_facts[p] for p in sorted(needed) if p in current_hashes}
     module_index, qualified_index, _bare = _build_indexes(scoped_facts)
     for mod, f_path in all_mod_index.items():
@@ -125,12 +167,15 @@ def resolve_incremental(
         prior_res.candidate_targets, changed_set, deleted, file_facts
     )
     contexts = build_contexts(repo_root, scoped_facts)
-    ts_configs = _load_ts_path_config(repo_root)
     import_map, new_reexports, warnings = _build_import_map(
         scoped_facts, module_index, qualified_index,
         repo_root=repo_root, contexts=contexts, ts_configs=ts_configs,
     )
-    reexport_aliases = {**prior_res.reexport_aliases, **new_reexports}
+    for ctx in contexts.values():
+        warnings.extend(ctx.warnings)
+    reexport_aliases = prune_stale_reexports(
+        prior_res.reexport_aliases, new_reexports, recompute_files, deleted, has_src_pkg
+    )
     class_bases: dict[str, list[str]] = {}
     class_files: dict[str, str] = {}
     for f_facts in scoped_facts.values():
@@ -146,12 +191,17 @@ def resolve_incremental(
         import_map=import_map, reexport_aliases=reexport_aliases,
         class_bases=class_bases, class_files=class_files, ts_configs=ts_configs,
     )
+    for edge in new_core:
+        if (tf := edge.target_file) and tf not in scoped_facts and tf in current_hashes:
+            scoped_facts[tf] = file_facts[tf]
     edges = [
-        replace(e)
+        e
         for e in prior_res.edges[: prior_res.core_edge_end]
         if e.source_file not in recompute_files and e.source_file not in deleted
+        and e.target_file not in deleted
     ]
     edges.extend(new_core)
+    edges.sort(key=lambda e: e.source_file)
     core_edge_end = len(edges)
 
     def _sym_res(expr: str, f: str) -> tuple[str, str, str] | None:
@@ -176,10 +226,10 @@ def resolve_incremental(
         pydantic_by_file = fp_res.pydantic_models_by_file
         warnings.extend(fp_res.warnings)
     else:
-        edges.extend(replace(e) for e in prior_res.edges[slice(*prior_res.fastapi_edge_range)])
-        resolved_routes = dict(prior_res.resolved_routes)
-        pydantic_models = dict(prior_res.pydantic_models)
-        pydantic_by_file = {}
+        fa_edges, resolved_routes, pydantic_models, pydantic_by_file = filter_deleted_fastapi(
+            prior_res, deleted
+        )
+        edges.extend(fa_edges)
     fp_range = (fp_start, len(edges))
 
     nj_start = len(edges)
@@ -203,15 +253,11 @@ def resolve_incremental(
         rw_ev = nj_res.client_rewrite_evidence
         traced = nj_res.traced_http_calls
     else:
-        edges.extend(replace(e) for e in prior_res.edges[slice(*prior_res.nextjs_edge_range)])
-        jsx_slots = dict(prior_res.jsx_prop_slots)
-        comp_props = dict(prior_res.component_props)
-        comp_by_file = {}
-        extra_cli = prior_res.extra_client_endpoints
-        b_viols = prior_res.boundary_violations
-        sup_sites = prior_res.suppressed_client_sites
-        rw_ev = prior_res.client_rewrite_evidence
-        traced = prior_res.traced_http_calls
+        (
+            nj_edges, jsx_slots, comp_props, comp_by_file, extra_cli,
+            b_viols, sup_sites, rw_ev, traced,
+        ) = filter_deleted_nextjs(prior_res, deleted)
+        edges.extend(nj_edges)
     nj_range = (nj_start, len(edges))
 
     db_start = len(edges)
@@ -222,12 +268,15 @@ def resolve_incremental(
         edges.extend(db_res.edges)
         db_contracts = db_res.records
     else:
-        edges.extend(replace(e) for e in prior_res.edges[slice(*prior_res.db_edge_range)])
-        db_contracts = prior_res.db_contracts
+        edges.extend(
+            e for e in prior_res.edges[slice(*prior_res.db_edge_range)]
+            if e.source_file not in deleted and e.target_file not in deleted
+        )
+        db_contracts = tuple(r for r in prior_res.db_contracts if r.file not in deleted)
     db_range = (db_start, len(edges))
 
     edges.extend(
-        replace(e)
+        e
         for e in prior_res.edges[prior_res.db_edge_range[1] :]
         if e.source_file not in recompute_files and e.source_file not in deleted
     )
@@ -256,6 +305,19 @@ def resolve_incremental(
         suppressed_client_sites=sup_sites, client_rewrite_evidence=rw_ev,
         traced_http_calls=traced, has_traced_http_calls=True, nextjs_edge_range=nj_range,
         core_edge_end=core_edge_end, fastapi_edge_range=fp_range, db_edge_range=db_range,
+        unresolved_imports=_update_unresolved_imports(
+            getattr(prior_res, "unresolved_imports", {}),
+            recompute_files, deleted, scoped_facts, import_map,
+        ),
+        reexport_importers=_update_reexport_importers(
+            getattr(prior_res, "reexport_importers", {}),
+            recompute_files,
+            deleted,
+            scoped_facts,
+            import_map,
+            module_index,
+            ts_configs=ts_configs,
+        ),
     )
     new_own = update_ownership(
         prior_ownership, scoped_facts, deleted, need_fastapi, need_nextjs, repo_root
@@ -266,7 +328,7 @@ def resolve_incremental(
         if need_fastapi or need_nextjs:
             c_paths = (
                 file_facts.files_with_contracts()
-                if isinstance(file_facts, LazyFileFactsMap)
+                if isinstance(file_facts, (LazyFileFactsMap, OverlayFactsMap))
                 else set(current_hashes)
             )
             c_facts = [file_facts[p] for p in sorted(c_paths & set(current_hashes))]

@@ -64,6 +64,7 @@ class DeclarationIndex:
         self.by_qname: dict[str, list[str]] = {}
         self.collisions: dict[str, list[str]] = {}
         self._refs: dict[str, DeclRef] = {}
+        self._lazy_ref_nodes: dict[str, tuple[str, str]] | None = None
         self._keys_by_file_qname: dict[tuple[str, str], list[str]] = {}
         self._definitions_by_file: dict[str, list[tuple[Definition, str]]] = {}
 
@@ -121,7 +122,9 @@ class DeclarationIndex:
 
     def key_for(self, file: str, qualified_name: str) -> str | None:
         """Return the canonical key for a file-scoped dotted name, if known."""
-        if qualified_name.startswith("TABLE:") or "#" in qualified_name:
+        if qualified_name.startswith("TABLE:"):
+            return synthetic_decl_key(qualified_name)
+        if "#" in qualified_name:
             return synthetic_decl_key(qualified_name, file)
         mod_key = self.module_keys.get(file)
         if mod_key is not None and qualified_name == module_path_for_file(file):
@@ -142,4 +145,15 @@ class DeclarationIndex:
 
     def ref(self, key: str) -> DeclRef | None:
         """Return canonical reference metadata for a key."""
-        return self._refs.get(key)
+        cached = self._refs.get(key)
+        if cached is not None:
+            return cached
+        if self._lazy_ref_nodes is not None:
+            info = self._lazy_ref_nodes.get(key)
+            if info is not None:
+                file_path, disp = info
+                lang = language_for_file(file_path) if file_path else "python"
+                dr = DeclRef(key=key, language=lang, file=file_path, qualified_name=disp)
+                self._refs[key] = dr
+                return dr
+        return None

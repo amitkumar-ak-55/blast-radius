@@ -240,6 +240,8 @@ def _compute_critical_paths(
         if attrs.get("edge_type") in _SYMBOL_EDGE_TYPES and src in sym_graph and dst in sym_graph:
             sym_graph.add_edge(src, dst)
 
+    graph._ensure_symbol_indexes()
+
     def _match_node(item: dict[str, Any]) -> str | None:
         for node in graph._display_index.get(item["name"], []):
             if node not in sym_graph:

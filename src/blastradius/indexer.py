@@ -7,9 +7,11 @@ import fnmatch
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -220,6 +222,7 @@ def language_for_file(posix_file: str) -> str:
     return "typescript" if posix_file.endswith(TS_EXTENSIONS) else "python"
 
 
+@lru_cache(maxsize=32768)
 def module_path_for_file(posix_file: str) -> str:
     """Convert a POSIX relative file path to a dotted module path."""
     if posix_file.endswith(".prisma"):
@@ -462,7 +465,15 @@ def _iter_files_git(
         if resolved_parent is None:
             continue
         fpath = repo_root.joinpath(*parts)
-        if _is_link_or_junction(fpath):
+        try:
+            st = os.lstat(fpath)
+        except OSError:
+            continue
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        is_reparse = stat.S_ISLNK(st.st_mode) or bool(
+            getattr(st, "st_file_attributes", 0) & reparse_flag
+        )
+        if is_reparse:
             try:
                 resolved = fpath.resolve()
             except OSError as exc:
@@ -478,7 +489,7 @@ def _iter_files_git(
                 continue
             real_key = str(resolved)
         else:
-            if not fpath.is_file():
+            if not stat.S_ISREG(st.st_mode):
                 continue
             real_key = str(resolved_parent / parts[-1])
         if real_key in seen_files:
@@ -612,43 +623,53 @@ def _decorator_name(node: ast.expr) -> str:
     return name if name is not None else "<complex>"
 
 
-def _annotated_arg(arg: ast.arg) -> str:
+def _annotated_arg(arg: ast.arg, param_anns: dict[str, str] | None = None) -> str:
     """Format a single argument with its type annotation if present."""
+    if param_anns is not None and arg.arg in param_anns:
+        return f"{arg.arg}: {param_anns[arg.arg]}"
     if arg.annotation:
         return f"{arg.arg}: {ast.unparse(arg.annotation)}"
     return arg.arg
 
 
-def _signature_str(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+def _signature_str(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    param_anns: dict[str, str] | None = None,
+    ret_str: str | None = None,
+) -> str:
     """Build a signature string from a function AST node."""
     prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
     args = node.args
-    parts: list[str] = [_annotated_arg(a) for a in args.posonlyargs]
+    parts: list[str] = [_annotated_arg(a, param_anns) for a in args.posonlyargs]
     if args.posonlyargs:
         parts.append("/")
 
     no_default_count = len(args.args) - len(args.defaults)
     for i, a in enumerate(args.args):
-        s = _annotated_arg(a)
+        s = _annotated_arg(a, param_anns)
         if i >= no_default_count:
             s += "=..."
         parts.append(s)
 
     if args.vararg:
-        parts.append("*" + _annotated_arg(args.vararg))
+        parts.append("*" + _annotated_arg(args.vararg, param_anns))
     elif args.kwonlyargs:
         parts.append("*")
 
     for i, a in enumerate(args.kwonlyargs):
-        s = _annotated_arg(a)
+        s = _annotated_arg(a, param_anns)
         if args.kw_defaults[i] is not None:
             s += "=..."
         parts.append(s)
 
     if args.kwarg:
-        parts.append("**" + _annotated_arg(args.kwarg))
+        parts.append("**" + _annotated_arg(args.kwarg, param_anns))
 
-    ret = f" -> {ast.unparse(node.returns)}" if node.returns else ""
+    resolved_ret = ret_str if ret_str is not None else (
+        ast.unparse(node.returns) if node.returns else ""
+    )
+    ret = f" -> {resolved_ret}" if resolved_ret else ""
     return f"{prefix} {node.name}({', '.join(parts)}){ret}"
 
 
@@ -1063,6 +1084,7 @@ class _FactExtractor(ast.NodeVisitor):
         kind = "method" if enclosing_kind == "class" else "function"
         qname = self._make_qualified(node.name)
         ret_str = ast.unparse(node.returns) if node.returns else ""
+        param_anns = _param_annotations(node)
 
         # Decorators execute in the enclosing scope when the function is defined.
         self._record_decorators(node.decorator_list, self._current_scope)
@@ -1084,10 +1106,10 @@ class _FactExtractor(ast.NodeVisitor):
                 line_start=_decorator_start_line(node),
                 line_end=getattr(node, "end_lineno", None) or node.lineno,
                 kind=kind,
-                signature=_signature_str(node),
+                signature=_signature_str(node, param_anns=param_anns, ret_str=ret_str),
                 docstring=_first_docstring_line(node),
                 decorators=[_decorator_name(d) for d in node.decorator_list],
-                parameter_annotations=_param_annotations(node),
+                parameter_annotations=param_anns,
                 return_annotation=ret_str,
             )
         )

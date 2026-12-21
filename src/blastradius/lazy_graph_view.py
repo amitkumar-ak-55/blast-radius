@@ -1,0 +1,310 @@
+"""Lazy candidate-source, split-edge hydration, and indexed adjacency for BlastGraph."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any
+
+from blastradius.sqlite_errors import CacheCorruptionError
+
+
+def ensure_snap_edges_loaded(snap: dict[str, Any]) -> None:
+    """Hydrate canonical ``edge_rows`` and ``candidate_sources``, raising on corruption."""
+    if "edge_rows" in snap:
+        if "candidate_sources" not in snap or not isinstance(snap["edge_rows"], list):
+            raise CacheCorruptionError("corrupt in-memory graph edge payload")
+        return
+    loader = snap.get("_lazy_edges_loader")
+    if not callable(loader):
+        raise CacheCorruptionError("missing graph edge loader")
+    ge_data = loader()
+    if (
+        not isinstance(ge_data, dict)
+        or not isinstance(ge_data.get("edge_rows"), list)
+        or not isinstance(ge_data.get("candidate_sources"), dict)
+    ):
+        raise CacheCorruptionError("missing or corrupt graph edge payload")
+    snap["file_table"] = ge_data.get("file_table", [])
+    snap["edge_rows"] = ge_data["edge_rows"]
+    snap["candidate_sources"] = ge_data["candidate_sources"]
+    snap.pop("_lazy_edges_loader", None)
+
+
+def node_row_to_dict(nid: str, row: list[Any]) -> dict[str, Any]:
+    """Convert one compact ``node_rows`` entry into a full node attribute dict."""
+    rlen = len(row)
+    return {
+        "display_name": str(row[0]),
+        "key": nid,
+        "file": str(row[1]),
+        "line_start": int(row[2]),
+        "line_end": int(row[3]),
+        "kind": str(row[4]),
+        "signature": str(row[5]),
+        "docstring": str(row[6]) if rlen > 6 else "",
+        "decorators": row[7] if rlen > 7 else [],
+        "parameter_annotations": row[8] if rlen > 8 else {},
+        "return_annotation": str(row[9]) if rlen > 9 else "",
+        "base_classes": row[10] if rlen > 10 else [],
+    }
+
+
+def _resolve_file(val: Any, node_file: str, ftbl: list[str] | None) -> str:
+    if val == "":
+        return node_file
+    if isinstance(val, int) and ftbl is not None:
+        return ftbl[val]
+    return str(val)
+
+
+def edge_row_to_pair(
+    erow: list[Any],
+    node_ids: list[str],
+    node_rows: list[list[Any]],
+    ftbl: list[str] | None,
+) -> tuple[str, str, dict[str, Any]]:
+    """Convert one compact ``edge_rows`` entry into ``(src_id, dst_id, attrs)``."""
+    s_idx = int(erow[0])
+    d_idx = int(erow[1])
+    src_id = node_ids[s_idx]
+    dst_id = node_ids[d_idx]
+    sf = _resolve_file(erow[5], str(node_rows[s_idx][1]), ftbl)
+    tf = _resolve_file(erow[6], str(node_rows[d_idx][1]), ftbl)
+    return (
+        src_id,
+        dst_id,
+        {
+            "edge_type": str(erow[2]),
+            "confidence": str(erow[3]),
+            "source_line": int(erow[4]),
+            "source_file": sf,
+            "target_file": tf,
+            "snippet": str(erow[7]),
+            "is_mock": bool(erow[8]),
+            "source_key": src_id,
+            "target_key": dst_id,
+            "_order": int(erow[9]),
+        },
+    )
+
+
+_SnapEdgeContext = tuple[
+    dict[int, list[int]],
+    list[list[Any]],
+    list[str],
+    list[list[Any]],
+    list[str] | None,
+    dict[str, int],
+]
+
+
+class IndexedSnapView:
+    """Zero-NetworkX indexed adjacency and node lookup over a prebuilt snapshot."""
+
+    def __init__(self, snap: dict[str, Any], node_idx: dict[str, int]) -> None:
+        self._snap = snap
+        self.node_ids: list[str] = snap["node_ids"]
+        self.node_rows: list[list[Any]] = snap["node_rows"]
+        self.node_idx = node_idx
+        self._in_adj: dict[int, list[int]] | None = None
+
+    def _ensure_adj(self) -> dict[int, list[int]]:
+        if self._in_adj is not None:
+            return self._in_adj
+        ensure_snap_edges_loaded(self._snap)
+        adj: dict[int, list[int]] = {}
+        n_nodes = len(self.node_ids)
+        for pos, erow in enumerate(self._snap["edge_rows"]):
+            if not isinstance(erow, list) or len(erow) < 10:
+                raise CacheCorruptionError("corrupt edge row")
+            s_idx, d_idx = int(erow[0]), int(erow[1])
+            if not (0 <= s_idx < n_nodes and 0 <= d_idx < n_nodes):
+                raise CacheCorruptionError("edge node index out of range")
+            adj.setdefault(d_idx, []).append(pos)
+        self._in_adj = adj
+        return adj
+
+    def has_node(self, nid: str) -> bool:
+        return nid in self.node_idx
+
+    def node_field(self, nid: str, col: int, default: Any = "") -> Any:
+        idx = self.node_idx.get(nid)
+        return self.node_rows[idx][col] if idx is not None else default
+
+    def node_attrs(self, nid: str) -> dict[str, Any] | None:
+        idx = self.node_idx.get(nid)
+        if idx is None:
+            return None
+        return node_row_to_dict(nid, self.node_rows[idx])
+
+    def has_incoming(self, nid: str) -> bool:
+        idx = self.node_idx.get(nid)
+        if idx is None:
+            return False
+        return idx in self._ensure_adj()
+
+    def incoming_edges(self, nid: str) -> list[tuple[str, dict[str, Any]]]:
+        idx = self.node_idx.get(nid)
+        if idx is None:
+            return []
+        adj = self._ensure_adj()
+        positions = adj.get(idx)
+        if not positions:
+            return []
+        edge_rows = self._snap["edge_rows"]
+        ftbl: list[str] | None = self._snap.get("file_table")
+        out: list[tuple[str, dict[str, Any]]] = []
+        for pos in positions:
+            src_id, _dst_id, attrs = edge_row_to_pair(
+                edge_rows[pos], self.node_ids, self.node_rows, ftbl
+            )
+            out.append((src_id, attrs))
+        return out
+
+    def incoming_context(self) -> _SnapEdgeContext:
+        """Initialize adjacency once and return immutable lookup tables for one traversal."""
+        adj = self._ensure_adj()
+        return (
+            adj,
+            self._snap["edge_rows"],
+            self.node_ids,
+            self.node_rows,
+            self._snap.get("file_table"),
+            self.node_idx,
+        )
+
+    def incoming_edge_tuples_ctx(
+        self, nid: str, ctx: _SnapEdgeContext
+    ) -> list[tuple[str, str, str, int, str, bool, int]]:
+        """Return incoming edge tuples using a pre-initialized traversal context."""
+        adj, edge_rows, nids, nrows, ftbl, node_idx = ctx
+        idx = node_idx.get(nid)
+        if idx is None:
+            return []
+        positions = adj.get(idx)
+        if not positions:
+            return []
+        out: list[tuple[str, str, str, int, str, bool, int]] = []
+        for pos in positions:
+            erow = edge_rows[pos]
+            s_idx = int(erow[0])
+            sf = _resolve_file(erow[5], str(nrows[s_idx][1]), ftbl)
+            out.append((
+                nids[s_idx],
+                str(erow[2]),
+                str(erow[3]),
+                int(erow[4]),
+                sf,
+                bool(erow[8]),
+                int(erow[9]),
+            ))
+        return out
+
+    def incoming_edge_tuples(
+        self, nid: str
+    ) -> list[tuple[str, str, str, int, str, bool, int]]:
+        """Return ``(src_id, etype, conf, line, source_file, is_mock, order)`` without dicts."""
+        return self.incoming_edge_tuples_ctx(nid, self.incoming_context())
+
+    def incoming_test_edges_ctx(
+        self, nid: str, is_test_fn: Callable[[str], bool], ctx: _SnapEdgeContext
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Return incoming test edges using a pre-initialized traversal context."""
+        adj, edge_rows, nids, nrows, ftbl, node_idx = ctx
+        idx = node_idx.get(nid)
+        if idx is None:
+            return []
+        positions = adj.get(idx)
+        if not positions:
+            return []
+        out: list[tuple[str, dict[str, Any]]] = []
+        for pos in positions:
+            erow = edge_rows[pos]
+            s_idx = int(erow[0])
+            sf = _resolve_file(erow[5], str(nrows[s_idx][1]), ftbl)
+            if sf and is_test_fn(sf):
+                src_id, _dst_id, attrs = edge_row_to_pair(erow, nids, nrows, ftbl)
+                out.append((src_id, attrs))
+        return out
+
+    def incoming_test_edges(
+        self, nid: str, is_test_fn: Callable[[str], bool]
+    ) -> list[tuple[str, dict[str, Any]]]:
+        return self.incoming_test_edges_ctx(nid, is_test_fn, self.incoming_context())
+
+
+class LazyCandidateSources(Mapping[str, list[tuple[str, dict[str, Any]]]]):
+    """Unpacks candidate source edge dicts only for queried groups."""
+
+    def __init__(
+        self,
+        node_ids: list[str],
+        snap: dict[str, Any],
+    ) -> None:
+        self._node_ids = node_ids
+        self._snap = snap
+        self._raw: dict[str, list[list[Any]]] | None = snap.get("candidate_sources")
+        self._files: list[str] | None = snap.get("file_table")
+        self._cache: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+
+    def _ensure_loaded(self) -> dict[str, list[list[Any]]]:
+        if self._raw is None:
+            ensure_snap_edges_loaded(self._snap)
+            self._raw = self._snap.get("candidate_sources", {})
+            self._files = self._snap.get("file_table")
+        return self._raw
+
+    def _file(self, val: Any) -> str:
+        if isinstance(val, int) and self._files is not None:
+            if not (0 <= val < len(self._files)):
+                raise CacheCorruptionError("candidate source file index out of range")
+            return self._files[val]
+        return str(val)
+
+    def _unpack_group(self, group: str) -> list[tuple[str, dict[str, Any]]]:
+        cached = self._cache.get(group)
+        if cached is not None:
+            return cached
+        items = self._ensure_loaded().get(group, [])
+        n_nodes = len(self._node_ids)
+        for item in items:
+            if not isinstance(item, list) or len(item) < 8 or not (0 <= int(item[0]) < n_nodes):
+                raise CacheCorruptionError("corrupt candidate source entry")
+        unpacked = [
+            (
+                self._node_ids[int(item[0])],
+                {
+                    "edge_type": str(item[1]),
+                    "confidence": str(item[2]),
+                    "source_line": int(item[3]),
+                    "source_file": self._file(item[4]),
+                    "snippet": str(item[5]),
+                    "is_mock": bool(item[6]),
+                    "source_key": self._node_ids[int(item[0])],
+                    "_order": int(item[7]),
+                },
+            )
+            for item in items
+        ]
+        self._cache[group] = unpacked
+        return unpacked
+
+    def __getitem__(self, key: str) -> list[tuple[str, dict[str, Any]]]:
+        raw = self._ensure_loaded()
+        if key not in raw and key not in self._cache:
+            raise KeyError(key)
+        return self._unpack_group(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._ensure_loaded())
+
+    def __len__(self) -> int:
+        return len(self._ensure_loaded())
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and (key in self._ensure_loaded() or key in self._cache)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key not in self._ensure_loaded() and key not in self._cache:
+            return default
+        return self._unpack_group(key)
