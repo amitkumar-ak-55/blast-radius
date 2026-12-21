@@ -84,6 +84,8 @@ def _update_http_contracts(
             dec = match_http_service_ownership(
                 FrontendCall(norm_p, cli_ep.method, fr, ev), cands, ownership_index
             )
+            if dec.warning and dec.warning not in new_res.warnings:
+                new_res.warnings.append(dec.warning)
             if dec.status != "owned":
                 continue
             for m_srv in dec.matched_endpoints:
@@ -91,16 +93,16 @@ def _update_http_contracts(
                 if hit is None:
                     continue
                 srv_ep, srv_m = hit
-                acc_map.setdefault(norm_p, []).append(
-                    [compact_dataclass(srv_ep), compact_dataclass(cli_ep), cli_m or srv_m]
-                )
                 s_idx = find_idx("", srv_ep.symbol, srv_ep.file)
                 c_idx = find_idx("", cli_ep.symbol, cli_ep.file)
                 if s_idx is not None and c_idx is not None:
+                    acc_map.setdefault(norm_p, []).append(
+                        [compact_dataclass(cli_ep), compact_dataclass(srv_ep), cli_m or srv_m]
+                    )
                     edge_rows.append([
                         c_idx, s_idx, "api_contract",
                         "via-import" if (cli_m or srv_m) else "direct",
-                        cli_ep.line, cli_ep.file, srv_ep.file, "", False, len(edge_rows),
+                        cli_ep.line, cli_ep.file, srv_ep.file, "", False, -1,
                     ])
     return endpoints_by_norm, acc_map
 
@@ -166,7 +168,17 @@ def update_prebuilt_graph(
             lang, posix_file, mod_qname, "module"
         )
         module_keys[posix_file] = mod_key
-        _add_node(mod_key, _pack_node_row(mod_qname, posix_file, 1, facts.line_count, "module"))
+        _add_node(
+            mod_key,
+            _pack_node_row(
+                mod_qname,
+                posix_file,
+                1,
+                max(1, facts.line_count),
+                "module",
+                signature=f"module {mod_qname}",
+            ),
+        )
         for defn, key in sub_identity.keys_for_file(posix_file):
             _add_node(
                 key,
@@ -189,7 +201,10 @@ def update_prebuilt_graph(
         for cand in cands:
             if str(node_rows[id_to_idx[cand]][1]) == file_path:
                 return id_to_idx[cand]
-        return id_to_idx[cands[0]] if cands else None
+        for cand in cands:
+            if str(node_rows[id_to_idx[cand]][4]) == "db_table_slot":
+                return id_to_idx[cand]
+        return id_to_idx[cands[0]] if (not file_path and cands) else None
 
     cand_groups_map: dict[int, list[str]] = {}
     for group, targets in new_res.candidate_targets.items():
@@ -249,7 +264,7 @@ def update_prebuilt_graph(
         )
     else:
         for _p, items in accepted_http.items():
-            for s_ep, c_ep, mounted in items:
+            for c_ep, s_ep, mounted in items:
                 s_idx = _find_idx("", str(s_ep["symbol"]), str(s_ep["file"]))
                 c_idx = _find_idx("", str(c_ep["symbol"]), str(c_ep["file"]))
                 if s_idx is not None and c_idx is not None:
@@ -257,7 +272,7 @@ def update_prebuilt_graph(
                         c_idx, s_idx, "api_contract",
                         "via-import" if mounted else "direct",
                         int(c_ep["line"]), str(c_ep["file"]), str(s_ep["file"]),
-                        "", False, len(edge_rows),
+                        "", False, -1,
                     ])
 
     return {

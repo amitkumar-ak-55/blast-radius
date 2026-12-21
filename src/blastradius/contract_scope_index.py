@@ -6,6 +6,17 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 
+def _ensure_res_meta(res: Any) -> dict[str, Any] | None:
+    if res is None:
+        return None
+    if not getattr(res, "edges", ()):
+        raw_loader = getattr(res, "_lazy_raw_edges_loader", None)
+        if callable(raw_loader):
+            bundle: dict[str, Any] = raw_loader()
+            return bundle
+    return None
+
+
 def _groups_for_targets(res: Any, target_files: set[str]) -> set[str]:
     groups: set[str] = set()
     for group, targets in getattr(res, "candidate_targets", {}).items():
@@ -14,17 +25,88 @@ def _groups_for_targets(res: Any, target_files: set[str]) -> set[str]:
     return groups
 
 
-def _direct_dependents(res: Any, target_files: set[str]) -> set[str]:
-    dependents: set[str] = set()
-    if res is None or not target_files:
-        return dependents
-    groups = _groups_for_targets(res, target_files)
+def _build_rev_indexes(res: Any) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Build target_file->sources and candidate_group->sources maps in a single pass."""
+    direct_rev: dict[str, set[str]] = {}
+    group_rev: dict[str, set[str]] = {}
+    if res is None:
+        return direct_rev, group_rev
+    bundle = _ensure_res_meta(res)
+    if bundle is not None:
+        cached_rev = bundle.get("_rev_indexes")
+        if isinstance(cached_rev, tuple):
+            return cached_rev
+        node_rows: list[list[Any]] = bundle["node_rows"]
+        file_table: list[str] = bundle["file_table"]
+        for erow in bundle["edge_rows"]:
+            if int(erow[9]) < 0 or str(erow[2]) == "api_contract":
+                continue
+            s_idx, d_idx = int(erow[0]), int(erow[1])
+            sf = str(node_rows[s_idx][1]) if erow[5] == "" else str(file_table[int(erow[5])])
+            tf = str(node_rows[d_idx][1]) if erow[6] == "" else str(file_table[int(erow[6])])
+            if tf:
+                direct_rev.setdefault(tf, set()).add(sf)
+        for group, items in bundle["candidate_sources"].items():
+            gset = group_rev.setdefault(str(group), set())
+            for item in items:
+                sf = str(file_table[int(item[4])]) if isinstance(item[4], int) else str(item[4])
+                gset.add(sf)
+        for _ord, packed in bundle["extra_res_edges"]:
+            if isinstance(packed, list) and len(packed) >= 4:
+                sf = str(packed[0])
+                tf = str(packed[3])
+                cg = str(packed[11]) if len(packed) > 11 else ""
+                if tf:
+                    direct_rev.setdefault(tf, set()).add(sf)
+                if cg:
+                    group_rev.setdefault(cg, set()).add(sf)
+        bundle["_rev_indexes"] = (direct_rev, group_rev)
+        return direct_rev, group_rev
+
     for edge in getattr(res, "edges", ()):
-        if edge.target_file in target_files or (
-            edge.candidate_group and edge.candidate_group in groups
-        ):
-            dependents.add(edge.source_file)
-    return dependents
+        if edge.target_file:
+            direct_rev.setdefault(edge.target_file, set()).add(edge.source_file)
+        if edge.candidate_group:
+            group_rev.setdefault(edge.candidate_group, set()).add(edge.source_file)
+    return direct_rev, group_rev
+
+
+def _py_import_dependents(
+    curr_facts: Mapping[str, Any],
+    relevant: set[str],
+    known_files: set[str],
+) -> set[str]:
+    """Find Python files whose imports target ``relevant`` when facts are in memory."""
+    from blastradius.contract_module_aliases import build_mod_to_file
+    from blastradius.indexer import module_path_for_file
+    from blastradius.resolver import _resolve_relative_import
+
+    py_targets = {f for f in relevant if f.endswith(".py")}
+    if not py_targets:
+        return set()
+    mod_to_file = build_mod_to_file(known_files | py_targets)
+    target_mods = {m for m, f in mod_to_file.items() if f in py_targets}
+    for tf in py_targets:
+        target_mods.add(module_path_for_file(tf))
+    out: set[str] = set()
+    for rel in sorted(known_files):
+        if not rel.endswith(".py") or rel in relevant:
+            continue
+        facts = curr_facts.get(rel)
+        if facts is None:
+            continue
+        for imp in facts.imports:
+            rmod = (
+                (_resolve_relative_import(rel, imp.module) or imp.module)
+                if imp.module.startswith(".")
+                else imp.module
+            )
+            if rmod in target_mods or any(
+                f"{rmod}.{nm}" in target_mods for nm, _ in imp.names if nm != "*"
+            ):
+                out.add(rel)
+                break
+    return out
 
 
 def collect_contract_candidate_files(
@@ -33,21 +115,107 @@ def collect_contract_candidate_files(
     curr_res: Any,
     base_res: Any,
     known_files: set[str],
+    curr_facts: Mapping[str, Any] | None = None,
 ) -> set[str]:
     """Return repository paths whose FileFacts may reference a changed target."""
     relevant = set(targets) | set(base_sources)
     if not relevant:
         return set()
     candidates: set[str] = set(relevant)
-    for res in (curr_res, base_res):
-        candidates |= _direct_dependents(res, relevant)
-    # TS/d.ts edits can turn direct .tsx/.jsx importers into JSX prop producers,
-    # whose downstream .tsx/.jsx consumers are 2 hops away from the edited file.
-    if any(f.endswith((".ts", ".tsx", ".d.ts")) for f in relevant):
-        jsx_hop1 = {f for f in candidates if f.endswith((".tsx", ".jsx"))}
-        if jsx_hop1:
-            for res in (curr_res, base_res):
-                for dep in _direct_dependents(res, jsx_hop1):
-                    if dep.endswith((".tsx", ".jsx")):
-                        candidates.add(dep)
+    curr_idx = _build_rev_indexes(curr_res)
+    base_idx = curr_idx if base_res is curr_res else _build_rev_indexes(base_res)
+    idx_pairs = [(curr_res, curr_idx)]
+    if base_res is not curr_res:
+        idx_pairs.append((base_res, base_idx))
+
+    for res_obj, (d_rev, g_rev) in idx_pairs:
+        for tf in relevant:
+            candidates.update(d_rev.get(tf, ()))
+        for grp in _groups_for_targets(res_obj, relevant):
+            candidates.update(g_rev.get(grp, ()))
+
+    if curr_facts is not None:
+        from blastradius.incremental_scope import OverlayFactsMap
+        from blastradius.lazy_facts import LazyFileFactsMap
+
+        if isinstance(curr_facts, LazyFileFactsMap):
+            pass
+        elif isinstance(curr_facts, OverlayFactsMap) and isinstance(
+            getattr(curr_facts, "_base", None), LazyFileFactsMap
+        ):
+            if curr_facts._overrides:
+                candidates |= _py_import_dependents(
+                    curr_facts._overrides, relevant, set(curr_facts._overrides)
+                )
+        else:
+            candidates |= _py_import_dependents(curr_facts, relevant, known_files)
+
+    # TS/d.ts/tsx edits can flow through barrel files (.ts/.tsx) into consumers
+    # 2-3 hops away from the edited module. Follow only direct target_file edges
+    # during multi-hop barrel traversal to avoid generic name-match-only fanout.
+    if any(f.endswith((".ts", ".tsx", ".d.ts", ".jsx", ".js")) for f in relevant):
+        hop_nodes = {f for f in candidates if f.endswith((".ts", ".tsx", ".jsx", ".js"))}
+        for _ in range(2):
+            if not hop_nodes:
+                break
+            next_nodes: set[str] = set()
+            for _res_obj, (d_rev, _g_rev) in idx_pairs:
+                for hn in hop_nodes:
+                    for dep in d_rev.get(hn, ()):
+                        if dep.endswith((".ts", ".tsx", ".jsx", ".js")) and dep not in candidates:
+                            candidates.add(dep)
+                            next_nodes.add(dep)
+            hop_nodes = next_nodes
     return candidates & (known_files | relevant)
+
+
+def iter_scoped_edge_tuples(
+    res: Any,
+    candidate_files: set[str] | None,
+) -> list[tuple[int, str, str, str, str]]:
+    """Return ordered ``(order, source_file, target_file, target_name, candidate_group)``."""
+    edges = getattr(res, "edges", ())
+    if not edges:
+        raw_loader = getattr(res, "_lazy_raw_edges_loader", None)
+        if callable(raw_loader):
+            bundle = raw_loader()
+            node_rows: list[list[Any]] = bundle["node_rows"]
+            file_table: list[str] = bundle["file_table"]
+            rows: list[tuple[int, str, str, str, str]] = []
+            for erow in bundle["edge_rows"]:
+                order = int(erow[9])
+                if order < 0 or str(erow[2]) == "api_contract":
+                    continue
+                s_idx, d_idx = int(erow[0]), int(erow[1])
+                sf = str(node_rows[s_idx][1]) if erow[5] == "" else str(file_table[int(erow[5])])
+                if candidate_files is not None and sf not in candidate_files:
+                    continue
+                tf = str(node_rows[d_idx][1]) if erow[6] == "" else str(file_table[int(erow[6])])
+                rows.append((order, sf, tf, str(node_rows[d_idx][0]), ""))
+            for group, items in bundle["candidate_sources"].items():
+                g_str = str(group)
+                for item in items:
+                    sf = (
+                        str(file_table[int(item[4])])
+                        if isinstance(item[4], int) else str(item[4])
+                    )
+                    if candidate_files is not None and sf not in candidate_files:
+                        continue
+                    rows.append((int(item[7]), sf, "", "", g_str))
+            for order_raw, packed in bundle["extra_res_edges"]:
+                if isinstance(packed, list) and len(packed) >= 5:
+                    sf = str(packed[0])
+                    if candidate_files is not None and sf not in candidate_files:
+                        continue
+                    cg = str(packed[11]) if len(packed) > 11 else ""
+                    rows.append((int(order_raw), sf, str(packed[3]), str(packed[4]), cg))
+            rows.sort(key=lambda r: r[0])
+            return rows
+    out: list[tuple[int, str, str, str, str]] = []
+    for order, edge in enumerate(edges):
+        if candidate_files is not None and edge.source_file not in candidate_files:
+            continue
+        out.append(
+            (order, edge.source_file, edge.target_file, edge.target_name, edge.candidate_group)
+        )
+    return out

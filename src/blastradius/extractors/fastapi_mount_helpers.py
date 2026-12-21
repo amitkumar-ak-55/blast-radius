@@ -45,10 +45,27 @@ def expand_mount_helpers(
     if not helpers_by_file:
         return expanded, unresolved_children, warnings
 
+    helper_names = {
+        mh_name for defs in helpers_by_file.values() for mh_name in defs
+    }
     for caller_file, facts in sorted(file_facts.items()):
+        if not facts.mount_helper_calls:
+            continue
+        caller_aliases = {
+            al for imp in facts.imports for _orig, al in imp.names if al
+        }
+        has_star_imp = any(
+            orig == "*" for imp in facts.imports for orig, _ in imp.names
+        )
         for mc in facts.mount_helper_calls:
             helper_hit: tuple[str, MountHelperDef] | None = None
             if "." not in mc.callee_expr:
+                if (
+                    not has_star_imp
+                    and mc.callee_expr not in helper_names
+                    and mc.callee_expr not in caller_aliases
+                ):
+                    continue
                 local_mh = helpers_by_file.get(caller_file, {}).get(mc.callee_expr)
                 if local_mh is not None:
                     helper_hit = (caller_file, local_mh)
@@ -63,6 +80,8 @@ def expand_mount_helpers(
                             helper_hit = (imp_tgt[0], mh)
             else:
                 head, tail = mc.callee_expr.rsplit(".", 1)
+                if tail not in helper_names:
+                    continue
                 tgt_file = _resolve_module_alias(
                     head, caller_file, file_facts, import_map, module_index,
                     resolve_rel_mod, resolve_module,

@@ -5,13 +5,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
-
-import tree_sitter
+from typing import TYPE_CHECKING, Literal
 
 from blastradius.http_options import Property, lookup
 from blastradius.indexer import FileFacts, module_path_for_file
-from blastradius.ts_parser import parse_ts_tree
+
+if TYPE_CHECKING:
+    import tree_sitter
 
 _HTTP_METHODS: dict[str, str] = {
     "get": "GET", "post": "POST", "put": "PUT", "patch": "PATCH",
@@ -83,15 +83,19 @@ def _indet(
 
 
 def _read_ts_bytes(
-    rel_file: str, repo_root: Path | None, overrides: dict[str, bytes] | None
+    rel_file: str,
+    repo_root: Path | None,
+    overrides: dict[str, bytes] | None,
+    repo_root_resolved: Path | None = None,
 ) -> bytes | None:
     if overrides is not None and rel_file in overrides:
         return overrides[rel_file]
     if repo_root is None:
         return None
     try:
+        root_res = repo_root_resolved if repo_root_resolved is not None else repo_root.resolve()
         cand = (repo_root / rel_file).resolve()
-        ok = cand.is_relative_to(repo_root.resolve()) and cand.is_file()
+        ok = cand.is_relative_to(root_res) and cand.is_file()
         return cand.read_bytes() if ok else None
     except OSError:
         return None
@@ -466,16 +470,22 @@ def trace_http_wrapper_calls(
     source_overrides: dict[str, bytes] | None = None,
 ) -> list[TracedHttpCall]:
     """Trace bounded 3-hop ``adapter -> transport -> fetch`` calls across TS/JS files."""
+    from blastradius.ts_parser import parse_ts_tree
+
     trees: dict[str, tuple[tree_sitter.Tree, bytes]] = {}
     consts_by_file: dict[str, dict[str, str]] = {}
     transports_by_file: dict[str, dict[str, _TransportSpec]] = {}
     adapters_by_file: dict[str, dict[str, dict[str, _AdapterMethod]]] = {}
     default_exports: dict[str, str | None] = {}
+    root_res = repo_root.resolve() if repo_root is not None else None
 
     for rel_file in sorted(file_facts):
-        if rel_file.endswith(_TS_EXTS) and (
-            raw := _read_ts_bytes(rel_file, repo_root, source_overrides)
-        ) is not None:
+        if (
+            rel_file.endswith(_TS_EXTS)
+            and not rel_file.endswith(".d.ts")
+            and (raw := _read_ts_bytes(rel_file, repo_root, source_overrides, root_res))
+            is not None
+        ):
             try:
                 raw.decode("utf-8-sig")
             except UnicodeDecodeError:

@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, cast
+from typing import Any
 
 from blastradius.cache_codec import compact_dataclass, decode_compact_endpoint
-from blastradius.extractors.db_resolver import DbContractRecord
+from blastradius.canonical_edges import decode_db_contracts, decode_traced_http_calls
 from blastradius.extractors.models import (
     NextRewrite,
     deserialize_component_prop_spec,
     deserialize_pydantic_model,
     deserialize_structured_type,
 )
-from blastradius.extractors.nextjs_resolver import BoundaryViolation
-from blastradius.http_wrapper_trace import TracedHttpCall
 from blastradius.resolver import ResolutionResult, ResolvedEdge
 from blastradius.service_ownership import OwnershipIndex
+from blastradius.sqlite_errors import CORRUPT_DECODE_EXCS, CacheCorruptionError
 
 RESOLVED_MAGIC = b"BRRS"
 
@@ -43,11 +42,15 @@ def _pack_edge(e: ResolvedEdge) -> list[Any]:
 
 
 def _unpack_edge(row: list[Any], strings: list[str] | None = None) -> ResolvedEdge:
-    padded = list(row) + ["", False, "", "", ""][max(0, len(row) - 7) :]
+    if not isinstance(row, list) or len(row) < 7:
+        raise CacheCorruptionError("truncated packed edge row")
+    padded = list(row) + ["", False, "", "", ""][len(row) - 7 :]
     if strings is not None:
         for pos in (0, 1, 3, 4, 5, 6, 9, 10, 11):
             val = padded[pos]
             if isinstance(val, int):
+                if val < 0 or val >= len(strings):
+                    raise CacheCorruptionError("edge string table index out of range")
                 padded[pos] = strings[val]
     return ResolvedEdge(
         source_file=str(padded[0]),
@@ -70,16 +73,20 @@ def serialize_resolved_snapshot(
     config_digest: str,
     resolution: ResolutionResult,
     ownership: OwnershipIndex,
+    *,
+    include_edges: bool = True,
 ) -> dict[str, Any]:
     """Serialize a full ResolutionResult and OwnershipIndex compactly for ``resolved.bin``."""
     return {
         "facts_digest": facts_digest,
         "config_digest": config_digest,
-        "edges": [_pack_edge(e) for e in resolution.edges],
+        "edges": [_pack_edge(e) for e in resolution.edges] if include_edges else [],
         "reexport_aliases": resolution.reexport_aliases,
-        "candidate_targets": {
-            k: [[n, f] for n, f in v] for k, v in resolution.candidate_targets.items()
-        },
+        "candidate_targets": (
+            {k: [[n, f] for n, f in v] for k, v in resolution.candidate_targets.items()}
+            if include_edges
+            else {}
+        ),
         "resolved_routes": [
             [k[0], k[1], k[2], [compact_dataclass(ep) for ep in eps]]
             for k, eps in sorted(resolution.resolved_routes.items())
@@ -138,7 +145,16 @@ def serialize_resolved_snapshot(
         "core_edge_end": resolution.core_edge_end,
         "fastapi_edge_range": resolution.fastapi_edge_range,
         "db_edge_range": resolution.db_edge_range,
-        "unresolved_imports": {k: list(v) for k, v in resolution.unresolved_imports.items()},
+        "unresolved_imports": (
+            {k: list(v) for k, v in resolution.unresolved_imports.items()}
+            if include_edges
+            else {}
+        ),
+        "reexport_importers": (
+            {k: list(v) for k, v in resolution.reexport_importers.items()}
+            if include_edges
+            else {}
+        ),
         "ownership": {
             "file_service": ownership.file_service,
             "service_roots": sorted(ownership.service_roots),
@@ -158,8 +174,25 @@ def deserialize_resolved_snapshot(
     config_digest: str,
     *,
     skip_edges: bool = False,
+    pre_edges: list[ResolvedEdge] | None = None,
 ) -> tuple[ResolutionResult, OwnershipIndex] | None:
     """Reconstruct ``(ResolutionResult, OwnershipIndex)`` if digests match cleanly."""
+    try:
+        return _deserialize_resolved_snapshot_inner(
+            data, facts_digest, config_digest, skip_edges=skip_edges, pre_edges=pre_edges
+        )
+    except CORRUPT_DECODE_EXCS as exc:
+        raise CacheCorruptionError(f"corrupt resolved snapshot: {exc}") from exc
+
+
+def _deserialize_resolved_snapshot_inner(
+    data: dict[str, Any],
+    facts_digest: str,
+    config_digest: str,
+    *,
+    skip_edges: bool = False,
+    pre_edges: list[ResolvedEdge] | None = None,
+) -> tuple[ResolutionResult, OwnershipIndex] | None:
     if data.get("facts_digest") != facts_digest or data.get("config_digest") != config_digest:
         return None
     own_raw = data["ownership"]
@@ -188,8 +221,31 @@ def deserialize_resolved_snapshot(
         }
     edge_strings = data.get("edge_strings")
     str_tbl = [str(s) for s in edge_strings] if isinstance(edge_strings, list) else None
+    bv_rows = data["boundary_violations"]
+    if bv_rows:
+        from blastradius.extractors.nextjs_resolver import BoundaryViolation
+
+        bvs = tuple(
+            BoundaryViolation(
+                str(b[0]), str(b[1]), tuple(str(x) for x in b[2]), str(b[3]), str(b[4])
+            )
+            for b in bv_rows
+        )
+    else:
+        bvs = ()
+    def _decode_by_key(raw: dict[str, Any], cached: dict[str, Any], sym_k: str, fn: Any) -> Any:
+        return {
+            k: cached[v]
+            if isinstance(v, str) and v in cached
+            else (cached[v[sym_k]] if isinstance(v, dict) and v.get(sym_k) in cached else fn(v))
+            for k, v in raw.items()
+        }
+
     res = ResolutionResult(
-        edges=[] if skip_edges else [_unpack_edge(row, str_tbl) for row in data.get("edges", [])],
+        edges=[] if skip_edges else (
+            pre_edges if pre_edges is not None
+            else [_unpack_edge(row, str_tbl) for row in data.get("edges", [])]
+        ),
         reexport_aliases={str(k): str(v) for k, v in data["reexport_aliases"].items()},
         candidate_targets={} if skip_edges else {
             str(k): [(str(n), str(f)) for n, f in v]
@@ -200,50 +256,30 @@ def deserialize_resolved_snapshot(
             for r in data["resolved_routes"]
         },
         pydantic_models=pm_map,
-        pydantic_models_by_key={} if skip_edges else {
-            k: pm_map[v]
-            if isinstance(v, str) and v in pm_map
-            else (
-                pm_map[v["model_symbol"]]
-                if isinstance(v, dict) and v.get("model_symbol") in pm_map
-                else deserialize_pydantic_model(v)
+        pydantic_models_by_key=(
+            {}
+            if skip_edges
+            else _decode_by_key(
+                data["pydantic_models_by_key"], pm_map, "model_symbol", deserialize_pydantic_model
             )
-            for k, v in data["pydantic_models_by_key"].items()
-        },
+        ),
         jsx_prop_slots={str(k): str(v) for k, v in data["jsx_prop_slots"].items()},
         component_props=cp_map,
-        component_props_by_key={} if skip_edges else {
-            k: cp_map[v]
-            if isinstance(v, str) and v in cp_map
-            else (
-                cp_map[v["component_symbol"]]
-                if isinstance(v, dict) and v.get("component_symbol") in cp_map
-                else deserialize_component_prop_spec(v)
+        component_props_by_key=(
+            {}
+            if skip_edges
+            else _decode_by_key(
+                data["component_props_by_key"],
+                cp_map,
+                "component_symbol",
+                deserialize_component_prop_spec,
             )
-            for k, v in data["component_props_by_key"].items()
-        },
+        ),
         extra_client_endpoints=tuple(
             decode_compact_endpoint(ep) for ep in data["extra_client_endpoints"]
         ),
-        boundary_violations=tuple(
-            BoundaryViolation(
-                str(b[0]), str(b[1]), tuple(str(x) for x in b[2]), str(b[3]), str(b[4])
-            )
-            for b in data["boundary_violations"]
-        ),
-        db_contracts=tuple(
-            DbContractRecord(
-                table_name=str(r["table_name"]),
-                role=str(r["role"]),
-                file=str(r.get("file", "")),
-                line=int(r.get("line", 0)),
-                symbol=str(r.get("symbol", "")),
-                confidence=str(r.get("confidence", "")),
-                column_name=None if r.get("column_name") is None else str(r["column_name"]),
-                access_kind=str(r.get("access_kind", "")),
-            )
-            for r in data["db_contracts"]
-        ),
+        boundary_violations=bvs,
+        db_contracts=decode_db_contracts(data["db_contracts"]),
         structured_types={
             k: deserialize_structured_type(v) for k, v in data["structured_types"].items()
         },
@@ -258,19 +294,7 @@ def deserialize_resolved_snapshot(
             (str(r[0]), int(r[1]), str(r[2]), str(r[3])): dict(r[4])
             for r in data["client_rewrite_evidence"]
         },
-        traced_http_calls=tuple(
-            TracedHttpCall(
-                str(t[0]),
-                int(t[1]),
-                str(t[2]),
-                str(t[3]),
-                cast(Literal["resolved", "indeterminate"], str(t[4])),
-                str(t[5]),
-                str(t[6]),
-                str(t[7]),
-            )
-            for t in data["traced_http_calls"]
-        ),
+        traced_http_calls=decode_traced_http_calls(data["traced_http_calls"]),
         has_traced_http_calls=bool(data.get("has_traced_http_calls", True)),
         nextjs_edge_range=(
             (int(data["nextjs_edge_range"][0]), int(data["nextjs_edge_range"][1]))
@@ -290,6 +314,10 @@ def deserialize_resolved_snapshot(
         unresolved_imports={
             str(k): tuple(str(x) for x in v)
             for k, v in data.get("unresolved_imports", {}).items()
+        },
+        reexport_importers={
+            str(k): tuple(str(x) for x in v)
+            for k, v in data.get("reexport_importers", {}).items()
         },
     )
     if skip_edges:

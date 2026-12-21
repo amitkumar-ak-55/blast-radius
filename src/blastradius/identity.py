@@ -122,7 +122,9 @@ class DeclarationIndex:
 
     def key_for(self, file: str, qualified_name: str) -> str | None:
         """Return the canonical key for a file-scoped dotted name, if known."""
-        if qualified_name.startswith("TABLE:") or "#" in qualified_name:
+        if qualified_name.startswith("TABLE:"):
+            return synthetic_decl_key(qualified_name)
+        if "#" in qualified_name:
             return synthetic_decl_key(qualified_name, file)
         mod_key = self.module_keys.get(file)
         if mod_key is not None and qualified_name == module_path_for_file(file):

@@ -195,6 +195,11 @@ def extract_nextjs_react(
                     _walk(ch, next_scope, [*kind_stack, "function"])
                 return
 
+        if ntype in ("lexical_declaration", "variable_declaration"):
+            for ch in node.children:
+                _walk(ch, scope_stack, kind_stack, is_exported=is_exported, is_default=is_default)
+            return
+
         if ntype == "variable_declarator":
             nm = node.child_by_field_name("name")
             val = node.child_by_field_name("value")
@@ -232,6 +237,23 @@ def extract_nextjs_react(
                         spec = _extract_component_props(inner_fn, qname, type_members, src_bytes)
                         if spec is not None:
                             component_props.append(spec)
+                    if (
+                        not scope_stack
+                        and is_exported
+                        and app_route_path is not None
+                        and var_name.lower() in _HTTP_VERBS
+                    ):
+                        route_endpoints.append(
+                            ContractEndpoint(
+                                protocol="http",
+                                role="server",
+                                method=var_name.upper(),
+                                path=app_route_path,
+                                symbol=qname,
+                                file=file_posix,
+                                line=node.start_point.row + 1,
+                            )
+                        )
                     for ch in inner_fn.children:
                         _walk(ch, next_scope, [*kind_stack, "function"])
                     return

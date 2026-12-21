@@ -2,22 +2,31 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
+from typing import Any
 
 import tree_sitter
 
 from blastradius.ts_parser import parse_ts_tree
+from blastradius.tsx_barrel_helpers import collect_barrel_reexports, resolve_ts_spec_in_sources
 
 _FC_NAMES = frozenset({"React.FC", "FC", "React.FunctionComponent", "FunctionComponent"})
 _TS_TYPE_EXTS = (".ts", ".tsx", ".d.ts", "/index.ts", "/index.tsx")
 
-ParsedFileTypes = tuple[dict[str, tree_sitter.Node], dict[str, str], bytes]
+ParsedFileTypes = tuple[
+    dict[str, tree_sitter.Node],
+    dict[str, str],
+    bytes,
+    dict[str, tuple[str, str]],
+    tuple[str, ...],
+    dict[str, tuple[str, str]],
+]
 
 
 @dataclass(frozen=True)
 class TsxTypeContext:
-    """Resolved same-file and 1-hop relative type declarations for a TSX producer."""
+    """Resolved same-file and multi-hop type declarations for a TSX producer."""
 
     filepath: str
     src: bytes
@@ -25,6 +34,9 @@ class TsxTypeContext:
     imported: dict[str, tuple[str, str]]
     extra_sources: dict[str, str]
     parsed_extra: dict[str, ParsedFileTypes]
+    ts_configs: tuple[Any, ...] = ()
+    reexports: dict[str, tuple[str, str]] = field(default_factory=dict)
+    star_reexports: tuple[str, ...] = ()
 
 
 def ts_node_text(node: tree_sitter.Node, src: bytes) -> str:
@@ -66,8 +78,9 @@ def collect_file_types(
     tree: tree_sitter.Tree,
     src: bytes,
     extra_sources: dict[str, str],
+    ts_configs: tuple[Any, ...] = (),
 ) -> tuple[dict[str, tree_sitter.Node], dict[str, tuple[str, str]], dict[str, str]]:
-    """Collect local type declarations, relative named type imports, and type exports."""
+    """Collect local type declarations, relative/configured type imports, and type exports."""
     decls: dict[str, tree_sitter.Node] = {}
     imported: dict[str, tuple[str, str]] = {}
     exported: dict[str, str] = {}
@@ -77,7 +90,7 @@ def collect_file_types(
             if src_n is None:
                 continue
             spec = ts_node_text(src_n, src).strip("'\"")
-            tgt = resolve_rel_ts_path(filepath, spec, extra_sources)
+            tgt = resolve_ts_spec_in_sources(filepath, spec, extra_sources, ts_configs)
             if tgt is None:
                 continue
             clause = next((c for c in stmt.named_children if c.type == "import_clause"), None)
@@ -86,14 +99,15 @@ def collect_file_types(
                 if clause is not None
                 else None
             )
-            if ni is None:
-                continue
-            for sp in ni.named_children:
-                if sp.type == "import_specifier" and (orig_n := sp.child_by_field_name("name")):
-                    orig = ts_node_text(orig_n, src)
-                    alias_n = sp.child_by_field_name("alias")
-                    alias = ts_node_text(alias_n, src) if alias_n is not None else orig
-                    imported[alias] = (tgt, orig)
+            if ni is not None:
+                for sp in ni.named_children:
+                    if sp.type == "import_specifier" and (
+                        orig_n := sp.child_by_field_name("name")
+                    ):
+                        orig = ts_node_text(orig_n, src)
+                        alias_n = sp.child_by_field_name("alias")
+                        alias = ts_node_text(alias_n, src) if alias_n is not None else orig
+                        imported[alias] = (tgt, orig)
             continue
         is_exp = stmt.type == "export_statement"
         node = stmt.child_by_field_name("declaration") if is_exp else stmt
@@ -112,6 +126,55 @@ def collect_file_types(
                 if is_exp:
                     exported[tname] = tname
     return decls, imported, exported
+
+
+def _get_parsed_extra(
+    tgt_file: str, ctx: TsxTypeContext
+) -> ParsedFileTypes:
+    if tgt_file not in ctx.parsed_extra:
+        tsrc = ctx.extra_sources[tgt_file].encode("utf-8")
+        ttree = parse_ts_tree(tgt_file, tsrc)
+        tdecls, timp, texp = collect_file_types(
+            tgt_file, ttree, tsrc, ctx.extra_sources, ctx.ts_configs
+        )
+        reexp, stars = collect_barrel_reexports(
+            tgt_file, ttree, tsrc, ctx.extra_sources, ctx.ts_configs
+        )
+        ctx.parsed_extra[tgt_file] = (tdecls, texp, tsrc, timp, tuple(stars), reexp)
+    return ctx.parsed_extra[tgt_file]
+
+
+def _resolve_exported_type_in_file(
+    tgt_file: str,
+    orig_name: str,
+    ctx: TsxTypeContext,
+    hop: int,
+    visiting: frozenset[tuple[str, str]],
+) -> tuple[bool, frozenset[str], frozenset[str], str]:
+    if hop >= 8 or tgt_file not in ctx.extra_sources:
+        return (False, frozenset(), frozenset(), "unresolved_props_type")
+    key = (tgt_file, orig_name)
+    if key in visiting:
+        return (False, frozenset(), frozenset(), "recursive_props_type")
+    tdecls, texp, tsrc, timp, tstars, treexp = _get_parsed_extra(tgt_file, ctx)
+    if (loc := texp.get(orig_name)) and loc in tdecls:
+        tgt_ctx = TsxTypeContext(
+            tgt_file, tsrc, tdecls, timp, ctx.extra_sources, ctx.parsed_extra,
+            ctx.ts_configs, treexp, tstars,
+        )
+        return resolve_type_node(tdecls[loc], tgt_ctx, hop + 1, visiting | {key})
+    if orig_name in treexp:
+        nxt_file, nxt_orig = treexp[orig_name]
+        return _resolve_exported_type_in_file(
+            nxt_file, nxt_orig, ctx, hop + 1, visiting | {key}
+        )
+    for star_file in tstars:
+        res = _resolve_exported_type_in_file(
+            star_file, orig_name, ctx, hop + 1, visiting | {key}
+        )
+        if res[0]:
+            return res
+    return (False, frozenset(), frozenset(), "unresolved_props_type")
 
 
 def resolve_type_node(
@@ -148,20 +211,11 @@ def resolve_type_node(
             return (False, frozenset(), frozenset(), "recursive_props_type")
         if tname in ctx.local_decls:
             return resolve_type_node(ctx.local_decls[tname], ctx, hop, visiting | {key})
-        if hop == 0 and tname in ctx.imported:
+        if hop < 8 and tname in ctx.imported:
             tgt_file, orig_name = ctx.imported[tname]
-            if tgt_file not in ctx.parsed_extra:
-                tsrc = ctx.extra_sources[tgt_file].encode("utf-8")
-                tdecls, _, texp = collect_file_types(
-                    tgt_file, parse_ts_tree(tgt_file, tsrc), tsrc, {}
-                )
-                ctx.parsed_extra[tgt_file] = (tdecls, texp, tsrc)
-            tdecls, texp, tsrc = ctx.parsed_extra[tgt_file]
-            if (loc := texp.get(orig_name)) and loc in tdecls:
-                tgt_ctx = TsxTypeContext(
-                    tgt_file, tsrc, tdecls, {}, ctx.extra_sources, ctx.parsed_extra
-                )
-                return resolve_type_node(tdecls[loc], tgt_ctx, 1, visiting | {key})
+            return _resolve_exported_type_in_file(
+                tgt_file, orig_name, ctx, hop, visiting | {key}
+            )
         return (False, frozenset(), frozenset(), "unresolved_props_type")
     if nt == "interface_declaration":
         if node.child_by_field_name("type_parameters") is not None:

@@ -5,7 +5,9 @@ from __future__ import annotations
 import ast
 import json
 import math
+import os
 import re
+import stat
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -374,20 +376,62 @@ def _enrich_occurrence_spans(
     if not target_names:
         return
     root_resolved = repo_root.resolve()
+    target_bytes = tuple(name.encode("utf-8") for name in target_names)
+    alts = b"|".join(
+        re.escape(n).encode("utf-8") for n in sorted(target_names, key=len, reverse=True)
+    )
+    byte_pattern = re.compile(rb"\b(?:" + alts + rb")\b(?:\s*\([^()\r\n]*\))?")
     raw_cache: dict[str, bytes | None] = {}
     py_cache: dict[
         str, tuple[dict[int, list[tuple[int, int]]], dict[int, list[tuple[int, int]]]]
     ] = {}
     lines_cache: dict[str, list[bytes]] = {}
+    span_cache: dict[tuple[str, int, str], list[tuple[int, int]]] = {}
+
+    dir_ok_cache: dict[str, bool] = {"": True}
 
     def _get_raw(rel: str) -> bytes | None:
         if rel not in raw_cache:
             try:
-                cand = (repo_root / rel).resolve()
-                if not cand.is_relative_to(root_resolved) or not cand.is_file():
+                if ".." in rel.split("/"):
                     raw_cache[rel] = None
-                else:
-                    raw_cache[rel] = cand.read_bytes()
+                    return None
+                parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+                pok = dir_ok_cache.get(parent)
+                if pok is None:
+                    cur = ""
+                    pok = True
+                    for seg in parent.split("/"):
+                        cur = f"{cur}/{seg}" if cur else seg
+                        cached_d = dir_ok_cache.get(cur)
+                        if cached_d is None:
+                            st_d = os.lstat(root_resolved / cur)
+                            if stat.S_ISLNK(st_d.st_mode) or bool(
+                                getattr(st_d, "st_file_attributes", 0) & 0x400
+                            ):
+                                cached_d = (root_resolved / cur).resolve().is_relative_to(
+                                    root_resolved
+                                )
+                            else:
+                                cached_d = stat.S_ISDIR(st_d.st_mode)
+                            dir_ok_cache[cur] = cached_d
+                        if not cached_d:
+                            pok = False
+                            break
+                    dir_ok_cache[parent] = pok
+                if not pok:
+                    raw_cache[rel] = None
+                    return None
+                cand = root_resolved / rel
+                st_f = os.lstat(cand)
+                if stat.S_ISLNK(st_f.st_mode) or bool(
+                    getattr(st_f, "st_file_attributes", 0) & 0x400
+                ):
+                    cand = cand.resolve()
+                    if not cand.is_relative_to(root_resolved):
+                        raw_cache[rel] = None
+                        return None
+                raw_cache[rel] = cand.read_bytes() if stat.S_ISREG(cand.stat().st_mode) else None
             except OSError:
                 raw_cache[rel] = None
         return raw_cache[rel]
@@ -397,39 +441,48 @@ def _enrich_occurrence_spans(
         if not sites:
             continue
         expanded: list[CallSiteRecord] = []
+        changed = False
         for site in sites:
             if site.start_col is not None and site.end_col is not None:
                 expanded.append(site)
                 continue
-            raw = _get_raw(site.file)
+            rel = site.file
+            raw = raw_cache[rel] if rel in raw_cache else _get_raw(rel)
             if raw is None:
                 expanded.append(site)
                 continue
-            spans: list[tuple[int, int]] = []
-            if site.file.endswith(".py"):
-                if site.file not in py_cache:
-                    if any(name.encode("utf-8") in raw for name in target_names):
-                        py_cache[site.file] = _py_occurrence_spans(raw, target_names)
-                    else:
-                        py_cache[site.file] = ({}, {})
-                calls_map, refs_map = py_cache[site.file]
-                spans = sorted(set(calls_map.get(site.line, [])))
-                if not spans and site.edge_type != "call":
-                    spans = sorted(set(refs_map.get(site.line, [])))
-            if not spans:
-                if site.file not in lines_cache:
-                    lines_cache[site.file] = raw.splitlines()
-                file_lines = lines_cache[site.file]
-                if 1 <= site.line <= len(file_lines):
-                    spans = _bytes_occurrence_spans(file_lines[site.line - 1], target_names)
+            cache_k = (rel, site.line, site.edge_type)
+            spans = span_cache.get(cache_k)
+            if spans is None:
+                spans = []
+                if rel.endswith(".py"):
+                    if rel not in py_cache:
+                        if any(tb in raw for tb in target_bytes):
+                            py_cache[rel] = _py_occurrence_spans(raw, target_names)
+                        else:
+                            py_cache[rel] = ({}, {})
+                    calls_map, refs_map = py_cache[rel]
+                    spans = sorted(set(calls_map.get(site.line, [])))
+                    if not spans and site.edge_type != "call":
+                        spans = sorted(set(refs_map.get(site.line, [])))
+                if not spans:
+                    if rel not in lines_cache:
+                        lines_cache[rel] = raw.splitlines()
+                    file_lines = lines_cache[rel]
+                    if 1 <= site.line <= len(file_lines):
+                        lb = file_lines[site.line - 1]
+                        if lb:
+                            spans = [(m.start(), m.end()) for m in byte_pattern.finditer(lb)]
+                span_cache[cache_k] = spans
             if spans:
+                changed = True
                 for s_col, e_col in spans:
                     expanded.append(
                         CallSiteRecord(
                             confidence=site.confidence,
                             depth=site.depth,
                             edge_type=site.edge_type,
-                            file=site.file,
+                            file=rel,
                             line=site.line,
                             start_col=s_col,
                             end_col=e_col,
@@ -437,7 +490,8 @@ def _enrich_occurrence_spans(
                     )
             else:
                 expanded.append(site)
-        entry.sites = merge_call_sites(expanded)
+        if changed:
+            entry.sites = merge_call_sites(expanded)
 
 
 def _compute_blast_radius_full(

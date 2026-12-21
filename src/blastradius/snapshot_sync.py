@@ -190,3 +190,141 @@ def sync_file_facts(
         stale_files=stale_files,
         lkg_warnings=lkg_warnings,
     )
+
+
+def try_build_from_prebuilt_or_inc(
+    *,
+    repo_root: Path,
+    file_facts: Mapping[str, FileFacts],
+    prior_hashes: dict[str, str],
+    effective_hashes: dict[str, str],
+    facts_digest: str,
+    config_digest: str,
+    changed: set[str],
+    deleted: set[str],
+    disk_flags: dict[str, int],
+    prior_resolution: Any,
+    prior_ownership: Any,
+    prior_prebuilt: dict[str, Any] | None,
+    prior_config_matches: bool,
+    cache_write_ok: bool,
+    build_graph_fn: Any,
+    load_resolved_fn: Any,
+    save_resolved_fn: Any,
+    digest_fn: Any,
+    resolve_inc_fn: Any,
+    serialize_fn: Any,
+    cached_graph: Any,
+    save_delta_fn: Any,
+    current_config_hashes: dict[str, str] | None = None,
+) -> tuple[Any | None, bool]:
+    """Load cached prebuilt graph or run incremental update, flagging corruption."""
+    forced_corrupt = False
+    try:
+        loaded = load_resolved_fn(
+            repo_root, facts_digest, config_digest, return_prebuilt=True, skip_edges=True
+        )
+        if loaded is not None:
+            res, own, prebuilt = loaded
+            return build_graph_fn(
+                res, file_facts, repo_root, ownership_index=own, prebuilt_graph=prebuilt
+            ), False
+        head_loaded = load_resolved_fn(
+            repo_root, facts_digest, config_digest,
+            baseline=True, return_prebuilt=True, skip_edges=True,
+        )
+        if head_loaded is not None:
+            if cache_write_ok:
+                save_delta_fn(
+                    repo_root,
+                    copy_slots_from=[
+                        ("latest", "clean_head"),
+                        ("latest_edges", "clean_head_edges"),
+                    ],
+                    expected_facts_digest=facts_digest,
+                )
+            res, own, prebuilt = head_loaded
+            return build_graph_fn(
+                res, file_facts, repo_root, ownership_index=own, prebuilt_graph=prebuilt
+            ), False
+        from blastradius.sqlite_cache import load_sqlite_head_meta
+
+        head_meta = load_sqlite_head_meta(repo_root)
+        inc_changed, inc_deleted, inc_prior_cfg = changed, deleted, prior_config_matches
+        if (changed or deleted) and (
+            prior_resolution is None or prior_prebuilt is None or not prior_resolution.edges
+        ):
+            p_loaded = load_resolved_fn(
+                repo_root, digest_fn(prior_hashes.items()), config_digest, return_prebuilt=True,
+            )
+            if p_loaded is not None:
+                prior_resolution, prior_ownership, prior_prebuilt = p_loaded
+        if (
+            (prior_resolution is None or not prior_resolution.edges)
+            and head_meta is not None
+            and head_meta.get("config_digest") == config_digest
+            and isinstance(head_meta.get("hashes"), dict)
+            and isinstance(head_meta.get("facts_digest"), str)
+        ):
+            hh: dict[str, str] = head_meta["hashes"]
+            d_chg = {
+                p for p in effective_hashes
+                if hh.get(p) != effective_hashes[p]
+            }
+            d_del = set(hh) - set(effective_hashes)
+            if 0 < len(d_chg | d_del) <= 50:
+                h_loaded = load_resolved_fn(
+                    repo_root, head_meta["facts_digest"], config_digest,
+                    baseline=True, return_prebuilt=True,
+                )
+                if h_loaded is not None:
+                    prior_resolution, prior_ownership, prior_prebuilt = h_loaded
+                    inc_changed, inc_deleted, inc_prior_cfg = d_chg, d_del, True
+        if prior_prebuilt is None and cached_graph is not None:
+            prior_prebuilt = serialize_fn(cached_graph)
+        inc = (
+            resolve_inc_fn(
+                repo_root, file_facts, prior_resolution, prior_ownership, prior_prebuilt,
+                inc_changed, inc_deleted, effective_hashes, disk_flags,
+                prior_config_matches=inc_prior_cfg,
+            )
+            if prior_resolution is not None and prior_ownership is not None
+            else None
+        )
+        if inc is not None:
+            res, own, updated_prebuilt = inc
+            graph = build_graph_fn(
+                res, file_facts, repo_root, ownership_index=own, prebuilt_graph=updated_prebuilt,
+            )
+            if isinstance(file_facts, LazyFileFactsMap) and file_facts._corrupt_detected:
+                mat_facts = file_facts.materialize_all()
+                re_facts = {p: (effective_hashes[p], mat_facts[p]) for p in mat_facts}
+                save_delta_fn(
+                    repo_root, changed_facts=re_facts, reset_all=True, facts_digest=facts_digest
+                )
+            if cache_write_ok and head_meta is None:
+                pb = updated_prebuilt or serialize_fn(graph)
+                save_resolved_fn(
+                    repo_root, facts_digest, config_digest, res, graph._ownership_index,
+                    prebuilt_graph=pb,
+                )
+            return graph, False
+        from blastradius.config_invalidation import try_scoped_config_or_proxy_refresh
+
+        scoped_graph = try_scoped_config_or_proxy_refresh(
+            repo_root=repo_root,
+            file_facts=file_facts,
+            effective_hashes=effective_hashes,
+            disk_flags=disk_flags,
+            head_meta=head_meta,
+            cur_cfg_hashes=current_config_hashes,
+            prior_prebuilt=prior_prebuilt,
+            load_resolved_fn=load_resolved_fn,
+            build_graph_fn=build_graph_fn,
+        )
+        if scoped_graph is not None:
+            return scoped_graph, False
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+        print(f"[blastradius] warning: {exc}; rebuilding snapshot", file=sys.stderr)
+        forced_corrupt = True
+    return None, forced_corrupt

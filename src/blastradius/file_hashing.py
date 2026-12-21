@@ -63,7 +63,8 @@ def _hash_one_file(
         size = int(st.st_size)
         if size > MAX_FILE_BYTES:
             return (rel, fpath, mtime_ns, size, f"oversized:{size}", None)
-        raw = checked_path.read_bytes()
+        with open(checked_path, "rb") as fh:
+            raw = fh.read()
         return (rel, fpath, mtime_ns, size, hashlib.sha256(raw).hexdigest(), raw)
     except OSError as exc:
         print(f"[blastradius] warning: cannot hash {rel}: {exc}", file=sys.stderr)
@@ -128,12 +129,13 @@ def _iter_git_paths_fast(
         parts = rel.split("/")
         if any(seg in ("", ".", "..") for seg in parts):
             continue
-        if any(should_skip_dir(seg) for seg in parts[:-1]):
-            continue
         parent_rel = rel.rsplit("/", 1)[0] if "/" in rel else ""
         pok = parent_ok_cache.get(parent_rel)
         if pok is None:
-            pok = _parent_ok(parts)
+            pok = (
+                not any(should_skip_dir(seg) for seg in parts[:-1])
+                and _parent_ok(parts)
+            )
             parent_ok_cache[parent_rel] = pok
         if not pok:
             continue
@@ -142,8 +144,16 @@ def _iter_git_paths_fast(
     return out
 
 
+_FILE_DIGEST = getattr(hashlib, "file_digest", None)
+
+
 def _hash_one_rel(
-    rel: str, fpath: Path, repo_root_resolved: Path
+    rel: str,
+    fpath: Path,
+    repo_root_resolved: Path,
+    *,
+    want_bytes: bool = False,
+    known_hash: str | None = None,
 ) -> tuple[str, Path, int, int, str, bytes | None] | None:
     try:
         st = os.lstat(fpath)
@@ -163,8 +173,22 @@ def _hash_one_rel(
         size = int(st.st_size)
         if size > MAX_FILE_BYTES:
             return (rel, fpath, mtime_ns, size, f"oversized:{size}", None)
-        raw = checked_path.read_bytes()
-        return (rel, fpath, mtime_ns, size, hashlib.sha256(raw).hexdigest(), raw)
+        if size <= 262_144:
+            with open(checked_path, "rb", buffering=0) as fh:
+                raw = fh.read()
+            digest = hashlib.sha256(raw).hexdigest()
+            kept = raw if (want_bytes and digest != known_hash) else None
+            return (rel, fpath, mtime_ns, size, digest, kept)
+        with open(checked_path, "rb") as fh:
+            if _FILE_DIGEST is not None and (not want_bytes or known_hash is not None):
+                digest = _FILE_DIGEST(fh, "sha256").hexdigest()
+                if not want_bytes or digest == known_hash:
+                    return (rel, fpath, mtime_ns, size, digest, None)
+                fh.seek(0)
+            raw = fh.read()
+        digest = hashlib.sha256(raw).hexdigest()
+        kept = raw if (want_bytes and digest != known_hash) else None
+        return (rel, fpath, mtime_ns, size, digest, kept)
     except OSError as exc:
         print(f"[blastradius] warning: cannot hash {rel}: {exc}", file=sys.stderr)
         return None
@@ -176,27 +200,39 @@ def collect_current_file_states(
     bytes_out: dict[str, bytes] | None = None,
     known_hashes: Mapping[str, str] | None = None,
     config_paths_out: list[Path] | None = None,
+    prelisted_rel_paths: list[tuple[str, Path]] | None = None,
 ) -> tuple[dict[str, str], dict[str, Path], dict[str, tuple[int, int, str]]]:
     """Collect exact SHA-256 content hashes and paths in parallel."""
     hashes: dict[str, str] = {}
     paths: dict[str, Path] = {}
     stats: dict[str, tuple[int, int, str]] = {}
     repo_root_resolved = repo_root.resolve()
-    rel_paths = _iter_git_paths_fast(repo_root, repo_root_resolved, config_paths_out)
+    rel_paths = (
+        prelisted_rel_paths
+        if prelisted_rel_paths is not None
+        else _iter_git_paths_fast(repo_root, repo_root_resolved, config_paths_out)
+    )
     if rel_paths is None:
         rel_paths = [(posix_rel(fp, repo_root), fp) for fp in iter_source_files(repo_root)]
-    if len(rel_paths) >= 64:
-        workers = min(4, os.cpu_count() or 4)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(
-                pool.map(
-                    lambda item: _hash_one_rel(item[0], item[1], repo_root_resolved),
-                    rel_paths,
-                    chunksize=32,
-                )
+    want_bytes = bytes_out is not None
+    def _hash_chunk(
+        chunk: list[tuple[str, Path]],
+    ) -> list[tuple[str, Path, int, int, str, bytes | None] | None]:
+        return [
+            _hash_one_rel(
+                rel, fp, repo_root_resolved, want_bytes=want_bytes,
+                known_hash=known_hashes.get(rel) if known_hashes is not None else None,
             )
+            for rel, fp in chunk
+        ]
+
+    if len(rel_paths) >= 64:
+        workers = min(8, os.cpu_count() or 4)
+        chunks = [rel_paths[i::workers] for i in range(workers) if rel_paths[i::workers]]
+        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+            results = [item for sub in pool.map(_hash_chunk, chunks) for item in sub]
     else:
-        results = [_hash_one_rel(rel, fp, repo_root_resolved) for rel, fp in rel_paths]
+        results = _hash_chunk(rel_paths)
 
     for item in results:
         if item is None:
@@ -205,11 +241,7 @@ def collect_current_file_states(
         hashes[rel] = file_hash
         paths[rel] = fpath
         stats[rel] = (mtime_ns, size, file_hash)
-        if (
-            bytes_out is not None
-            and raw is not None
-            and (known_hashes is None or known_hashes.get(rel) != file_hash)
-        ):
+        if bytes_out is not None and raw is not None:
             bytes_out[rel] = raw
     return hashes, paths, stats
 

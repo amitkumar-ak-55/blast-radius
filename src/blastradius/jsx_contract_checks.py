@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import tree_sitter
 
 from blastradius.ts_parser import parse_ts_tree
+from blastradius.tsx_barrel_helpers import collect_barrel_reexports, collect_consumer_jsx_calls
 from blastradius.tsx_type_props import (
     TsxTypeContext,
     collect_file_types,
@@ -96,12 +98,16 @@ def _collect_jsx_components(
     filepath: str,
     source: str,
     extra_sources: dict[str, str] | None = None,
+    ts_configs: tuple[Any, ...] = (),
 ) -> dict[str, _JsxPropsContract]:
     src = source.encode("utf-8")
     tree = parse_ts_tree(filepath, src)
     extra = extra_sources or {}
-    local_decls, imported, _ = collect_file_types(filepath, tree, src, extra)
-    type_ctx = TsxTypeContext(filepath, src, local_decls, imported, extra, {})
+    local_decls, imported, _ = collect_file_types(filepath, tree, src, extra, ts_configs)
+    reexp, stars = collect_barrel_reexports(filepath, tree, src, extra, ts_configs)
+    type_ctx = TsxTypeContext(
+        filepath, src, local_decls, imported, extra, {}, ts_configs, reexp, tuple(stars)
+    )
     out: dict[str, _JsxPropsContract] = {}
     default_refs: list[str] = []
     export_aliases: list[tuple[str, str]] = []
@@ -197,147 +203,144 @@ def check_jsx_prop_contracts(
     *,
     old_type_sources: dict[str, str] | None = None,
     new_type_sources: dict[str, str] | None = None,
+    old_consumer_sources: Mapping[str, str] | None = None,
+    module_namespaces: Mapping[str, dict[str, str]] | None = None,
+    ts_configs: list[Any] | tuple[Any, ...] = (),
+    consumer_filter: set[str] | None = None,
 ) -> list[ContractFinding]:
     """Check closed-type TSX prop contracts and untyped JSX unused-prop observations."""
     from blastradius.contract_checks import ContractFinding
 
-    old_comps = _collect_jsx_components(producer_file, old_src, old_type_sources)
-    new_comps = _collect_jsx_components(producer_file, new_src, new_type_sources)
+    cfgs = tuple(ts_configs)
+    old_comps = _collect_jsx_components(producer_file, old_src, old_type_sources, cfgs)
+    new_comps = _collect_jsx_components(producer_file, new_src, new_type_sources, cfgs)
     findings: list[ContractFinding] = []
     for cfile, csrc in sorted(consumer_sources.items()):
+        if consumer_filter is not None and cfile not in consumer_filter:
+            continue
         cmap = {
             loc: orig
             for loc, (tgt, orig) in imported_components.get(cfile, {}).items()
             if tgt == producer_file
         }
-        if not cmap:
+        ns_map = {
+            ns: tgt
+            for ns, tgt in (module_namespaces or {}).get(cfile, {}).items()
+            if tgt == producer_file
+        }
+        if not cmap and not ns_map:
             continue
-        raw = csrc.encode("utf-8")
-        stack = [parse_ts_tree(cfile, raw).root_node]
-        while stack:
-            n = stack.pop()
-            open_node: tree_sitter.Node | None = None
-            has_jsx_children = False
-            if n.type == "jsx_element":
-                for ch in n.children:
-                    if ch.type == "jsx_opening_element" and open_node is None:
-                        open_node = ch
-                    elif ch.type in (
-                        "jsx_element",
-                        "jsx_self_closing_element",
-                        "jsx_expression",
-                        "jsx_fragment",
-                    ):
-                        has_jsx_children = True
-                    elif ch.type == "jsx_text" and ts_node_text(ch, raw).strip():
-                        has_jsx_children = True
-            elif n.type == "jsx_self_closing_element":
-                open_node = n
 
-            if open_node is not None and (nm := open_node.child_by_field_name("name")):
-                if (loc := ts_node_text(nm, raw)) in cmap:
-                    orig, ln = cmap[loc], open_node.start_point[0] + 1
-                    ev = {"component": orig, "producer_file": producer_file}
-                    old_c, new_c = old_comps.get(orig), new_comps.get(orig)
-                    if old_c is not None and new_c is None:
+        def _resolve_tag(
+            loc: str,
+            _cmap: dict[str, str] = cmap,
+            _ns_map: dict[str, str] = ns_map,
+        ) -> str | None:
+            if loc in _cmap:
+                return _cmap[loc]
+            if "." in loc:
+                ns, comp_nm = loc.split(".", 1)
+                if ns in _ns_map:
+                    return comp_nm
+            return None
+
+        old_calls_by_orig: dict[str, list[tuple[bool, frozenset[str]]]] = {}
+        if old_consumer_sources is not None and cfile in old_consumer_sources:
+            for o_loc, _oln, o_sp, o_passed in collect_consumer_jsx_calls(
+                cfile, old_consumer_sources[cfile]
+            ):
+                if (o_orig := _resolve_tag(o_loc)) is not None:
+                    old_calls_by_orig.setdefault(o_orig, []).append((o_sp, o_passed))
+
+        seen_idx: dict[str, int] = {}
+        for loc, ln, has_sp, passed in collect_consumer_jsx_calls(cfile, csrc):
+            if (orig := _resolve_tag(loc)) is None:
+                continue
+            call_idx = seen_idx.get(orig, 0)
+            seen_idx[orig] = call_idx + 1
+            ev = {"component": orig, "producer_file": producer_file}
+            old_c, new_c = old_comps.get(orig), new_comps.get(orig)
+            if old_c is not None and new_c is None:
+                findings.append(
+                    ContractFinding(
+                        "jsx_props",
+                        "confirmed_break" if old_c.kind == "closed" else "indeterminate",
+                        cfile,
+                        ln,
+                        f"deleted component {orig!r} in {producer_file}",
+                        ev,
+                    )
+                )
+            elif old_c is not None and new_c is not None:
+                if has_sp or "indeterminate" in (old_c.kind, new_c.kind):
+                    rsn = (
+                        "jsx_spread"
+                        if has_sp
+                        else (new_c.reason or old_c.reason or "indeterminate_props")
+                    )
+                    findings.append(
+                        ContractFinding("jsx_props", "indeterminate", cfile, ln, rsn, ev)
+                    )
+                elif new_c.kind == "untyped":
+                    dropped = sorted(
+                        p for p in passed if p in old_c.read_props and p not in new_c.read_props
+                    )
+                    if dropped:
+                        findings.append(
+                            ContractFinding(
+                                "unused_prop_observation",
+                                "indeterminate",
+                                cfile,
+                                ln,
+                                f"prop(s) {dropped} no longer read",
+                                {**ev, "unused_props": dropped},
+                            )
+                        )
+                    else:
+                        findings.append(
+                            ContractFinding(
+                                "jsx_props", "compatible", cfile, ln, "untyped_jsx_compatible", ev
+                            )
+                        )
+                elif old_c.kind == "closed" and new_c.kind == "closed":
+                    old_list = old_calls_by_orig.get(orig)
+                    if old_list is not None:
+                        if call_idx < len(old_list):
+                            o_sp, o_passed = old_list[call_idx]
+                            old_ok = not o_sp and (
+                                old_c.required.issubset(o_passed)
+                                and o_passed.issubset(old_c.allowed)
+                            )
+                        else:
+                            # Newly added JSX element in edited consumer.
+                            old_ok = True
+                    else:
+                        old_ok = old_c.required.issubset(passed) and passed.issubset(old_c.allowed)
+                    rem = sorted(passed - new_c.allowed)
+                    miss = sorted(new_c.required - passed)
+                    if old_ok and (rem or miss):
+                        msg = "; ".join(
+                            ([f"removed {rem}"] if rem else [])
+                            + ([f"missing {miss}"] if miss else [])
+                        )
+                        findings.append(
+                            ContractFinding("jsx_props", "confirmed_break", cfile, ln, msg, ev)
+                        )
+                    elif not rem and not miss:
+                        findings.append(
+                            ContractFinding(
+                                "jsx_props", "compatible", cfile, ln, "jsx_props_compatible", ev
+                            )
+                        )
+                    else:
                         findings.append(
                             ContractFinding(
                                 "jsx_props",
-                                "confirmed_break" if old_c.kind == "closed" else "indeterminate",
+                                "indeterminate",
                                 cfile,
                                 ln,
-                                f"deleted component {orig!r} in {producer_file}",
+                                "pre_existing_mismatch",
                                 ev,
                             )
                         )
-                    elif old_c is not None and new_c is not None:
-                        has_sp = any(
-                            c.type == "jsx_expression" and "..." in ts_node_text(c, raw)
-                            for c in open_node.children
-                        )
-                        passed = {
-                            ts_node_text(ch.named_children[0], raw)
-                            for ch in open_node.children
-                            if ch.type == "jsx_attribute"
-                            and ch.named_children
-                            and ts_node_text(ch.named_children[0], raw) not in ("key", "ref")
-                        }
-                        if has_jsx_children:
-                            passed.add("children")
-                        if has_sp or "indeterminate" in (old_c.kind, new_c.kind):
-                            rsn = (
-                                "jsx_spread"
-                                if has_sp
-                                else (new_c.reason or old_c.reason or "indeterminate_props")
-                            )
-                            findings.append(
-                                ContractFinding("jsx_props", "indeterminate", cfile, ln, rsn, ev)
-                            )
-                        elif new_c.kind == "untyped":
-                            dropped = sorted(
-                                p
-                                for p in passed
-                                if p in old_c.read_props and p not in new_c.read_props
-                            )
-                            if dropped:
-                                findings.append(
-                                    ContractFinding(
-                                        "unused_prop_observation",
-                                        "indeterminate",
-                                        cfile,
-                                        ln,
-                                        f"prop(s) {dropped} no longer read",
-                                        {**ev, "unused_props": dropped},
-                                    )
-                                )
-                            else:
-                                findings.append(
-                                    ContractFinding(
-                                        "jsx_props",
-                                        "compatible",
-                                        cfile,
-                                        ln,
-                                        "untyped_jsx_compatible",
-                                        ev,
-                                    )
-                                )
-                        elif old_c.kind == "closed" and new_c.kind == "closed":
-                            old_ok = (
-                                old_c.required.issubset(passed) and passed.issubset(old_c.allowed)
-                            )
-                            rem = sorted(passed - new_c.allowed)
-                            miss = sorted(new_c.required - passed)
-                            if old_ok and (rem or miss):
-                                msg = "; ".join(
-                                    ([f"removed {rem}"] if rem else [])
-                                    + ([f"missing {miss}"] if miss else [])
-                                )
-                                findings.append(
-                                    ContractFinding(
-                                        "jsx_props", "confirmed_break", cfile, ln, msg, ev
-                                    )
-                                )
-                            elif not rem and not miss:
-                                findings.append(
-                                    ContractFinding(
-                                        "jsx_props",
-                                        "compatible",
-                                        cfile,
-                                        ln,
-                                        "jsx_props_compatible",
-                                        ev,
-                                    )
-                                )
-                            else:
-                                findings.append(
-                                    ContractFinding(
-                                        "jsx_props",
-                                        "indeterminate",
-                                        cfile,
-                                        ln,
-                                        "pre_existing_mismatch",
-                                        ev,
-                                    )
-                                )
-            stack.extend(reversed(n.children))
     return findings

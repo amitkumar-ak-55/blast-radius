@@ -311,10 +311,12 @@ def _extract_fetch_method(args: tree_sitter.Node, src_bytes: bytes) -> str:
         if key_node is None or val_node is None:
             continue
         key = _strip_quotes(_node_text(key_node, src_bytes)).strip()
-        if key == "method" and val_node.type == "string":
-            meth = _strip_quotes(_node_text(val_node, src_bytes)).strip().upper()
-            if meth in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}:
-                return meth
+        if key == "method":
+            if val_node.type == "string":
+                meth = _strip_quotes(_node_text(val_node, src_bytes)).strip().upper()
+                if meth in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}:
+                    return meth
+            return "ANY"
     return "ANY"
 
 

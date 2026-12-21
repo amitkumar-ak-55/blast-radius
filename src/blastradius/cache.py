@@ -92,7 +92,7 @@ def load_cache(repo_root: Path) -> dict[str, Any]:
         if cache_path.is_file():
             data = decode_binary_payload(cache_path.read_bytes(), CACHE_MAGIC, _CACHE_VERSION)
             return data if isinstance(data, dict) else {}
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
         print(f"[blastradius] warning: cannot read cache: {exc}", file=sys.stderr)
         return {}
     from blastradius.sqlite_cache import LazyFileFactsMap, load_sqlite_index
@@ -214,45 +214,169 @@ def load_resolved_snapshot(
     baseline: bool = False,
     return_prebuilt: bool = False,
     skip_edges: bool = False,
+    allow_sidecars: bool = True,
 ) -> Any:
     """Load persisted ``ResolutionResult`` + ``OwnershipIndex`` when digests match."""
-    from blastradius.sqlite_cache import load_sqlite_resolved
+    from blastradius.canonical_edges import unpack_canonical_edges
+    from blastradius.sqlite_cache import check_sqlite_slot_exists, load_sqlite_resolved
+    from blastradius.sqlite_errors import CORRUPT_DECODE_EXCS, CacheCorruptionError
 
     slot = "clean_head" if baseline else "latest"
-    sq_data = load_sqlite_resolved(repo_root, slot, facts_digest, config_digest)
+    edges_slot = "clean_head_edges" if baseline else "latest_edges"
+    edges_digest = f"{facts_digest}:edges"
+    sq_data = load_sqlite_resolved(
+        repo_root, slot, facts_digest, config_digest, allow_sidecars=allow_sidecars
+    )
     if sq_data is not None:
         try:
-            if not skip_edges and not sq_data.get("edges"):
-                edges_slot = "clean_head_edges" if baseline else "latest_edges"
+            prebuilt = sq_data.get("prebuilt_graph")
+            if isinstance(prebuilt, dict) and "node_file_table" in prebuilt:
+                nft = prebuilt.pop("node_file_table")
+                if not isinstance(nft, list):
+                    raise CacheCorruptionError("corrupt node_file_table")
+                for row in prebuilt.get("node_rows", ()):
+                    if isinstance(row, list) and len(row) > 1 and isinstance(row[1], int):
+                        if not (0 <= row[1] < len(nft)):
+                            raise CacheCorruptionError("node_file_table index out of range")
+                        row[1] = nft[row[1]]
+            counts = sq_data.get("expected_edge_counts")
+            edges_sha256 = str(sq_data.get("edges_sha256", ""))
+            pre_edges = None
+            if return_prebuilt and skip_edges and isinstance(prebuilt, dict) and edges_sha256:
+                if not check_sqlite_slot_exists(
+                    repo_root,
+                    edges_slot,
+                    edges_digest,
+                    config_digest,
+                    allow_sidecars=allow_sidecars,
+                    expected_sha256=edges_sha256,
+                ):
+                    raise CacheCorruptionError(f"missing or corrupt sqlite edge slot {edges_slot}")
+
+                def _load_edges(
+                    r: Path = repo_root,
+                    s: str = edges_slot,
+                    d: str = edges_digest,
+                    c: str = config_digest,
+                    pb: dict[str, Any] = prebuilt,
+                    cnt: dict[str, int] | None = counts,
+                    asc: bool = allow_sidecars,
+                ) -> dict[str, Any]:
+                    ed = load_sqlite_resolved(
+                        r, s, d, c, allow_sidecars=asc, raise_on_corrupt=True
+                    )
+                    if ed is None:
+                        raise CacheCorruptionError(f"missing sqlite edge slot {s}")
+                    unpack_canonical_edges(ed, pb, cnt, build_res_edges=False)
+                    return ed
+
+                prebuilt["_lazy_edges_loader"] = _load_edges
+            elif return_prebuilt or not skip_edges:
                 ed_data = load_sqlite_resolved(
-                    repo_root, edges_slot, f"{facts_digest}:edges", config_digest
+                    repo_root,
+                    edges_slot,
+                    edges_digest,
+                    config_digest,
+                    allow_sidecars=allow_sidecars,
+                    raise_on_corrupt=True,
                 )
-                if ed_data is not None and "edges" in ed_data:
+                if ed_data is None:
+                    raise CacheCorruptionError(f"missing sqlite edge slot {edges_slot}")
+                if "candidate_targets" in ed_data:
+                    sq_data["candidate_targets"] = ed_data["candidate_targets"]
+                if "unresolved_imports" in ed_data:
+                    sq_data["unresolved_imports"] = ed_data["unresolved_imports"]
+                if "reexport_importers" in ed_data:
+                    sq_data["reexport_importers"] = ed_data["reexport_importers"]
+                if isinstance(prebuilt, dict):
+                    pre_edges = unpack_canonical_edges(
+                        ed_data, prebuilt, counts, build_res_edges=not skip_edges
+                    )
+                elif "edges" in ed_data:
                     sq_data["edges"] = ed_data["edges"]
                     if "edge_strings" in ed_data:
                         sq_data["edge_strings"] = ed_data["edge_strings"]
-                    if "candidate_targets" in ed_data:
-                        sq_data["candidate_targets"] = ed_data["candidate_targets"]
-                    if "unresolved_imports" in ed_data:
-                        sq_data["unresolved_imports"] = ed_data["unresolved_imports"]
+                else:
+                    raise CacheCorruptionError("missing canonical edge payload")
+            elif isinstance(prebuilt, dict) and not check_sqlite_slot_exists(
+                repo_root,
+                edges_slot,
+                edges_digest,
+                config_digest,
+                allow_sidecars=allow_sidecars,
+                expected_sha256=edges_sha256,
+            ):
+                raise CacheCorruptionError(f"missing sqlite edge slot {edges_slot}")
+
             res_own = deserialize_resolved_snapshot(
-                sq_data, facts_digest, config_digest, skip_edges=skip_edges
+                sq_data, facts_digest, config_digest, skip_edges=skip_edges, pre_edges=pre_edges
             )
             if res_own is not None:
-                if return_prebuilt:
-                    prebuilt = sq_data.get("prebuilt_graph")
-                    if isinstance(prebuilt, dict) and "edge_rows" not in prebuilt:
-                        ge_slot = "clean_head_graph_edges" if baseline else "latest_graph_edges"
-                        ge_digest = f"{facts_digest}:gedges"
-                        prebuilt["_lazy_edges_loader"] = (
-                            lambda r=repo_root, s=ge_slot, d=ge_digest, c=config_digest: (
-                                load_sqlite_resolved(r, s, d, c)
-                            )
+                if return_prebuilt and skip_edges and isinstance(prebuilt, dict) and edges_sha256:
+                    res_obj = res_own[0]
+
+                    def _load_raw_edges(
+                        r: Path = repo_root,
+                        s: str = edges_slot,
+                        d: str = edges_digest,
+                        c: str = config_digest,
+                        pb: dict[str, Any] = prebuilt,
+                        cnt: dict[str, int] | None = counts,
+                        asc: bool = allow_sidecars,
+                        ro: Any = res_obj,
+                    ) -> dict[str, Any]:
+                        cached_b = getattr(ro, "_raw_edge_bundle", None)
+                        if isinstance(cached_b, dict):
+                            return cached_b
+                        ed = load_sqlite_resolved(
+                            r, s, d, c, allow_sidecars=asc, raise_on_corrupt=True
                         )
+                        if ed is None:
+                            raise CacheCorruptionError(f"missing sqlite edge slot {s}")
+                        unpack_canonical_edges(ed, pb, cnt, build_res_edges=False)
+                        if "candidate_targets" in ed:
+                            object.__setattr__(
+                                ro, "candidate_targets",
+                                {
+                                    str(k): [(str(n), str(f)) for n, f in v]
+                                    for k, v in ed["candidate_targets"].items()
+                                },
+                            )
+                        if "unresolved_imports" in ed:
+                            object.__setattr__(
+                                ro, "unresolved_imports",
+                                {
+                                    str(k): tuple(str(x) for x in v)
+                                    for k, v in ed["unresolved_imports"].items()
+                                },
+                            )
+                        if "reexport_importers" in ed:
+                            object.__setattr__(
+                                ro, "reexport_importers",
+                                {
+                                    str(k): tuple(str(x) for x in v)
+                                    for k, v in ed["reexport_importers"].items()
+                                },
+                            )
+                        bundle = {
+                            "node_ids": pb["node_ids"],
+                            "node_rows": pb["node_rows"],
+                            "file_table": pb["file_table"],
+                            "edge_rows": pb["edge_rows"],
+                            "candidate_sources": pb["candidate_sources"],
+                            "extra_res_edges": ed.get("extra_res_edges", []),
+                        }
+                        object.__setattr__(ro, "_raw_edge_bundle", bundle)
+                        return bundle
+
+                    object.__setattr__(res_obj, "_lazy_raw_edges_loader", _load_raw_edges)
+                if return_prebuilt:
                     return res_own[0], res_own[1], prebuilt
                 return res_own
-        except (KeyError, TypeError, ValueError) as exc:
-            print(f"[blastradius] warning: invalid sqlite resolved cache: {exc}", file=sys.stderr)
+        except CacheCorruptionError:
+            raise
+        except CORRUPT_DECODE_EXCS as exc:
+            raise CacheCorruptionError(f"invalid sqlite resolved cache: {exc}") from exc
 
     try:
         res_path = contained_cache_path(
@@ -268,7 +392,7 @@ def load_resolved_snapshot(
         if res_own is not None and return_prebuilt:
             return res_own[0], res_own[1], data.get("prebuilt_graph")
         return res_own
-    except (OSError, KeyError, TypeError, ValueError) as exc:
+    except (OSError, KeyError, TypeError, ValueError, IndexError) as exc:
         print(f"[blastradius] warning: cannot read resolved cache: {exc}", file=sys.stderr)
         return None
 
@@ -309,60 +433,67 @@ def save_resolved_snapshot(
     *,
     prebuilt_graph: dict[str, Any] | None = None,
 ) -> bool:
-    """Atomically persist compact ``ResolutionResult`` + ``OwnershipIndex`` to ``cache.sqlite``."""
+    """Atomically persist compact ``ResolutionResult`` + unified edge store to ``cache.sqlite``."""
     import lzma
     import zlib
+    from blastradius.canonical_edges import pack_canonical_edges
+    from blastradius.resolved_codec import _pack_edge
     from blastradius.sqlite_cache import save_sqlite_delta
 
     try:
-        payload = serialize_resolved_snapshot(facts_digest, config_digest, resolution, ownership)
+        payload = serialize_resolved_snapshot(
+            facts_digest,
+            config_digest,
+            resolution,
+            ownership,
+            include_edges=(prebuilt_graph is None),
+        )
         edges_list = payload.pop("edges", [])
         cand_targets = payload.pop("candidate_targets", {})
         unres_imports = payload.pop("unresolved_imports", {})
-        graph_edges_payload: dict[str, Any] | None = None
+        reexp_imps = payload.pop("reexport_importers", {})
         if prebuilt_graph is not None:
             pb_copy = dict(prebuilt_graph)
-            graph_edges_payload = {
-                "file_table": pb_copy.pop("file_table", []),
-                "edge_rows": pb_copy.pop("edge_rows", []),
-                "candidate_sources": pb_copy.pop("candidate_sources", {}),
-            }
+            pb_copy.pop("file_table", None)
+            pb_copy.pop("edge_rows", None)
+            pb_copy.pop("candidate_sources", None)
+            edge_payload, counts = pack_canonical_edges(resolution, prebuilt_graph, _pack_edge)
+            nft: list[str] = []
+            nft_idx: dict[str, int] = {}
+            compact_nodes: list[list[Any]] = []
+            for row in pb_copy.get("node_rows", ()):
+                fp = str(row[1])
+                fi = nft_idx.get(fp)
+                if fi is None:
+                    fi = len(nft)
+                    nft_idx[fp] = fi
+                    nft.append(fp)
+                compact_nodes.append([row[0], fi, *row[2:]])
+            pb_copy["node_file_table"] = nft
+            pb_copy["node_rows"] = compact_nodes
             payload["prebuilt_graph"] = pb_copy
-        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        ok = save_sqlite_delta(
-            repo_root,
-            resolved_slot=("latest", facts_digest, config_digest, zlib.compress(raw, level=9)),
+            payload["expected_edge_counts"] = counts
+        else:
+            edge_payload = _intern_edges_payload(edges_list)
+            edge_payload["candidate_targets"] = cand_targets
+            edge_payload["unresolved_imports"] = unres_imports
+            edge_payload["reexport_importers"] = reexp_imps
+
+        edges_raw = json.dumps(edge_payload, separators=(",", ":"), ensure_ascii=False).encode(
+            "utf-8"
         )
-        if ok and graph_edges_payload is not None:
-            ge_raw = json.dumps(
-                graph_edges_payload, separators=(",", ":"), ensure_ascii=False
-            ).encode("utf-8")
-            save_sqlite_delta(
-                repo_root,
-                resolved_slot=(
-                    "latest_graph_edges",
-                    f"{facts_digest}:gedges",
-                    config_digest,
-                    lzma.compress(ge_raw, preset=6),
-                ),
-            )
-        if ok and (edges_list or cand_targets or unres_imports):
-            ep = _intern_edges_payload(edges_list)
-            ep["candidate_targets"] = cand_targets
-            ep["unresolved_imports"] = unres_imports
-            edges_raw = json.dumps(
-                ep, separators=(",", ":"), ensure_ascii=False
-            ).encode("utf-8")
-            save_sqlite_delta(
-                repo_root,
-                resolved_slot=(
-                    "latest_edges",
-                    f"{facts_digest}:edges",
-                    config_digest,
-                    lzma.compress(edges_raw, preset=6),
-                ),
-            )
-        return ok
+        edges_blob = lzma.compress(edges_raw, preset=6)
+        payload["edges_sha256"] = hashlib.sha256(edges_blob).hexdigest()
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        main_blob = zlib.compress(raw, level=9)
+        return save_sqlite_delta(
+            repo_root,
+            resolved_slots=[
+                ("latest", facts_digest, config_digest, main_blob),
+                ("latest_edges", f"{facts_digest}:edges", config_digest, edges_blob),
+            ],
+            expected_facts_digest=facts_digest,
+        )
     except (OSError, TypeError, ValueError) as exc:
         print(f"[blastradius] warning: cannot write resolved cache: {exc}", file=sys.stderr)
         return False
@@ -685,13 +816,16 @@ def record_pre_edit_snapshot(
     high_fan_in_files: list[str] | None = None,
     pid: int | None = None,
     total_predicted_sites: int | None = None,
+    predicted_files: list[str] | None = None,
+    predicted_test_files: list[str] | None = None,
 ) -> bool:
-    """Save the uncapped prediction under its worktree, session and edit intent.
+    """Save the baseline prediction bounded strictly under 200 KB without losing file sets."""
+    from blastradius.session_compact import (
+        compress_line_numbers,
+        fit_session_budget,
+        shrink_session_facts,
+    )
 
-    Predicted sites are stored as compact ``[file, line, confidence]`` tuples and
-    capped at ``_SESSION_SITE_CAP`` so a huge blast radius cannot bloat the
-    session file; ``total_predicted_sites`` preserves the real count.
-    """
     global _ATEXIT_REGISTERED
     use_pid = os.getpid() if pid is None else pid
     try:
@@ -703,22 +837,55 @@ def record_pre_edit_snapshot(
             _compact_predicted_site(site)
             for site in predicted_sites[:_SESSION_SITE_CAP]
         ]
-        record = {
+        if predicted_files is not None:
+            all_pred_files = sorted(set(predicted_files))
+        else:
+            derived = sorted(
+                {str(c[0]) for s in predicted_sites for c in (_compact_predicted_site(s),) if c[0]}
+            )
+            if sum(len(f) + 3 for f in derived) > 100_000:
+                derived = sorted({str(c[0]) for c in compact_sites if c[0]})
+            all_pred_files = derived
+        all_pred_tests = (
+            sorted(set(predicted_test_files))
+            if predicted_test_files is not None
+            else sorted(
+                {str(t["file"]) for t in predicted_tests if isinstance(t, dict) and t.get("file")}
+            )
+        )
+        compact_tests = [
+            {
+                **t,
+                "references": list(t.get("references", ()))[:8],
+            }
+            if isinstance(t, dict)
+            else t
+            for t in predicted_tests[:_SESSION_SITE_CAP]
+        ]
+        sym_list = sorted(target_symbols)[:64]
+        compact_facts = shrink_session_facts(serialize_file_facts(facts), sym_list, minimal=False)
+        bounded_source = source if (isinstance(source, str) and len(source) <= 16_384) else None
+        mod_lines, mod_ranges = compress_line_numbers(modified_lines)
+        record: dict[str, Any] = {
             "target_file": posix_file,
-            "modified_lines": sorted(set(modified_lines)),
-            "target_symbols": sorted(target_symbols),
+            "modified_lines": mod_lines,
+            **({"modified_line_ranges": mod_ranges} if mod_ranges else {}),
+            "target_symbols": sym_list,
             "sha256": file_hash,
             "change_type": change_type,
             "mutation_kind": mutation_kind,
-            "facts": serialize_file_facts(facts),
-            "source": source,
+            "facts": compact_facts,
+            "source": bounded_source,
             "edit_scope": edit_scope,
             "predicted_sites": compact_sites,
+            "predicted_files": all_pred_files,
+            "predicted_test_files": all_pred_tests,
+            "predictions_truncated": False,
             "total_predicted_sites": (
                 len(predicted_sites) if total_predicted_sites is None else total_predicted_sites
             ),
-            "predicted_tests": predicted_tests,
-            "breaking_files": breaking_files,
+            "predicted_tests": compact_tests,
+            "breaking_files": sorted(set(breaking_files)),
             "risk_factors": risk_factors,
         }
         # Dependencies can change between queries even if the target hash is unchanged.
@@ -729,11 +896,16 @@ def record_pre_edit_snapshot(
                 _SWEPT_SESSION_ROOTS.add(root)
                 _sweep_dead_sessions_locked(root)
             data = _session_data(repo_root, use_pid)
-            data["queried_files"] = sorted(set(data["queried_files"]) | {posix_file})
+            data["queried_files"] = sorted(set(data["queried_files"]) | {posix_file})[-200:]
             if high_fan_in_files is not None:
-                data["high_fan_in_files"] = sorted(set(high_fan_in_files))
-            data["snapshots"][key] = record
-            _atomic_write_text(session_path, json.dumps(data, sort_keys=True) + "\n")
+                data["high_fan_in_files"] = sorted(set(high_fan_in_files))[:_SESSION_SITE_CAP]
+            snaps = data["snapshots"]
+            snaps.pop(key, None)
+            snaps[key] = record
+            while len(snaps) > 16:
+                snaps.pop(next(iter(snaps)))
+            encoded = fit_session_budget(data, record, hard_limit=180_000)
+            _atomic_write_text(session_path, encoded)
             # The hook uses this advisory pointer. Verification never follows it.
             pointer = {
                 "_version": _SESSION_VERSION,
@@ -775,6 +947,8 @@ def _select_snapshot(
     pid: int,
     hunk_spans: dict[str, list[tuple[int, int]]] | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
+    from blastradius.session_compact import expanded_or_interval_match
+
     try:
         data = _session_data(repo_root, pid)
         matches = [
@@ -783,7 +957,7 @@ def _select_snapshot(
             if snap["target_file"] in files
             and (
                 lines is None
-                or not set(snap["modified_lines"]).isdisjoint(lines)
+                or expanded_or_interval_match(snap, lines)
             )
         ]
         if hunk_spans is not None:
@@ -802,7 +976,14 @@ def _select_snapshot(
                 "predicted_sites": [
                     _restore_affected_site(s) for s in snap["predicted_sites"]
                 ],
-                "predicted_tests": [TestFileInfo(**t) for t in snap["predicted_tests"]],
+                "predicted_tests": [
+                    TestFileInfo(
+                        file=str(t["file"]),
+                        references=list(t.get("references", ())),
+                        confidence=str(t.get("confidence", "")),
+                    )
+                    for t in snap["predicted_tests"]
+                ],
                 "breaking_files": list(snap["breaking_files"]),
                 "risk_factors": list(snap["risk_factors"]),
             }
@@ -813,9 +994,11 @@ def _select_snapshot(
 
 def _overlaps_intent(snap: dict[str, Any], spans: list[tuple[int, int]]) -> bool:
     """Compare diff preimage coordinates with the original target, including deletions."""
+    from blastradius.session_compact import snapshot_line_intervals
+
     if not spans:  # Whole-file deletion or diff without line information.
         return True
-    intervals = [(n, n) for n in snap["modified_lines"]]
+    intervals = snapshot_line_intervals(snap)
     intervals.extend(
         (definition["line_start"], definition["line_end"])
         for definition in snap["facts"].get("definitions", ())

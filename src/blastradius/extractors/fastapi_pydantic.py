@@ -94,7 +94,7 @@ class _FastApiPydanticVisitor(ast.NodeVisitor):
         self.router_inits: list[RouterInit] = []
         self.router_mounts: list[RouterMount] = []
         self.mount_helpers: list[MountHelperDef] = []
-        self.mount_helper_calls: list[MountHelperCall] = []
+        self._pending_mount_calls: list[tuple[str, ast.Call]] = []
         self.route_declarations: list[RouteDeclaration] = []
         self.factory_returns: list[FactoryReturn] = []
         self.pydantic_models: list[PydanticModelInfo] = []
@@ -474,18 +474,7 @@ class _FastApiPydanticVisitor(ast.NodeVisitor):
             if 1 <= total_args <= 8 and not has_starred:
                 all_arg_exprs = [*node.args, *(kw.value for kw in node.keywords)]
                 if any(isinstance(a, (ast.Name, ast.Attribute)) for a in all_arg_exprs):
-                    self.mount_helper_calls.append(
-                        MountHelperCall(
-                            callee_expr=raw,
-                            pos_args=tuple(ast.unparse(a) for a in node.args),
-                            kw_args=tuple(
-                                (kw.arg, ast.unparse(kw.value))
-                                for kw in node.keywords
-                                if kw.arg is not None
-                            ),
-                            line=node.lineno,
-                        )
-                    )
+                    self._pending_mount_calls.append((raw, node))
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
@@ -507,6 +496,25 @@ class _FastApiPydanticVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _arg_has_router_attr(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Attribute) and expr.attr == "router":
+        return True
+    return any(isinstance(sub, ast.Attribute) and sub.attr == "router" for sub in ast.walk(expr))
+
+
+def _to_mount_helper_call(raw: str, node: ast.Call) -> MountHelperCall:
+    return MountHelperCall(
+        callee_expr=raw,
+        pos_args=tuple(ast.unparse(a) for a in node.args),
+        kw_args=tuple(
+            (kw.arg, ast.unparse(kw.value))
+            for kw in node.keywords
+            if kw.arg is not None
+        ),
+        line=node.lineno,
+    )
+
+
 def extract_fastapi_pydantic(
     tree: ast.Module,
     file_posix: str,
@@ -524,14 +532,21 @@ def extract_fastapi_pydantic(
     )
     kept_calls: list[MountHelperCall] = []
     if has_fastapi_context:
-        kept_calls = list(visitor.mount_helper_calls)
+        kept_calls = [
+            _to_mount_helper_call(raw, node) for raw, node in visitor._pending_mount_calls
+        ]
     else:
-        for mc in visitor.mount_helper_calls:
-            low_callee = mc.callee_expr.lower()
+        for raw, node in visitor._pending_mount_calls:
+            low_callee = raw.lower()
             if any(k in low_callee for k in ("router", "mount", "include")) or any(
-                a.endswith(".router") for a in (*mc.pos_args, *(v for _, v in mc.kw_args))
+                _arg_has_router_attr(a)
+                for a in (*node.args, *(kw.value for kw in node.keywords if kw.arg is not None))
             ):
-                kept_calls.append(mc)
+                mc = _to_mount_helper_call(raw, node)
+                if any(k in low_callee for k in ("router", "mount", "include")) or any(
+                    a.endswith(".router") for a in (*mc.pos_args, *(v for _, v in mc.kw_args))
+                ):
+                    kept_calls.append(mc)
     return FastApiExtraction(
         depends_refs=tuple(visitor.depends_refs),
         router_inits=tuple(visitor.router_inits),
