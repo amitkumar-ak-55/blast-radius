@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import posixpath
-from collections import deque
+import re
+from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -397,6 +398,34 @@ def resolve_nextjs_react(
                 joined, call.method, sym_qn, posix_file, call.line, scoped_rewrites
             )
 
+    # 4b. Bounded adapter -> transport -> fetch HTTP wrapper tracing (run before 4a
+    # so resolved direct fetch calls supersede raw template-literal endpoints).
+    traced_calls = tuple(
+        trace_http_wrapper_calls(
+            file_facts,
+            resolve_ts_file,
+            repo_root=repo_root_resolved,
+            source_overrides=source_overrides,
+        )
+    )
+    traced_fetch_counts: Counter[tuple[str, int, str]] = Counter()
+    for traced in traced_calls:
+        if traced.receiver == "fetch" and traced.status == "indeterminate":
+            suppressed_client_sites.add((traced.file, traced.line))
+            continue
+        if traced.status != "resolved" or not traced.path.startswith("/"):
+            continue
+        if traced.receiver == "fetch":
+            norm_tr = traced.path.split("?", 1)[0].rstrip("/") or "/"
+            traced_fetch_counts[(traced.file, traced.line, norm_tr)] += 1
+        f_root = frontend_root_of_file.get(traced.file)
+        w_rewrites: list[NextRewrite] = (
+            list(rewrites_by_frontend.get(f_root, ())) if f_root is not None else []
+        )
+        _add_rewritten_candidates(
+            traced.path, traced.method, traced.symbol, traced.file, traced.line, w_rewrites
+        )
+
     # Also rewrite plain fetch() client endpoints when next.config rewrites match.
     # Rewrites are scoped to the frontend app that defines them.
     for _posix_file, facts in sorted(file_facts.items()):
@@ -408,34 +437,18 @@ def resolve_nextjs_react(
             continue
         for ep in facts.contract_endpoints:
             if ep.role == "client":
+                norm_ep = re.sub(
+                    r"\$\{[^}]+\}", "{param}", ep.path.split("?", 1)[0].rstrip("/") or "/"
+                )
+                fkey = (ep.file, ep.line, norm_ep)
+                if traced_fetch_counts.get(fkey, 0) > 0:
+                    traced_fetch_counts[fkey] -= 1
+                    continue
                 rw_pairs = _apply_rewrites_with_rules(ep.path, fetch_scoped_rewrites)
                 if rw_pairs:
                     _add_rewritten_candidates(
                         ep.path, ep.method, ep.symbol, ep.file, ep.line, fetch_scoped_rewrites
                     )
-
-    # 4b. Bounded adapter -> transport -> fetch HTTP wrapper tracing
-    traced_calls = tuple(
-        trace_http_wrapper_calls(
-            file_facts,
-            resolve_ts_file,
-            repo_root=repo_root_resolved,
-            source_overrides=source_overrides,
-        )
-    )
-    for traced in traced_calls:
-        if traced.receiver == "fetch" and traced.status == "indeterminate":
-            suppressed_client_sites.add((traced.file, traced.line))
-            continue
-        if traced.status != "resolved" or not traced.path.startswith("/"):
-            continue
-        f_root = frontend_root_of_file.get(traced.file)
-        w_rewrites: list[NextRewrite] = (
-            list(rewrites_by_frontend.get(f_root, ())) if f_root is not None else []
-        )
-        _add_rewritten_candidates(
-            traced.path, traced.method, traced.symbol, traced.file, traced.line, w_rewrites
-        )
 
     # 5. jest.mock / vi.mock targets -> call edges tagged is_mock=True
     for posix_file, facts in sorted(file_facts.items()):

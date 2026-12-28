@@ -471,7 +471,7 @@ def _resolve_ts_module_file(
 
     candidates: list[str] = []
     if spec.startswith("."):
-        joined = _norm_posix_rel(PurePosixPath(from_file).parent, spec)
+        joined = _norm_posix_rel(from_file.rpartition("/")[0], spec)
         if joined is not None:
             candidates.append(joined)
     else:
@@ -479,6 +479,7 @@ def _resolve_ts_module_file(
             if cfg_dir and not from_file.startswith(f"{cfg_dir}/"):
                 continue
             full_base = "/".join(p for p in (cfg_dir, ts_base_url) if p)
+            base_p = full_base or "."
             for pat, targets in ts_paths.items():
                 if "*" in pat:
                     prefix, suffix = pat.split("*", 1)
@@ -487,19 +488,17 @@ def _resolve_ts_module_file(
                         wildcard = spec[len(prefix) : end_slice]
                         for tgt in targets:
                             mapped = tgt.replace("*", wildcard).removeprefix("./")
-                            base_p = PurePosixPath(full_base) if full_base else PurePosixPath(".")
                             norm_m = _norm_posix_rel(base_p, mapped)
                             if norm_m is not None:
                                 candidates.append(norm_m)
                 elif spec == pat:
                     for tgt in targets:
                         cleaned = tgt.removeprefix("./")
-                        base_p = PurePosixPath(full_base) if full_base else PurePosixPath(".")
                         norm_m = _norm_posix_rel(base_p, cleaned)
                         if norm_m is not None:
                             candidates.append(norm_m)
             if full_base:
-                norm_b = _norm_posix_rel(PurePosixPath(full_base), spec)
+                norm_b = _norm_posix_rel(full_base, spec)
                 if norm_b is not None:
                     candidates.append(norm_b)
 
@@ -670,6 +669,7 @@ def _resolve_python_file_imports(
     qualified_index: dict[str, list[tuple[str, str]]],
     has_src_pkg: bool,
     contexts: dict[str, PythonExecutionContext] | None = None,
+    module_cache: dict[tuple[str, str, tuple[str, ...], str], str | None] | None = None,
 ) -> None:
     """Resolve imports and package re-exports for one Python file in place."""
     file_map = import_map[posix_file]
@@ -687,7 +687,14 @@ def _resolve_python_file_imports(
 
     def _module_file(mod_name: str) -> str | None:
         """Resolve a module via context-scoped roots, then the global index."""
-        return _resolve_module_in_context(context, mod_name, file_facts, module_index)
+        if module_cache is None:
+            return _resolve_module_in_context(context, mod_name, file_facts, module_index)
+        key = (context.context_id, context.scope_dir, context.search_roots, mod_name)
+        if key not in module_cache:
+            module_cache[key] = _resolve_module_in_context(
+                context, mod_name, file_facts, module_index
+            )
+        return module_cache[key]
 
     for imp in facts.imports:
         if not imp.is_from:
@@ -771,6 +778,7 @@ def _build_reverse_importers(
     module_index: dict[str, str],
     ts_configs: list[tuple[str, str, dict[str, list[str]]]],
     contexts: dict[str, PythonExecutionContext] | None = None,
+    module_cache: dict[tuple[str, str, tuple[str, ...], str], str | None] | None = None,
 ) -> dict[str, set[str]]:
     """Map each file to the files that import or re-export from it."""
     dependents: dict[str, set[str]] = {f: set() for f in file_facts}
@@ -790,8 +798,9 @@ def _build_reverse_importers(
                     resolved_module = _resolve_relative_import(posix_file, imp.module)
                     context = contexts.get(posix_file)
                     target = (
-                        _resolve_module_in_context(context, resolved_module, file_facts,
-                                                   module_index)
+                        _resolve_module_cached(
+                            context, resolved_module, file_facts, module_index, module_cache
+                        )
                         if resolved_module and context is not None
                         else module_index.get(resolved_module) if resolved_module else None
                     )
@@ -804,8 +813,9 @@ def _build_reverse_importers(
                     )
                     context = contexts.get(posix_file)
                     target = (
-                        _resolve_module_in_context(context, target_mod, file_facts,
-                                                   module_index)
+                        _resolve_module_cached(
+                            context, target_mod, file_facts, module_index, module_cache
+                        )
                         if context is not None else module_index.get(target_mod)
                     )
                     if target is not None:
@@ -814,6 +824,29 @@ def _build_reverse_importers(
             if target != posix_file and target in dependents:
                 dependents[target].add(posix_file)
     return dependents
+
+
+def _resolve_module_cached(
+    context: PythonExecutionContext | None,
+    module_dotted: str | None,
+    file_facts: dict[str, FileFacts],
+    module_index: dict[str, str],
+    module_cache: dict[tuple[str, str, tuple[str, ...], str], str | None] | None,
+) -> str | None:
+    """Resolve a module with operation-local reuse when available."""
+    if module_dotted is None:
+        return None
+    if context is None or module_cache is None:
+        return (
+            _resolve_module_in_context(context, module_dotted, file_facts, module_index)
+            if context is not None else module_index.get(module_dotted)
+        )
+    key = (context.context_id, context.scope_dir, context.search_roots, module_dotted)
+    if key not in module_cache:
+        module_cache[key] = _resolve_module_in_context(
+            context, module_dotted, file_facts, module_index
+        )
+    return module_cache[key]
 
 
 def _build_import_map(
@@ -835,7 +868,10 @@ def _build_import_map(
         ts_configs = _load_ts_path_config(repo_root)
     ts_exports = _init_ts_exports(file_facts)
     contexts = contexts or {}
-    dependents = _build_reverse_importers(file_facts, module_index, ts_configs, contexts)
+    module_cache: dict[tuple[str, str, tuple[str, ...], str], str | None] = {}
+    dependents = _build_reverse_importers(
+        file_facts, module_index, ts_configs, contexts, module_cache
+    )
 
     queue: deque[str] = deque(sorted(file_facts))
     queued: set[str] = set(queue)
@@ -878,6 +914,7 @@ def _build_import_map(
                 qualified_index,
                 has_src_pkg,
                 contexts,
+                module_cache,
             )
 
         map_changed = import_map[posix_file] != before_map
@@ -1601,6 +1638,7 @@ def resolve_references(
     )
     for ctx in contexts.values():
         resolution_warnings.extend(ctx.warnings)
+    resolution_warnings = list(dict.fromkeys(resolution_warnings))
 
     # Pre-compute class metadata for inheritance and method lookup.
     class_bases: dict[str, list[str]] = {}
@@ -1667,6 +1705,18 @@ def resolve_references(
             traced_http_calls=reuse_nextjs.traced_http_calls,
         )
     else:
+        ts_mod_cache: dict[tuple[str, str], str | None] = {}
+
+        def _cached_ts_file(
+            f: str,
+            spec: str,
+            _cache: dict[tuple[str, str], str | None] = ts_mod_cache,
+        ) -> str | None:
+            key = (f, spec)
+            if key not in _cache:
+                _cache[key] = _resolve_ts_module_file(f, spec, file_facts, ts_configs)
+            return _cache[key]
+
         nj_res = resolve_nextjs_react(
             file_facts=file_facts,
             import_map=import_map,
@@ -1680,9 +1730,7 @@ def resolve_references(
                 source_file=f,
                 file_facts=file_facts,
             ),
-            resolve_ts_file=lambda f, spec: _resolve_ts_module_file(
-                f, spec, file_facts, ts_configs
-            ),
+            resolve_ts_file=_cached_ts_file,
             repo_root=repo_root,
             source_overrides=source_overrides,
         )

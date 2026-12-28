@@ -9,11 +9,11 @@ from typing import Any
 
 from blastradius.cache import get_stale_files, load_resolved_snapshot
 from blastradius.contract_fingerprints import (
-    bindings_unchanged as _bindings_unchanged,
     can_skip_reverse_consumers,
     fastapi_surface_unchanged,
     has_newly_resolved_import,
     has_unchanged_outgoing_surface,
+    py_consumer_bindings_compatible,
     ts_graph_surface_unchanged,
     ts_outgoing_surface_only,
 )
@@ -30,6 +30,7 @@ from blastradius.sqlite_errors import CacheCorruptionError
 from blastradius.indexer import FileFacts, parse_file
 from blastradius.lazy_facts import (
     FLAG_ENV,
+    FLAG_FASTAPI,
     FLAG_REEXPORT,
     FLAG_SYS_PATH,
     LazyFileFactsMap,
@@ -38,6 +39,7 @@ from blastradius.lazy_facts import (
 from blastradius.resolver import ResolutionResult
 from blastradius.service_ownership import OwnershipIndex
 from blastradius.sqlite_cache import load_sqlite_head_meta, load_sqlite_index
+from blastradius.performance_trace import TRACE
 
 
 @dataclass(frozen=True)
@@ -69,7 +71,8 @@ def prepare_graphless_check_state(
     if not persist_cache:
         return None
     repo_root = repo_root.resolve()
-    sq_idx = load_sqlite_index(repo_root)
+    with TRACE.stage("cache_opening_and_index_metadata"):
+        sq_idx = load_sqlite_index(repo_root)
     if sq_idx is None:
         return None
     prior_hashes, disk_warnings, disk_contracts, disk_stale, disk_flags, db_path = sq_idx
@@ -91,6 +94,7 @@ def prepare_graphless_check_state(
         return None
     hc = subprocess.run(
         [git_bin, "-C", str(repo_root), "rev-parse", "HEAD"],
+        stdin=subprocess.DEVNULL,
         capture_output=True, check=False, timeout=10,
     )
     if hc.returncode != 0 or (
@@ -100,12 +104,15 @@ def prepare_graphless_check_state(
 
     prelisted_cfg: list[Path] = []
     raw_sources: dict[str, bytes] = {}
-    current_hashes, path_map, _ = collect_current_file_states(
-        repo_root, bytes_out=raw_sources, known_hashes=base_hashes, config_paths_out=prelisted_cfg
-    )
-    current_config_hashes = collect_config_hashes(
-        repo_root, prelisted_configs=prelisted_cfg or None
-    )
+    with TRACE.stage("source_hashing"):
+        current_hashes, path_map, _ = collect_current_file_states(
+            repo_root, bytes_out=raw_sources, known_hashes=base_hashes,
+            config_paths_out=prelisted_cfg,
+        )
+    with TRACE.stage("configuration_hashing"):
+        current_config_hashes = collect_config_hashes(
+            repo_root, prelisted_configs=prelisted_cfg or None
+        )
     config_digest = digest_pairs(current_config_hashes.items())
     prior_config_matches = head_meta.get("config_digest") == config_digest
     changed, deleted = get_stale_files(base_hashes, current_hashes)
@@ -119,7 +126,8 @@ def prepare_graphless_check_state(
     base_overrides: dict[str, FileFacts] = {}
     base_deleted: set[str] = set()
     head_flags = dict(disk_flags)
-    for rel in sorted(sqlite_diff):
+    with TRACE.stage("snapshot_restoration_and_baseline_facts"):
+      for rel in sorted(sqlite_diff):
         if rel not in base_hashes:
             base_deleted.add(rel)
             head_flags.pop(rel, None)
@@ -149,12 +157,13 @@ def prepare_graphless_check_state(
         b_over = base_overrides.get(rel)
         if b_over is not None and b_over.parse_status == "parse_error_stale":
             stale.append({"file": rel, "error": b_over.parse_error or f"syntax error in {rel}"})
-    for rel in sorted(changed):
-        fpath = path_map.get(rel, repo_root / rel)
-        parsed = parse_file(fpath, repo_root, raw_bytes=raw_sources.get(rel))
-        if parsed.parse_status == "parse_error_stale":
-            stale.append({"file": rel, "error": parsed.parse_error or f"syntax error in {rel}"})
-        overrides[rel] = parsed
+    with TRACE.stage("changed_file_parsing"):
+      for rel in sorted(changed):
+          fpath = path_map.get(rel, repo_root / rel)
+          parsed = parse_file(fpath, repo_root, raw_bytes=raw_sources.get(rel))
+          if parsed.parse_status == "parse_error_stale":
+              stale.append({"file": rel, "error": parsed.parse_error or f"syntax error in {rel}"})
+          overrides[rel] = parsed
     stale.sort(key=lambda s: s["file"])
     merged_overrides = {**base_overrides, **overrides}
     curr_overrides = {k: v for k, v in merged_overrides.items() if k not in deleted}
@@ -162,12 +171,24 @@ def prepare_graphless_check_state(
     curr_facts = _OverlayFactsMap(sqlite_facts, curr_overrides, curr_deleted)
 
     facts_digest = digest_pairs(base_hashes.items())
-    skip_eligible = can_skip_reverse_consumers(
-        changed, deleted, prior_config_matches, head_flags, curr_facts, base_facts
-    ) and all(
-        [(ep.protocol, ep.role, ep.method, ep.path) for ep in curr_facts[f].contract_endpoints]
-        == [(ep.protocol, ep.role, ep.method, ep.path) for ep in base_facts[f].contract_endpoints]
+    has_fastapi_const_risk = any(fl & FLAG_FASTAPI for fl in head_flags.values()) and any(
+        curr_facts[f].assignments or base_facts[f].assignments
         for f in changed
+        if f in curr_facts and f in base_facts
+    )
+    skip_eligible = (
+        not has_fastapi_const_risk
+        and can_skip_reverse_consumers(
+            changed, deleted, prior_config_matches, head_flags, curr_facts, base_facts
+        )
+        and all(
+            [(ep.protocol, ep.role, ep.method, ep.path) for ep in curr_facts[f].contract_endpoints]
+            == [
+                (ep.protocol, ep.role, ep.method, ep.path)
+                for ep in base_facts[f].contract_endpoints
+            ]
+            for f in changed
+        )
     )
     all_py = all(f.endswith(".py") for f in (changed | deleted))
     no_special_py = (
@@ -197,7 +218,8 @@ def prepare_graphless_check_state(
     sig_only_py = (
         no_special_py
         and not fastapi_only
-        and all(_bindings_unchanged(curr_facts[f], base_facts[f]) for f in changed)
+        and not has_fastapi_const_risk
+        and all(py_consumer_bindings_compatible(curr_facts[f], base_facts[f]) for f in changed)
     )
     ts_exts = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
     no_special_ts = (
@@ -224,28 +246,29 @@ def prepare_graphless_check_state(
     )
 
     fast_no_inc = skip_eligible or fastapi_only or sig_only_py or ts_only_props or ts_outgoing
-    try:
-        loaded_base = load_resolved_snapshot(
-            repo_root,
-            facts_digest,
-            config_digest,
-            baseline=True,
-            return_prebuilt=fast_no_inc,
-            skip_edges=fast_no_inc,
-        )
-    except CacheCorruptionError:
-        sqlite_facts.close()
-        return None
-    if fast_no_inc:
-        if not isinstance(loaded_base, tuple) or len(loaded_base) != 3:
+    with TRACE.stage("resolved_snapshot_restoration"):
+        try:
+            loaded_base = load_resolved_snapshot(
+                repo_root,
+                facts_digest,
+                config_digest,
+                baseline=True,
+                return_prebuilt=fast_no_inc,
+                skip_edges=fast_no_inc,
+            )
+        except CacheCorruptionError:
             sqlite_facts.close()
             return None
-        base_res, base_ownership, _ = loaded_base
-    else:
-        if not isinstance(loaded_base, tuple) or len(loaded_base) != 2:
-            sqlite_facts.close()
-            return None
-        base_res, base_ownership = loaded_base
+        if fast_no_inc:
+            if not isinstance(loaded_base, tuple) or len(loaded_base) != 3:
+                sqlite_facts.close()
+                return None
+            base_res, base_ownership, _ = loaded_base
+        else:
+            if not isinstance(loaded_base, tuple) or len(loaded_base) != 2:
+                sqlite_facts.close()
+                return None
+            base_res, base_ownership = loaded_base
 
     curr_ownership = base_ownership
     if skip_eligible:
@@ -274,11 +297,12 @@ def prepare_graphless_check_state(
                 return None
             base_res, base_ownership = loaded_full
             curr_ownership = base_ownership
-        inc = resolve_incremental(
-            repo_root, curr_facts, base_res, base_ownership, None,
-            changed, deleted, current_hashes, head_flags,
-            prior_config_matches=prior_config_matches,
-        )
+        with TRACE.stage("incremental_resolution"):
+            inc = resolve_incremental(
+                repo_root, curr_facts, base_res, base_ownership, None,
+                changed, deleted, current_hashes, head_flags,
+                prior_config_matches=prior_config_matches,
+            )
         if inc is None:
             sqlite_facts.close()
             return None

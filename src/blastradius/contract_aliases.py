@@ -5,7 +5,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from blastradius.contract_module_aliases import build_mod_to_file
+from blastradius.contract_module_aliases import (
+    build_py_module_lookup,
+    build_scoped_mod_to_file,
+    is_external_or_stdlib_py_module,
+    resolve_py_fallback,
+    resolve_py_mod_for_file,
+)
 from blastradius.contract_scope_index import iter_scoped_edge_tuples
 from blastradius.indexer import FileFacts, module_path_for_file
 from blastradius.resolver import _resolve_relative_import, _resolve_ts_module_file
@@ -38,6 +44,7 @@ def _trace_py_target(
     facts_map: Mapping[str, FileFacts],
     mod_to_file: Mapping[str, str],
     reexport_map: Mapping[str, str],
+    scoped_maps: Mapping[str, Mapping[str, str]] | None = None,
 ) -> tuple[str, str]:
     """Follow Python package/module re-exports conservatively to defining file."""
     cur_file, cur_sym = start_file, orig
@@ -73,7 +80,11 @@ def _trace_py_target(
             for nm, al in imp.names:
                 if nm == "*" or (al or nm) != cur_sym:
                     continue
-                if (nxt_file := mod_to_file.get(rmod)) is not None and (nxt_file, nm) not in seen:
+                if (
+                    nxt_file := resolve_py_mod_for_file(
+                        cur_file, rmod, mod_to_file, scoped_maps or {}
+                    )
+                ) is not None and (nxt_file, nm) not in seen:
                     seen.add((nxt_file, nm))
                     cur_file, cur_sym = nxt_file, nm
                     moved = True
@@ -151,6 +162,30 @@ def _trace_ts_target(
     return cur_file, cur_sym
 
 
+def _is_bare_external_ts_specifier(
+    from_file: str,
+    specifier: str,
+    ts_configs: list[Any],
+) -> bool:
+    """Return True when ``specifier`` is an external package (not relative or ts-alias)."""
+    spec = specifier.strip().replace("\\", "/")
+    if not spec or spec.startswith((".", "/")):
+        return False
+    for cfg_dir, ts_base_url, ts_paths in ts_configs:
+        if cfg_dir and not from_file.startswith(f"{cfg_dir}/"):
+            continue
+        if ts_base_url:
+            return False
+        for pat in ts_paths:
+            if "*" in pat:
+                prefix, suffix = pat.split("*", 1)
+                if spec.startswith(prefix) and spec.endswith(suffix):
+                    return False
+            elif spec == pat:
+                return False
+    return True
+
+
 def collect_import_aliases(
     facts_map: Mapping[str, FileFacts],
     res: Any,
@@ -202,7 +237,8 @@ def collect_import_aliases(
         return suffixes
 
     all_files = (extra_target_files or set()) | fact_keys
-    mod_to_file = build_mod_to_file(all_files)
+    mod_to_file, scoped_maps = build_scoped_mod_to_file(all_files)
+    py_lookup = build_py_module_lookup(mod_to_file, scoped_maps)
     reexport_map: Mapping[str, str] = getattr(res, "reexport_aliases", {}) or {}
     cfgs = ts_configs if ts_configs is not None else []
     if hasattr(facts_map, "prefetch"):
@@ -221,7 +257,12 @@ def collect_import_aliases(
                     if imp.module.startswith(".")
                     else imp.module
                 )
-                tgt_by_mod = mod_to_file.get(rmod)
+                tgt_by_mod = resolve_py_mod_for_file(cfile, rmod, mod_to_file, scoped_maps)
+                is_rel = imp.module.startswith(".")
+                if tgt_by_mod is None and is_external_or_stdlib_py_module(
+                    is_rel, rmod, mod_to_file, scoped_maps, lookup=py_lookup
+                ):
+                    continue
                 for orig, alias in imp.names:
                     if orig == "*":
                         continue
@@ -233,19 +274,28 @@ def collect_import_aliases(
                             d.name == orig or d.name.endswith(f".{orig}")
                             for d in facts_map[tgt_by_mod].definitions
                         )
-                        if not init_defines and sub_mod in mod_to_file and (
-                            reexport_map.get(f"{module_path_for_file(tgt_by_mod)}.{orig}") is None
+                        if (
+                            not init_defines
+                            and resolve_py_mod_for_file(
+                                cfile, sub_mod, mod_to_file, scoped_maps
+                            )
+                            is not None
+                            and reexport_map.get(
+                                f"{module_path_for_file(tgt_by_mod)}.{orig}"
+                            )
+                            is None
                         ):
                             # `from pkg import submod` is a submodule import.
                             continue
                         tfile, tsym = _trace_py_target(
-                            tgt_by_mod, orig, facts_map, mod_to_file, reexport_map
+                            tgt_by_mod, orig, facts_map, mod_to_file, reexport_map, scoped_maps
                         )
                         aliases.setdefault(cfile, {})[loc] = (tfile, tsym)
                         continue
-                    cand_hit = _resolve_py_fallback(
+                    cand_hit = resolve_py_fallback(
                         cfile, rmod, orig, loc, import_targets, edge_target_by_orig,
-                        candidate_orders, _get_group, mod_to_file, facts_map,
+                        candidate_orders, _get_group, mod_to_file, facts_map, scoped_maps,
+                        is_relative=is_rel, lookup=py_lookup,
                     )
                     if cand_hit is not None:
                         aliases.setdefault(cfile, {})[loc] = cand_hit
@@ -257,6 +307,8 @@ def collect_import_aliases(
                         cfile, imp.module, facts_map, cfgs
                     )
                 ts_tgt = ts_mod_cache[mkey]
+                if ts_tgt is None and _is_bare_external_ts_specifier(cfile, imp.module, cfgs):
+                    continue
                 for orig, alias in imp.names:
                     if orig == "*":
                         continue
@@ -290,48 +342,3 @@ def collect_import_aliases(
                             eff_orig = facts_map[match[1]].default_export or eff_orig
                         aliases.setdefault(cfile, {})[loc] = (match[1], eff_orig)
     return aliases
-
-
-def _resolve_py_fallback(
-    cfile: str,
-    mod_clean: str,
-    orig: str,
-    loc: str,
-    import_targets: dict[tuple[str, str], tuple[int, str]],
-    edge_target_by_orig: dict[tuple[str, str], tuple[int, str]],
-    candidate_orders: dict[tuple[str, str], int],
-    get_group: Any,
-    mod_to_file: dict[str, str],
-    facts_map: Mapping[str, FileFacts],
-) -> tuple[str, str] | None:
-    match = import_targets.get((cfile, orig), (-1, ""))
-    edge_hit = edge_target_by_orig.get((cfile, orig), (-1, ""))
-    if edge_hit[0] > match[0]:
-        match = edge_hit
-    if match[1] and mod_clean and (
-        mod_clean in mod_to_file or any(m.endswith(f".{mod_clean}") for m in mod_to_file)
-    ):
-        tm = module_path_for_file(match[1])
-        short_tm = tm[4:] if tm.startswith("src.") else tm
-        if not (
-            tm == mod_clean or short_tm == mod_clean
-            or tm.endswith(f".{mod_clean}") or tm.endswith(f".{mod_clean}.{orig}")
-        ):
-            match = (-1, "")
-    group = f"python:{orig.rsplit('.', 1)[-1]}"
-    candidate_order = candidate_orders.get((cfile, group), -1)
-    tgts = get_group(group).get(orig, [])
-    if tgts and candidate_order > match[0]:
-        valid = [
-            t for t in tgts
-            if (tm := module_path_for_file(t)) == mod_clean
-            or (tm[4:] if tm.startswith("src.") else tm) == mod_clean
-            or tm.endswith(f".{mod_clean}")
-            or tm.endswith(f".{mod_clean}.{orig}")
-            or not mod_clean
-        ]
-        if valid:
-            match = (candidate_order, valid[-1])
-    if match[1]:
-        return (match[1], orig)
-    return None

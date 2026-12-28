@@ -1,10 +1,11 @@
-"""BlastRadius entry point: ``serve``, consent onboarding, ``doctor``, and ``uninstall``."""
+"""BlastRadius entry point: serving, preparation, onboarding and diagnostics."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,6 +17,11 @@ def _serve(
     output_profile: Literal["full", "compact"] | None = None,
     view: Literal["summary", "evidence", "patch"] = "summary",
 ) -> int:
+    if profile == "core" and output_profile == "compact":
+        from blastradius.core_stdio import run as run_core_stdio
+
+        run_core_stdio()
+        return 0
     from blastradius.server import main as server_main
 
     if profile is None and output_profile is None and view == "summary":
@@ -55,6 +61,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--profile", choices=("full", "core"), default=None)
     p_serve.add_argument("--view", choices=("summary", "evidence", "patch"), default="summary")
     p_serve.add_argument("--output-profile", choices=("full", "compact"), default=None)
+
+    p_prepare = subparsers.add_parser(
+        "prepare", help="Build or reuse the repository-local persistent index."
+    )
+    p_prepare.add_argument("--repo", default=None)
+    p_prepare.add_argument("--json", action="store_true")
 
     p_init = subparsers.add_parser("init", help="Configure repo-local agent clients.")
     p_init.add_argument("--client", action="append", default=None, metavar="NAME")
@@ -203,6 +215,8 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
+    if args.command == "prepare":
+        return _prepare(repo_root, json_output=bool(getattr(args, "json", False)))
 
     if args.command == "doctor":
         report = run_doctor(repo_root)
@@ -263,6 +277,60 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     return 0
+
+
+def _prepare(repo_root: Path, *, json_output: bool) -> int:
+    """Prepare or reuse the authoritative persistent repository snapshot."""
+    from blastradius.snapshot_service import ensure_graph_state, last_cache_behavior
+
+    started = time.perf_counter()
+    cache_path = repo_root / ".blastradius" / "cache.sqlite"
+    if not json_output:
+        print(f"Preparing BlastRadius index: {repo_root}", file=sys.stderr)
+    try:
+        graph, warnings, _ = ensure_graph_state(repo_root, persist_cache=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        failure = {"status": "failed", "repository": str(repo_root), "error": str(exc)}
+        if json_output:
+            print(json.dumps(failure, sort_keys=True))
+        else:
+            print(f"Preparation failed: {exc}", file=sys.stderr)
+        return 1
+    behavior = last_cache_behavior()
+    mode = str(behavior.get("mode", ""))
+    persistent = cache_path.is_file()
+    # Actual reuse: the run genuinely restored or incrementally reused compatible
+    # persistent/in-memory state. Merely having a SQLite file present before and
+    # after does not prove reuse (an incompatible or corrupt cache is rebuilt).
+    reused_existing_cache = mode in (
+        "persistent_restoration",
+        "in_memory_reuse",
+        "incremental_update",
+    )
+    payload: dict[str, Any] = {
+        "status": "ready" if persistent else "memory_only",
+        "cache_behavior": mode,
+        "repository": str(repo_root),
+        "reused_existing_cache": reused_existing_cache,
+        "persistent": persistent,
+        "cache_bytes": cache_path.stat().st_size if persistent else 0,
+        "nodes": graph.node_count,
+        "edges": graph.edge_count,
+        "warnings": sorted(warnings),
+        "elapsed_s": round(time.perf_counter() - started, 4),
+    }
+    if json_output:
+        print(json.dumps(payload, sort_keys=True))
+    else:
+        print(
+            f"Index {payload['status']}: nodes={payload['nodes']} "
+            f"edges={payload['edges']} cache={payload['cache_bytes']} bytes "
+            f"elapsed={payload['elapsed_s']}s",
+            file=sys.stderr,
+        )
+        for warning in payload["warnings"][:10]:
+            print(f"warning: {warning}", file=sys.stderr)
+    return 0 if persistent else 1
 
 
 def run_init(

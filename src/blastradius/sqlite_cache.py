@@ -36,6 +36,7 @@ from blastradius.lazy_facts import (
 from blastradius.sqlite_errors import (
     CacheCorruptionError,
     check_schema_versions as _check_versions,
+    configure_new_sqlite as _configure_new_sqlite,
     decode_head_meta as _decode_head_meta,
     is_confirmed_corruption,
     is_lock_error,
@@ -43,7 +44,6 @@ from blastradius.sqlite_errors import (
     try_set_journal_mode as _try_journal_mode,
 )
 from blastradius.sqlite_txn import execute_sqlite_delta_tx as _run_delta_tx
-
 __all__ = [
     "CacheCorruptionError", "FLAG_CONTRACTS", "FLAG_DB", "FLAG_ENV", "FLAG_FASTAPI",
     "FLAG_NEXTJS", "FLAG_REEXPORT", "FLAG_STRUCTURED", "FLAG_SYS_PATH", "FLAG_TS_HTTP",
@@ -56,6 +56,14 @@ _SQLITE_FILE_NAME = "cache.sqlite"
 _SqlIdx = tuple[
     dict[str, str], dict[str, list[str]], set[str], dict[str, str], dict[str, int], Path
 ]
+
+
+def _reclaim_incremental_freelist(conn: sqlite3.Connection, pages: int) -> None:
+    """Consume SQLite's incremental-vacuum cursor so every requested page is reclaimed."""
+    if pages <= 0:
+        return
+    for _row in conn.execute(f"PRAGMA incremental_vacuum({int(pages)})"):
+        pass
 
 
 class LazyFileFactsMap(_BaseLazyMap):
@@ -116,7 +124,7 @@ def load_sqlite_index(repo_root: Path, *, allow_sidecars: bool = True) -> _SqlId
 def load_sqlite_resolved(
     repo_root: Path, slot: str, facts_digest: str, config_digest: str,
     *, allow_sidecars: bool = True, raise_on_corrupt: bool = False,
-    verify_slot_sha: tuple[str, str, str, str] | None = None,
+    verify_embedded_edge_slot: tuple[str, str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Load and decompress a resolved snapshot slot if digests and versions match."""
     def _read() -> dict[str, Any] | None:
@@ -150,8 +158,9 @@ def load_sqlite_resolved(
                 if raise_on_corrupt:
                     raise CacheCorruptionError(f"non-dict sqlite slot {slot}")
                 return None
-            if verify_slot_sha is not None:
-                eslot, efd, ecd, esha = verify_slot_sha
+            if verify_embedded_edge_slot is not None and data.get("edges_sha256"):
+                eslot, efd, ecd = verify_embedded_edge_slot
+                esha = str(data["edges_sha256"])
                 er = conn.execute(
                     "SELECT s.facts_digest, s.config_digest, b.payload_zlib "
                     "FROM snapshot_slots s JOIN snapshot_blobs b ON s.blob_key = b.blob_key "
@@ -264,36 +273,54 @@ def save_sqlite_delta(
         if changed_facts
         else []
     )
+    from blastradius.performance_trace import TRACE
 
     def _write_once() -> bool:
         conn = sqlite3.connect(str(db_path), timeout=1.5, isolation_level=None)
         jmode = "DELETE" if large_write else "WAL"
         try:
+            try:
+                _configure_new_sqlite(conn)
+            except sqlite3.OperationalError:
+                pass
             _try_journal_mode(conn, jmode)
-            committed = _run_delta_tx(
-                conn,
-                cache_dir,
-                journal_mode=jmode,
-                rows=rows,
-                deleted_paths=deleted_paths,
-                slots_to_write=slots_to_write,
-                head_meta=head_meta,
-                reset_all=reset_all,
-                facts_digest=facts_digest,
-                expected_facts_digest=expected_facts_digest,
-                copy_slots_from=copy_slots_from,
-            )
+            if jmode == "WAL":
+                conn.execute("PRAGMA wal_autocheckpoint = 4")
+            with TRACE.stage("sqlite_transaction_persistence"):
+                committed = _run_delta_tx(
+                    conn,
+                    cache_dir,
+                    journal_mode=jmode,
+                    rows=rows,
+                    deleted_paths=deleted_paths,
+                    slots_to_write=slots_to_write,
+                    head_meta=head_meta,
+                    reset_all=reset_all,
+                    facts_digest=facts_digest,
+                    expected_facts_digest=expected_facts_digest,
+                    copy_slots_from=copy_slots_from,
+                )
             if not committed:
                 return False
-            if slots_to_write or copy_slots_from or deleted_paths:
+            if slots_to_write or copy_slots_from or deleted_paths or reset_all:
                 try:
                     av = conn.execute("PRAGMA auto_vacuum").fetchone()
-                    if av and int(av[0]) == 2:
-                        fl = conn.execute("PRAGMA freelist_count").fetchone()
-                        if fl and int(fl[0]) > 64:
-                            conn.execute("PRAGMA incremental_vacuum(512)")
-                except sqlite3.OperationalError:
-                    pass
+                    fl = conn.execute("PRAGMA freelist_count").fetchone()
+                    fl_cnt = int(fl[0]) if fl else 0
+                    if av and int(av[0]) == 0 and (reset_all or fl_cnt > 1024):
+                        _try_journal_mode(conn, "DELETE")
+                        conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+                        conn.execute("VACUUM")
+                        _try_journal_mode(conn, jmode)
+                    elif av and int(av[0]) == 2 and fl_cnt > 0:
+                        reclaim = min(16384, fl_cnt)
+                        _reclaim_incremental_freelist(conn, reclaim)
+                except sqlite3.OperationalError as exc:
+                    if not is_lock_error(exc):
+                        print(
+                            f"[blastradius] warning: sqlite compaction failed: {exc}",
+                            file=sys.stderr,
+                        )
             if large_write:
                 _try_journal_mode(conn, "WAL")
             else:

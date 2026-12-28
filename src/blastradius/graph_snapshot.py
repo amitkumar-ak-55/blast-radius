@@ -10,6 +10,7 @@ from blastradius.indexer import EnvKeyRef, StateAccess
 from blastradius.lazy_graph_view import (
     IndexedSnapView,
     LazyCandidateSources,
+    build_file_dependency_index,
     edge_row_to_pair,
     ensure_snap_edges_loaded,
     node_row_to_dict,
@@ -133,6 +134,9 @@ def serialize_prebuilt_graph(graph: BlastGraph) -> dict[str, Any]:
         ]
         for p, items in graph._accepted_http_contracts.items()
     }
+    dependency_file_index = build_file_dependency_index(
+        node_ids, node_rows, edge_rows, cand_sources, file_table
+    )
     return {
         "file_table": file_table,
         "node_ids": node_ids,
@@ -147,6 +151,8 @@ def serialize_prebuilt_graph(graph: BlastGraph) -> dict[str, Any]:
         "state_by_key": state_by_key,
         "endpoints_by_norm_path": endpoints_by_norm_path,
         "accepted_http_contracts": accepted_http_contracts,
+        "dependency_file_index": dependency_file_index,
+        "dependency_file_index_version": 1,
     }
 
 
@@ -255,6 +261,11 @@ def restore_graph_from_snapshot(graph: BlastGraph, snap: dict[str, Any]) -> None
         graph._snap_view = IndexedSnapView(snap, node_idx)
         graph._snap_indexes_built = False
         graph._candidate_sources = LazyCandidateSources(node_ids, snap)
+        raw_counts = snap.get("canonical_edge_counts")
+        if isinstance(raw_counts, dict):
+            graph._canonical_edge_counts = {
+                str(key): int(value) for key, value in raw_counts.items()
+            }
         graph._candidate_groups = {
             node_ids[int(idx)]: [str(g) for g in groups]
             for idx, groups in snap.get("candidate_groups", [])

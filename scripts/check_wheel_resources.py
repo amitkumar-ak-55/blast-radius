@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import os
+import hashlib
+import json
+import importlib.util
 import subprocess
 import sys
 import tempfile
@@ -31,6 +34,10 @@ def _venv_python(venv_dir: Path) -> Path:
 def main() -> int:
     """Perform the isolated wheel resource check."""
     repo_root = Path(__file__).resolve().parent.parent
+    source_hashes = {
+        name: hashlib.sha256((repo_root / name).read_bytes()).hexdigest()
+        for name in _EXPECTED_FILES
+    }
     with tempfile.TemporaryDirectory(prefix="blastradius-wheel-") as temp:
         work = Path(temp)
         wheel_dir = work / "dist"
@@ -43,6 +50,7 @@ def main() -> int:
                 "pip",
                 "wheel",
                 "--no-deps",
+                *(["--no-build-isolation"] if importlib.util.find_spec("hatchling") else []),
                 "--wheel-dir",
                 str(wheel_dir),
                 str(repo_root),
@@ -52,6 +60,16 @@ def main() -> int:
         if len(wheels) != 1:
             print(f"ERROR: expected one wheel, found {wheels}", file=sys.stderr)
             return 1
+        print(
+            json.dumps(
+                {
+                    "wheel": wheels[0].name,
+                    "sha256": hashlib.sha256(wheels[0].read_bytes()).hexdigest(),
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
         venv.EnvBuilder(with_pip=True, clear=True).create(venv_dir)
         python = _venv_python(venv_dir)
         _run(
@@ -67,10 +85,12 @@ def main() -> int:
         )
         probe = (
             "import importlib.metadata, sys\n"
+            "import hashlib, json\n"
             "from importlib import resources\n"
             "import blastradius\n"
             "from blastradius.setup.resources import missing_resources, skill_files\n"
             f"expected = {list(_EXPECTED_FILES)!r}\n"
+            f"source_hashes = {json.dumps(source_hashes, sort_keys=True)}\n"
             "files = skill_files()\n"
             "assert sorted(files) == sorted(expected), sorted(files)\n"
             "assert not missing_resources(), missing_resources()\n"
@@ -80,9 +100,12 @@ def main() -> int:
             "    node = root.joinpath(*name.split('/'))\n"
             "    assert node.is_file(), name\n"
             "    assert node.read_text(encoding='utf-8').strip(), name\n"
+            "    actual = hashlib.sha256(node.read_bytes()).hexdigest()\n"
+            "    assert actual == source_hashes[name], (name, actual, source_hashes[name])\n"
             "installed = importlib.metadata.version('blastradius-skill')\n"
             "assert installed == blastradius.__version__, (installed, blastradius.__version__)\n"
-            "print(f'wheel resources ok: {installed} ({len(files)} files)', file=sys.stderr)\n"
+            "print(json.dumps({'version': installed, 'resource_hashes': source_hashes},\n"
+            "      sort_keys=True), file=sys.stderr)\n"
         )
         _run([str(python), "-c", probe], cwd=work)
     print("Wheel resource check passed.", file=sys.stderr)

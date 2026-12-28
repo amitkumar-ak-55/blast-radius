@@ -377,6 +377,7 @@ def _iter_files_git(
                 "--others",
                 "--exclude-standard",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
             timeout=15,

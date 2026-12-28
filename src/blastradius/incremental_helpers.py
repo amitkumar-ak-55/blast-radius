@@ -5,11 +5,12 @@ from __future__ import annotations
 import sys
 from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from blastradius.indexer import FileFacts, module_path_for_file
 from blastradius.incremental_scope import OverlayFactsMap
-from blastradius.lazy_facts import FLAG_REEXPORT, LazyFileFactsMap
+from blastradius.lazy_facts import FLAG_REEXPORT, FLAG_SYS_PATH, LazyFileFactsMap
 from blastradius.resolver import (
     ResolutionResult,
     _resolve_relative_import,
@@ -27,12 +28,14 @@ def collect_reexport_importers(
     """Map ``syntactic_imported_file -> (importer, ...)`` when re-exports bypass a file."""
     acc: dict[str, set[str]] = {}
     cfgs = ts_configs if ts_configs is not None else []
+    ts_mod_cache: dict[tuple[str, str], str | None] = {}
     scan = sorted(files) if files is not None else sorted(file_facts)
     for pf in scan:
         ffacts = file_facts.get(pf)
         if ffacts is None:
             continue
         imap = import_map.get(pf, {})
+        pf_dir = pf.rsplit("/", 1)[0] if "/" in pf else ""
         for imp in ffacts.imports:
             if ffacts.language == "python":
                 rmod = (
@@ -42,7 +45,10 @@ def collect_reexport_importers(
                 )
                 syn_file = module_index.get(rmod) if rmod else None
             else:
-                syn_file = _resolve_ts_module_file(pf, imp.module, file_facts, cfgs)
+                mkey = (pf_dir, imp.module)
+                if mkey not in ts_mod_cache:
+                    ts_mod_cache[mkey] = _resolve_ts_module_file(pf, imp.module, file_facts, cfgs)
+                syn_file = ts_mod_cache[mkey]
             if syn_file is None or syn_file == pf:
                 continue
             for nm, al in imp.names:
@@ -226,3 +232,66 @@ def update_unresolved_imports(
                     if mod_tail:
                         acc.setdefault(mod_tail, set()).add(pf)
     return {k: tuple(sorted(v)) for k, v in acc.items() if 1 <= len(v) <= 50}
+
+
+def collect_py_scoped_roots(
+    repo_root: Path,
+    file_facts: Mapping[str, FileFacts],
+    current_hashes: Mapping[str, str],
+) -> tuple[list[tuple[str, str]], bool, dict[str, str]]:
+    """Collect Python root evidences (pyproject, Dockerfile, sys.path) and module index."""
+    from blastradius.python_root_evidence import (
+        _discover_dockerfile_roots,
+        _discover_pyproject_roots,
+        _iter_contained_files,
+        resolve_sys_path_evidence,
+    )
+
+    has_src_pkg = "src/__init__.py" in current_hashes
+    all_mod_index: dict[str, str] = {}
+    for p in sorted(current_hashes):
+        mp = module_path_for_file(p)
+        all_mod_index[mp] = p
+        if not has_src_pkg and mp.startswith("src."):
+            all_mod_index.setdefault(mp[4:], p)
+
+    root_resolved = repo_root.resolve()
+    cfg_files = _iter_contained_files(
+        root_resolved, frozenset({"pyproject.toml", "Dockerfile"}), prefixes=("Dockerfile.",)
+    )
+    py_evs, _, _ = _discover_pyproject_roots(
+        root_resolved, files=[p for p in cfg_files if p.name == "pyproject.toml"]
+    )
+    dk_evs, _, _ = _discover_dockerfile_roots(
+        root_resolved, files=[p for p in cfg_files if p.name != "pyproject.toml"]
+    )
+    sys_evs: list[Any] = []
+    if isinstance(file_facts, (LazyFileFactsMap, OverlayFactsMap)):
+        sys_files = sorted(file_facts.files_with_flag(FLAG_SYS_PATH) & set(current_hashes))
+        if sys_files and hasattr(file_facts, "prefetch"):
+            file_facts.prefetch(sys_files)
+    else:
+        sys_files = [
+            p
+            for p in sorted(current_hashes)
+            if (ff := file_facts.get(p)) is not None and ff.sys_path_mutations
+        ]
+    if sys_files:
+        root_resolved = repo_root.resolve()
+        dir_cache: dict[str, str | None] = {}
+        for pf in sys_files:
+            ff = file_facts.get(pf)
+            if ff is None or ff.language != "python" or ff.parse_status != "ok":
+                continue
+            if not ff.sys_path_mutations:
+                continue
+            evs, _, _ = resolve_sys_path_evidence(
+                pf,
+                ff.sys_path_mutations,
+                root_resolved,
+                dir_cache=dir_cache,
+                root_resolved=root_resolved,
+            )
+            sys_evs.extend(evs)
+    py_scoped_roots = [(e.root_rel, e.scope_dir) for e in (*py_evs, *dk_evs, *sys_evs)]
+    return py_scoped_roots, has_src_pkg, all_mod_index

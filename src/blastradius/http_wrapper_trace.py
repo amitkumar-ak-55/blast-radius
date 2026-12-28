@@ -36,6 +36,22 @@ class TracedHttpCall:
 
 
 @dataclass(frozen=True)
+class WrapperCandidate:
+    """Independently identified HTTP wrapper candidate for Gate 8 inventory."""
+
+    source_file: str
+    location: int
+    wrapper_identity: str
+    http_method: str
+    endpoint: str
+    binding_provenance: str
+    confidence: str
+    declaration_only: bool
+    resolved: bool = False
+    resolution_reason: str = ""
+
+
+@dataclass(frozen=True)
 class _ParamSlot:
     name: str
     from_template: bool = False
@@ -66,6 +82,7 @@ class _AdapterMethod:
     target_file: str
     target_fn: str
     arg_bindings: tuple[tuple[_ExprPart, ...] | None, ...]
+    line: int = 0
     object_args: tuple[Property, ...] = ()
     direct_transport: _TransportSpec | None = None
 
@@ -327,11 +344,13 @@ def _find_first_call(node: tree_sitter.Node) -> tree_sitter.Node | None:
 def _collect_file_defs(
     rel_file: str, tree: tree_sitter.Tree, src: bytes
 ) -> tuple[
-    dict[str, str], dict[str, _TransportSpec], dict[str, dict[str, _AdapterMethod]], str | None
+    dict[str, str], dict[str, _TransportSpec], dict[str, dict[str, _AdapterMethod]], str | None,
+    set[tuple[str, int]],
 ]:
     consts: dict[str, str] = {}
     transports: dict[str, _TransportSpec] = {}
     adapters: dict[str, dict[str, _AdapterMethod]] = {}
+    bound_adapter_calls: set[tuple[str, int]] = set()
     default_exp: str | None = None
 
     def _rec_fn(name: str, fn_node: tree_sitter.Node) -> None:
@@ -356,7 +375,8 @@ def _collect_file_defs(
                     (_ParamSlot(p),) for p in params
                 )
                 methods[mname] = _AdapterMethod(
-                    rel_file, mname, params, rel_file, mname, sb, (), spec
+                    rel_file, mname, params, rel_file, mname, sb,
+                    v.start_point[0] + 1, (), spec,
                 )
             elif body is not None and (cn := _find_first_call(body)) is not None:
                 fe, an = cn.child_by_field_name("function"), cn.child_by_field_name("arguments")
@@ -370,8 +390,10 @@ def _collect_file_defs(
                     )
                     methods[mname] = _AdapterMethod(
                         rel_file, mname, params, rel_file, _text(fe, src), abind,
+                        cn.start_point[0] + 1,
                         tuple(lookup(a, "method", {}, {}) for a in an.named_children),
                     )
+                    bound_adapter_calls.add((rel_file, cn.start_point[0] + 1))
         if methods:
             adapters[obj_name] = methods
 
@@ -397,7 +419,7 @@ def _collect_file_defs(
                         _rec_fn(vname, vn)
                     elif vn.type == "object":
                         _rec_obj(vname, vn)
-    return consts, transports, adapters, default_exp
+    return consts, transports, adapters, default_exp, bound_adapter_calls
 
 
 def _symbol_for_line(
@@ -477,6 +499,7 @@ def trace_http_wrapper_calls(
     transports_by_file: dict[str, dict[str, _TransportSpec]] = {}
     adapters_by_file: dict[str, dict[str, dict[str, _AdapterMethod]]] = {}
     default_exports: dict[str, str | None] = {}
+    bound_adapter_calls: set[tuple[str, int]] = set()
     root_res = repo_root.resolve() if repo_root is not None else None
 
     for rel_file in sorted(file_facts):
@@ -492,9 +515,67 @@ def trace_http_wrapper_calls(
                 continue
             tree = parse_ts_tree(rel_file, raw)
             trees[rel_file] = (tree, raw)
-            c, t, a, de = _collect_file_defs(rel_file, tree, raw)
+            c, t, a, de, bac = _collect_file_defs(rel_file, tree, raw)
             consts_by_file[rel_file], transports_by_file[rel_file] = c, t
             adapters_by_file[rel_file], default_exports[rel_file] = a, de
+            bound_adapter_calls.update(bac)
+
+    def _follow_barrel(
+        tgt_file: str, sym: str, seen: set[tuple[str, str]] | None = None
+    ) -> tuple[str, str]:
+        cur_f, cur_s = tgt_file, sym
+        visited = set(seen or ())
+        visited.add((cur_f, cur_s))
+        for _ in range(6):
+            if cur_s == "default":
+                if (de := default_exports.get(cur_f)) is not None:
+                    cur_s = de
+            if (
+                cur_s in transports_by_file.get(cur_f, {})
+                or cur_s in adapters_by_file.get(cur_f, {})
+            ):
+                return cur_f, cur_s
+            tfacts = file_facts.get(cur_f)
+            if tfacts is None or not callable(resolve_ts_file):
+                return cur_f, cur_s
+            moved = False
+            for rx in tfacts.reexports:
+                nxt = resolve_ts_file(cur_f, rx.module)
+                if not isinstance(nxt, str):
+                    continue
+                for orig_n, al_n in rx.names:
+                    if (
+                        orig_n != "*"
+                        and (al_n or orig_n) == cur_s
+                        and (nxt, orig_n) not in visited
+                    ):
+                        visited.add((nxt, orig_n))
+                        cur_f, cur_s = nxt, orig_n
+                        moved = True
+                        break
+                if moved:
+                    break
+            if moved:
+                continue
+            for rx in tfacts.reexports:
+                if not any(orig_n == "*" and al_n is None for orig_n, al_n in rx.names):
+                    continue
+                nxt = resolve_ts_file(cur_f, rx.module)
+                if not isinstance(nxt, str) or (nxt, cur_s) in visited:
+                    continue
+                nfacts = file_facts.get(nxt)
+                if (
+                    cur_s in transports_by_file.get(nxt, {})
+                    or cur_s in adapters_by_file.get(nxt, {})
+                    or (nfacts is not None and nfacts.reexports)
+                ):
+                    visited.add((nxt, cur_s))
+                    cur_f = nxt
+                    moved = True
+                    break
+            if not moved:
+                break
+        return cur_f, cur_s
 
     def _resolve_import(src_file: str, symbol: str) -> tuple[str, str] | None:
         if (facts := file_facts.get(src_file)) is None or not callable(resolve_ts_file):
@@ -503,10 +584,10 @@ def trace_http_wrapper_calls(
             if not isinstance(tgt := resolve_ts_file(src_file, imp.module), str):
                 continue
             for orig, alias in imp.names:
-                if (alias or orig) == symbol and (
-                    rsym := default_exports.get(tgt) if orig == "default" else orig
-                ):
-                    return tgt, rsym
+                if (alias or orig) == symbol:
+                    rsym = default_exports.get(tgt) if orig == "default" else orig
+                    if rsym:
+                        return _follow_barrel(tgt, rsym)
         return None
 
     def _binding_names(node: tree_sitter.Node | None, src: bytes) -> set[str]:
@@ -554,6 +635,7 @@ def trace_http_wrapper_calls(
                 if tr is not None and tr.url_parts is not None and tr.fetch_line > 0:
                     bound_transport_fetches.add((tr.file, tr.fetch_line))
 
+    called_transport_fetches: set[tuple[str, int]] = set()
     results: list[TracedHttpCall] = []
     for rel_file, (tree, src) in sorted(trees.items()):
         consts, mod_prefix = consts_by_file[rel_file], module_path_for_file(rel_file)
@@ -599,6 +681,31 @@ def trace_http_wrapper_calls(
                             )
                             if traced_fetch is not None:
                                 results.append(traced_fetch)
+                    elif (
+                        fn_n.type == "identifier"
+                        and fn_txt not in shadowed
+                        and (rel_file, ln) not in bound_adapter_calls
+                    ):
+                        tr = transports_by_file[rel_file].get(fn_txt)
+                        if tr is None:
+                            it = _resolve_import(rel_file, fn_txt)
+                            if it is not None:
+                                tr = transports_by_file.get(it[0], {}).get(it[1])
+                        if tr is not None:
+                            sym_qn = _symbol_for_line(rel_file, ln, mod_prefix, file_facts)
+                            sb = tuple((_ParamSlot(p),) for p in tr.params)
+                            synth_am = _AdapterMethod(
+                                rel_file, fn_txt, tr.params, tr.file, tr.name, sb,
+                                0, (), tr,
+                            )
+                            traced = _resolve_call(
+                                synth_am, args_n, src, consts, rel_file, ln,
+                                sym_qn, fn_txt, transports_by_file, _resolve_import,
+                            )
+                            if traced is not None:
+                                results.append(traced)
+                            if tr.url_parts is not None and tr.fetch_line > 0:
+                                called_transport_fetches.add((tr.file, tr.fetch_line))
                     elif fn_n.type == "member_expression":
                         obj_n = fn_n.child_by_field_name("object")
                         prop_n = fn_n.child_by_field_name("property")
@@ -620,7 +727,242 @@ def trace_http_wrapper_calls(
                                         results.append(traced)
             for ch in reversed(node.children):
                 stack.append((ch, shadowed))
+    if called_transport_fetches:
+        results = [
+            r for r in results
+            if not (r.receiver == "fetch" and (r.file, r.line) in called_transport_fetches)
+        ]
     return results
+
+
+def build_wrapper_candidate_inventory(
+    file_facts: Mapping[str, FileFacts],
+    resolve_ts_file: object,
+    repo_root: Path | None = None,
+    source_overrides: dict[str, bytes] | None = None,
+) -> list[WrapperCandidate]:
+    """Independently derive HTTP wrapper candidates from adapter declarations and call sites.
+
+    This is a separate derivation from ``trace_http_wrapper_calls``: it inspects
+    adapter declarations that bind to transports and the call sites that invoke
+    them, producing an inventory with binding provenance and confidence per
+    candidate.  Used by Gate 8 to count wrapper candidates independently of the
+    traced-call denominator.
+    """
+    from blastradius.ts_parser import parse_ts_tree
+
+    trees: dict[str, tuple[tree_sitter.Tree, bytes]] = {}
+    transports_by_file: dict[str, dict[str, _TransportSpec]] = {}
+    adapters_by_file: dict[str, dict[str, dict[str, _AdapterMethod]]] = {}
+    default_exports: dict[str, str | None] = {}
+    root_res = repo_root.resolve() if repo_root is not None else None
+
+    for rel_file in sorted(file_facts):
+        if (
+            rel_file.endswith(_TS_EXTS)
+            and not rel_file.endswith(".d.ts")
+            and (raw := _read_ts_bytes(rel_file, repo_root, source_overrides, root_res))
+            is not None
+        ):
+            try:
+                raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                continue
+            tree = parse_ts_tree(rel_file, raw)
+            trees[rel_file] = (tree, raw)
+            _c, t, a, de, _bac = _collect_file_defs(rel_file, tree, raw)
+            transports_by_file[rel_file] = t
+            adapters_by_file[rel_file] = a
+            default_exports[rel_file] = de
+
+    def follow_barrel(
+        target_file: str, symbol: str, seen: set[tuple[str, str]] | None = None
+    ) -> tuple[str, str]:
+        current_file, current_symbol = target_file, symbol
+        visited = set(seen or ())
+        visited.add((current_file, current_symbol))
+        for _ in range(6):
+            if current_symbol == "default" and default_exports.get(current_file):
+                current_symbol = default_exports[current_file] or current_symbol
+            if (
+                current_symbol in transports_by_file.get(current_file, {})
+                or current_symbol in adapters_by_file.get(current_file, {})
+            ):
+                return current_file, current_symbol
+            facts = file_facts.get(current_file)
+            if facts is None or not callable(resolve_ts_file):
+                return current_file, current_symbol
+            moved = False
+            for reexport in facts.reexports:
+                next_file = resolve_ts_file(current_file, reexport.module)
+                if not isinstance(next_file, str):
+                    continue
+                for original, alias in reexport.names:
+                    if original != "*" and (alias or original) == current_symbol:
+                        candidate = (next_file, original)
+                        if candidate not in visited:
+                            visited.add(candidate)
+                            current_file, current_symbol = candidate
+                            moved = True
+                            break
+                if moved:
+                    break
+            if moved:
+                continue
+            for reexport in facts.reexports:
+                if not any(
+                    original == "*" and alias is None
+                    for original, alias in reexport.names
+                ):
+                    continue
+                next_file = resolve_ts_file(current_file, reexport.module)
+                if not isinstance(next_file, str) or (next_file, current_symbol) in visited:
+                    continue
+                next_facts = file_facts.get(next_file)
+                if (
+                    current_symbol in transports_by_file.get(next_file, {})
+                    or current_symbol in adapters_by_file.get(next_file, {})
+                    or (next_facts is not None and next_facts.reexports)
+                ):
+                    visited.add((next_file, current_symbol))
+                    current_file = next_file
+                    moved = True
+                    break
+            if not moved:
+                break
+        return current_file, current_symbol
+
+    def resolve_import(source_file: str, symbol: str) -> tuple[str, str] | None:
+        facts = file_facts.get(source_file)
+        if facts is None or not callable(resolve_ts_file):
+            return None
+        for imported in facts.imports:
+            target_file = resolve_ts_file(source_file, imported.module)
+            if not isinstance(target_file, str):
+                continue
+            for original, alias in imported.names:
+                if (alias or original) != symbol:
+                    continue
+                target_symbol = (
+                    default_exports.get(target_file) if original == "default" else original
+                )
+                if target_symbol:
+                    return follow_barrel(target_file, target_symbol)
+        return None
+
+    # Collect every call site that invokes an adapter method (not a direct fetch).
+    called_adapter_identities: set[tuple[str, str]] = set()
+    for rel_file, (tree, src) in sorted(trees.items()):
+        stack: list[tree_sitter.Node] = [tree.root_node]
+        while stack:
+            node = stack.pop()
+            if node.type == "call_expression":
+                fn_n = node.child_by_field_name("function")
+                if fn_n is not None:
+                    fn_txt = _text(fn_n, src)
+                    if fn_n.type == "identifier":
+                        identity = fn_txt
+                        amap = adapters_by_file.get(rel_file, {})
+                        if identity in amap:
+                            called_adapter_identities.add((rel_file, identity))
+                        else:
+                            imported = resolve_import(rel_file, identity)
+                            if imported and imported[1] in adapters_by_file.get(imported[0], {}):
+                                called_adapter_identities.add((imported[0], imported[1]))
+                    elif fn_n.type == "member_expression":
+                        obj_n = fn_n.child_by_field_name("object")
+                        prop_n = fn_n.child_by_field_name("property")
+                        if obj_n is not None and prop_n is not None and obj_n.type == "identifier":
+                            rvar = _text(obj_n, src)
+                            mname = _text(prop_n, src)
+                            file_adapters = adapters_by_file.get(rel_file)
+                            method_map: dict[str, _AdapterMethod] | None = None
+                            if file_adapters is not None:
+                                method_map = file_adapters.get(rvar)
+                            target = resolve_import(rel_file, rvar)
+                            if method_map is None and target is not None:
+                                target_map = adapters_by_file.get(target[0], {}).get(target[1])
+                                if target_map is not None and mname in target_map:
+                                    called_adapter_identities.add((
+                                        target[0], f"{target[1]}.{mname}"
+                                    ))
+                            if method_map is not None and mname in method_map:
+                                called_adapter_identities.add((rel_file, f"{rvar}.{mname}"))
+            for ch in reversed(node.children):
+                stack.append(ch)
+
+    candidates: list[WrapperCandidate] = []
+    for rel_file in sorted(adapters_by_file):
+        for obj_name in sorted(adapters_by_file[rel_file]):
+            method_map = adapters_by_file[rel_file][obj_name]
+            for mname in sorted(method_map):
+                am = method_map[mname]
+                tr = (
+                    am.direct_transport
+                    or transports_by_file.get(am.target_file, {}).get(am.target_fn)
+                )
+                if tr is None:
+                    imported = resolve_import(am.target_file, am.target_fn)
+                    if imported is not None:
+                        tr = transports_by_file.get(imported[0], {}).get(imported[1])
+                if tr is None:
+                    # An arbitrary object method is not an HTTP opportunity.
+                    # Unresolved candidates still require transport evidence.
+                    continue
+                # The declaration and binding are the candidate evidence.  A
+                # failed call resolution is represented by the callsite
+                # candidate below, when a transport binding exists.
+                method = "GET"
+                endpoint = (
+                    _join_url_parts(tr.url_parts) if tr and tr.url_parts else ""
+                ) or ""
+                wrapper_identity = (
+                    f"{obj_name}.{mname}" if obj_name != mname else mname
+                )
+                is_called = (rel_file, wrapper_identity) in called_adapter_identities
+                provenance = "direct" if am.target_file == rel_file else "via-import"
+                confidence = "direct" if am.direct_transport is not None else "via-import"
+                candidates.append(WrapperCandidate(
+                    source_file=rel_file,
+                    location=am.line,
+                    wrapper_identity=wrapper_identity,
+                    http_method=method,
+                    endpoint=endpoint,
+                    binding_provenance=provenance,
+                    confidence=confidence,
+                    declaration_only=not is_called,
+                    resolved=False,
+                    resolution_reason="not_invoked" if not is_called else "",
+                ))
+    # Add consumer bindings independently of successful tracing.  This is a
+    # supplement to declaration evidence, never a replacement for it.  In
+    # particular, unresolved calls remain in the denominator and a name such
+    # as ``useOrders`` is not a hook merely because it starts with ``use``.
+    callsite_candidates: dict[tuple[str, str], WrapperCandidate] = {}
+    for call in trace_http_wrapper_calls(
+        file_facts, resolve_ts_file, repo_root, source_overrides
+    ):
+        if call.receiver == "fetch":
+            continue
+        key = (call.file, call.receiver)
+        callsite_candidates.setdefault(key, WrapperCandidate(
+                source_file=call.file,
+                location=call.line,
+                wrapper_identity=call.receiver,
+                http_method=call.method,
+                endpoint=call.path,
+                binding_provenance="via-import",
+                confidence="direct",
+                declaration_only=False,
+                resolved=call.status == "resolved",
+                resolution_reason=call.reason if call.status != "resolved" else "",
+            ))
+    existing = {(c.source_file, c.wrapper_identity) for c in candidates}
+    for key, candidate in callsite_candidates.items():
+        if key not in existing:
+            candidates.append(candidate)
+    candidates.sort(key=lambda c: (c.source_file, c.wrapper_identity, c.location))
+    return candidates
 
 
 def _resolve_call(
@@ -628,7 +970,11 @@ def _resolve_call(
     call_file: str, line: int, symbol: str, recv_var: str,
     transports_by_file: dict[str, dict[str, _TransportSpec]], resolve_import: object,
 ) -> TracedHttpCall | None:
-    recv = f"{recv_var}.{am.method_name}"
+    recv = (
+        recv_var
+        if (am.direct_transport is not None and recv_var == am.method_name)
+        else f"{recv_var}.{am.method_name}"
+    )
     if any(a.type == "spread_element" for a in args_node.named_children):
         return _indet(call_file, line, "", "spread_args", recv, symbol)
     call_env: dict[str, tuple[_ExprPart, ...]] = {}

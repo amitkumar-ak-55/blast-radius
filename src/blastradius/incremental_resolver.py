@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from blastradius.incremental_scope import (
 from blastradius.indexer import FileFacts, module_path_for_file
 from blastradius.python_roots import build_contexts, context_for_file
 from blastradius.resolver import (
+    ResolvedEdge,
     ResolutionResult,
     _build_import_map,
     _build_indexes,
@@ -51,11 +53,13 @@ from blastradius.sqlite_cache import (
     FLAG_ENV,
     FLAG_FASTAPI,
     FLAG_NEXTJS,
+    FLAG_STRUCTURED,
     FLAG_SYS_PATH,
     FLAG_TS_HTTP,
     LazyFileFactsMap,
     compute_facts_flags,
 )
+from blastradius.performance_trace import TRACE
 
 
 def resolve_incremental(
@@ -87,26 +91,42 @@ def resolve_incremental(
     all_ts = all(f.endswith(ALL_TS_EXTENSIONS) for f in changed_set)
     if not (all_py or all_ts):
         return None
+    non_struct_disq = DISQUALIFYING_FLAGS & ~FLAG_STRUCTURED
     for f in changed_set:
-        if is_special_file(f) or (old_flags.get(f, 0) & DISQUALIFYING_FLAGS):
+        old_fl = old_flags.get(f, 0)
+        if is_special_file(f) or (old_fl & non_struct_disq):
             return None
-        if f not in deleted and (compute_facts_flags(f, file_facts[f]) & DISQUALIFYING_FLAGS):
+        new_fl = compute_facts_flags(f, file_facts[f]) if f not in deleted else 0
+        if new_fl & non_struct_disq:
             return None
+        if (old_fl & FLAG_STRUCTURED) or (new_fl & FLAG_STRUCTURED):
+            if f in deleted:
+                return None
+            prior_st = sorted(
+                (
+                    s
+                    for k, s in prior_res.structured_types_by_key.items()
+                    if f'"{f}"' in k or k.startswith(f"{f}::")
+                ),
+                key=lambda s: s.type_symbol,
+            )
+            curr_st = sorted(
+                file_facts[f].structured_types,
+                key=lambda s: s.type_symbol,
+            )
+            if prior_st != curr_st:
+                return None
         if f in deleted or f not in old_flags:
             parent_dir = f.rsplit("/", 1)[0] if "/" in f else ""
             if parent_dir and f"{parent_dir}/__init__.py" in current_hashes:
                 return None
 
-    bare_names = changed_bare_names(prior_res, changed_set, deleted, file_facts)
-    recompute_files = collect_recompute_files(
-        prior_res, changed, changed_set, deleted, bare_names, current_hashes, file_facts
-    )
-    if prior_res.structured_types and any(
-        e.source_file in recompute_files or e.target_file in (recompute_files | deleted)
-        for e in prior_res.edges[prior_res.db_edge_range[1] :]
-    ):
-        return None
-
+    with TRACE.stage("changed_file_resolution"):
+        bare_names = changed_bare_names(prior_res, changed_set, deleted, file_facts)
+    with TRACE.stage("affected_scope_discovery"):
+        recompute_files = collect_recompute_files(
+            prior_res, changed, changed_set, deleted, bare_names, current_hashes, file_facts
+        )
     need_fastapi, need_nextjs, need_db = resolve_domain_flags(
         changed_set,
         deleted,
@@ -117,34 +137,30 @@ def resolve_incremental(
         file_facts,
         recompute_files=recompute_files,
     )
-    has_src_pkg = "src/__init__.py" in current_hashes
-    all_mod_index: dict[str, str] = {}
-    for p in sorted(current_hashes):
-        mp = module_path_for_file(p)
-        all_mod_index[mp] = p
-        if not has_src_pkg and mp.startswith("src."):
-            all_mod_index.setdefault(mp[4:], p)
-    ts_configs = _load_ts_path_config(repo_root)
-    needed = expand_import_targets(
-        recompute_files, file_facts, current_hashes, all_mod_index, ts_configs
+    from blastradius.incremental_helpers import collect_py_scoped_roots
+
+    py_scoped_roots, has_src_pkg, all_mod_index = collect_py_scoped_roots(
+        repo_root, file_facts, current_hashes
     )
-    if has_src_pkg:
-        needed.add("src/__init__.py")
+
+    ts_configs = _load_ts_path_config(repo_root)
     if isinstance(file_facts, (LazyFileFactsMap, OverlayFactsMap)):
-        needed |= file_facts.files_with_flag(FLAG_SYS_PATH) & set(current_hashes)
+        # Closure distributes over seed union. Visit shared package trees only once.
+        seeds = set(recompute_files)
         if need_fastapi:
-            fa_seeds = {
+            seeds.update(
                 p for p in file_facts.files_with_flag(FLAG_CONTRACTS | FLAG_FASTAPI | FLAG_ENV)
                 if p in current_hashes and p.endswith(".py")
-            }
-            needed |= expand_import_targets(
-                fa_seeds, file_facts, current_hashes, all_mod_index, ts_configs
             )
         if need_db:
-            db_seeds = file_facts.files_with_flag(FLAG_DB) & set(current_hashes)
-            needed |= expand_import_targets(
-                db_seeds, file_facts, current_hashes, all_mod_index, ts_configs
+            seeds.update(file_facts.files_with_flag(FLAG_DB) & set(current_hashes))
+        with TRACE.stage("candidate_generation_and_dependency_expansion"):
+            needed = expand_import_targets(
+                seeds, file_facts, current_hashes, all_mod_index, ts_configs, py_scoped_roots
             )
+        if has_src_pkg:
+            needed.add("src/__init__.py")
+        needed |= file_facts.files_with_flag(FLAG_SYS_PATH) & set(current_hashes)
         if need_nextjs:
             ts_seeds = {
                 p for p in file_facts.files_with_flag(FLAG_NEXTJS | FLAG_CONTRACTS | FLAG_TS_HTTP)
@@ -159,18 +175,25 @@ def resolve_incremental(
     if hasattr(file_facts, "prefetch"):
         file_facts.prefetch(p for p in needed if p in current_hashes)
     scoped_facts = {p: file_facts[p] for p in sorted(needed) if p in current_hashes}
-    module_index, qualified_index, _bare = _build_indexes(scoped_facts)
+    with TRACE.stage("index_rebuilding"):
+        module_index, qualified_index, _bare = _build_indexes(scoped_facts)
     for mod, f_path in all_mod_index.items():
         module_index.setdefault(mod, f_path)
-    qualified_suffix_index = _build_qualified_suffix_index(qualified_index)
+    del _bare
+    qualified_suffix_index = (
+        _build_qualified_suffix_index(qualified_index)
+        if any(scoped_facts[p].string_refs for p in recompute_files if p in scoped_facts)
+        else {}
+    )
     candidate_targets = updated_candidate_targets(
         prior_res.candidate_targets, changed_set, deleted, file_facts
     )
     contexts = build_contexts(repo_root, scoped_facts)
-    import_map, new_reexports, warnings = _build_import_map(
-        scoped_facts, module_index, qualified_index,
-        repo_root=repo_root, contexts=contexts, ts_configs=ts_configs,
-    )
+    with TRACE.stage("import_binding"):
+        import_map, new_reexports, warnings = _build_import_map(
+            scoped_facts, module_index, qualified_index,
+            repo_root=repo_root, contexts=contexts, ts_configs=ts_configs,
+        )
     for ctx in contexts.values():
         warnings.extend(ctx.warnings)
     reexport_aliases = prune_stale_reexports(
@@ -234,13 +257,23 @@ def resolve_incremental(
 
     nj_start = len(edges)
     if need_nextjs:
+        ts_mod_cache: dict[tuple[str, str], str | None] = {}
+
+        def _cached_ts_file(
+            f: str,
+            spec: str,
+            _cache: dict[tuple[str, str], str | None] = ts_mod_cache,
+        ) -> str | None:
+            key = (f, spec)
+            if key not in _cache:
+                _cache[key] = _resolve_ts_module_file(f, spec, scoped_facts, ts_configs)
+            return _cache[key]
+
         nj_res = resolve_nextjs_react(
             file_facts=scoped_facts,
             import_map=import_map,
             resolve_symbol=_sym_res,
-            resolve_ts_file=lambda f, spec: _resolve_ts_module_file(
-                f, spec, scoped_facts, ts_configs
-            ),
+            resolve_ts_file=_cached_ts_file,
             repo_root=repo_root,
         )
         edges.extend(nj_res.edges)
@@ -274,14 +307,102 @@ def resolve_incremental(
         )
         db_contracts = tuple(r for r in prior_res.db_contracts if r.file not in deleted)
     db_range = (db_start, len(edges))
-
-    edges.extend(
-        e
-        for e in prior_res.edges[prior_res.db_edge_range[1] :]
-        if e.source_file not in recompute_files and e.source_file not in deleted
-    )
     identity = DeclarationIndex(scoped_facts)
-    for edge in edges:
+
+    # Structured declarations are a repository-wide contract.  A changed
+    # schema, removed declaration, or uncertain binding must use the
+    # authoritative full resolver.  A consumer-only edit is safe to resolve
+    # incrementally, but its old structured-use edge must not be left in the
+    # tail: its source line and binding may have changed.
+    structured_tail = prior_res.edges[prior_res.db_edge_range[1] :]
+    structured_recompute = set(recompute_files)
+
+    def _structured_key(target_file: str, target_name: str) -> str:
+        key = identity.key_for(target_file, target_name)
+        if key is not None:
+            return key
+        for candidate, info in prior_res.structured_types_by_key.items():
+            if info.type_symbol != target_name or not candidate.startswith("decl:"):
+                continue
+            try:
+                payload = json.loads(candidate[5:])
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(payload, list) and len(payload) > 1 and payload[1] == target_file:
+                return candidate
+        return ""
+
+    new_structured_edges: list[Any] = []
+    for source_file in sorted(structured_recompute):
+        facts = scoped_facts.get(source_file)
+        if facts is None:
+            return None
+        source_imports = import_map.get(source_file, {})
+        mod_prefix = module_path_for_file(source_file)
+        for usage in facts.structured_usages:
+            if usage.usage_kind != "unpack_or_serialize":
+                continue
+            resolved = _resolve_symbol_ref(
+                usage.target_expr,
+                source_imports,
+                qualified_index,
+                reexport_aliases,
+                module_index,
+                mod_prefix,
+                source_file=source_file,
+                file_facts=scoped_facts,
+            )
+            if resolved is None:
+                continue
+            target_name, target_file, confidence = resolved
+            target_key = _structured_key(target_file, target_name)
+            if target_key and target_key not in prior_res.structured_types_by_key:
+                if target_name not in prior_res.structured_types:
+                    continue
+            if not target_key:
+                # A newly rebound target cannot be proven equivalent from the
+                # scoped state.  Preserve the existing conservative fallback.
+                if target_name not in prior_res.structured_types:
+                    return None
+                continue
+            source_name = (
+                f"{mod_prefix}.{usage.enclosing_function}"
+                if usage.enclosing_function else mod_prefix
+            )
+            new_structured_edges.append(
+                ResolvedEdge(
+                    source_file=source_file,
+                    source_name=source_name,
+                    source_line=usage.line,
+                    target_file=target_file,
+                    target_name=target_name,
+                    target_key=target_key,
+                    edge_type="structured_use",
+                    confidence=confidence,
+                    source_key=identity.key_for(source_file, source_name) or "",
+                )
+            )
+
+    retained_structured = [
+        e for e in structured_tail
+        if e.source_file not in structured_recompute
+        and e.source_file not in deleted
+        and e.target_file not in deleted
+    ]
+    structured_edges = retained_structured + new_structured_edges
+    structured_edges.sort(key=lambda e: (
+        e.source_file, e.source_line, e.target_file, e.target_name, e.edge_type
+    ))
+    edges.extend(structured_edges)
+
+    key_edge_slices: list[Any] = list(new_core)
+    if need_fastapi:
+        key_edge_slices.extend(edges[fp_range[0] : fp_range[1]])
+    if need_nextjs:
+        key_edge_slices.extend(edges[nj_range[0] : nj_range[1]])
+    if need_db:
+        key_edge_slices.extend(edges[db_range[0] : db_range[1]])
+    for edge in key_edge_slices:
         if not edge.source_key and edge.source_file in scoped_facts:
             edge.source_key = identity.key_for(edge.source_file, edge.source_name) or ""
         if not edge.target_key and edge.target_file in scoped_facts:
@@ -301,7 +422,8 @@ def resolve_incremental(
         component_props=comp_props, extra_client_endpoints=extra_cli, boundary_violations=b_viols,
         db_contracts=db_contracts, structured_types=dict(prior_res.structured_types),
         pydantic_models_by_key=pydantic_by_key, component_props_by_key=comp_by_key,
-        structured_types_by_key=dict(prior_res.structured_types_by_key), warnings=warnings,
+        structured_types_by_key=dict(prior_res.structured_types_by_key),
+        warnings=list(dict.fromkeys(warnings)),
         suppressed_client_sites=sup_sites, client_rewrite_evidence=rw_ev,
         traced_http_calls=traced, has_traced_http_calls=True, nextjs_edge_range=nj_range,
         core_edge_end=core_edge_end, fastapi_edge_range=fp_range, db_edge_range=db_range,
@@ -332,12 +454,13 @@ def resolve_incremental(
                 else set(current_hashes)
             )
             c_facts = [file_facts[p] for p in sorted(c_paths & set(current_hashes))]
-        updated_prebuilt = update_prebuilt_graph(
-            prior_prebuilt,
-            {f: file_facts[f] for f in sorted(changed_set - deleted)},
-            deleted,
-            new_res,
-            contract_facts=c_facts,
-            ownership_index=new_own,
-        )
+        with TRACE.stage("snapshot_reconstruction"):
+            updated_prebuilt = update_prebuilt_graph(
+                prior_prebuilt,
+                {f: file_facts[f] for f in sorted(changed_set - deleted)},
+                deleted,
+                new_res,
+                contract_facts=c_facts,
+                ownership_index=new_own,
+            )
     return new_res, new_own, updated_prebuilt

@@ -302,6 +302,7 @@ class BlastGraph:
         self._accepted_http_contracts: dict[
             str, list[tuple[ContractEndpoint, ContractEndpoint, bool]]
         ] = {}
+        self._canonical_edge_counts: dict[str, int] | None = None
 
         if prebuilt_graph is not None:
             from blastradius.graph_snapshot import restore_graph_from_snapshot
@@ -648,6 +649,81 @@ class BlastGraph:
                         **attrs, "target_file": target_file,
                         "target_key": self._node_to_key.get(target, ""),
                     }
+
+    def iter_file_dependencies(
+        self,
+        target_files: set[str] | None = None,
+        source_files: set[str] | None = None,
+    ) -> Iterator[tuple[str, str, str]]:
+        """Yield bounded ``(source_file, target_file, provenance)`` dependencies."""
+        if self._lazy_snap is not None:
+            from blastradius.lazy_graph_view import expand_file_dependency_index
+
+            raw_index = self._lazy_snap.get("dependency_file_index")
+            index_version = self._lazy_snap.get("dependency_file_index_version")
+            if isinstance(raw_index, dict) and index_version == 2:
+                index = expand_file_dependency_index(
+                    raw_index,
+                    [str(path) for path in self._lazy_snap.get("dependency_node_file_table", [])],
+                    self._lazy_snap.get("node_rows", []),
+                )
+                if index is not None:
+                    yielded: set[tuple[str, str, str]] = set()
+                    direct_targets = (
+                        sorted(target_files)
+                        if target_files is not None
+                        else sorted(index["direct"])
+                    )
+                    for target in direct_targets:
+                        sources = index["direct"].get(target, [])
+                        if target_files is not None and target not in target_files:
+                            continue
+                        for source in sources:
+                            if source_files is not None and source not in source_files:
+                                continue
+                            yielded.add((source, target, "direct"))
+                    for target, groups in self._candidate_groups.items():
+                        target_file = str(self._node_field(target, 1, "file", ""))
+                        if target_files is not None and target_file not in target_files:
+                            continue
+                        for group in groups:
+                            for source in index["candidate"].get(group, []):
+                                if source_files is not None and source not in source_files:
+                                    continue
+                                yielded.add((source, target_file, "name-match-only"))
+                    yield from sorted(yielded)
+                    return
+            elif isinstance(raw_index, dict):
+                # Older snapshots did not index resolver-only edges.  Do not
+                # interpret that incomplete index as an empty dependency set.
+                from blastradius.performance_trace import TRACE
+
+                TRACE.add_counts(legacy_dependency_index_fallback=1)
+                yielded_legacy: set[tuple[str, str, str]] = set()
+                for _source, _target, attrs in self.iter_edges():
+                    source_file = str(attrs.get("source_file", ""))
+                    target_file = str(attrs.get("target_file", ""))
+                    if (
+                        (target_files is None or target_file in target_files)
+                        and (source_files is None or source_file in source_files)
+                    ):
+                        yielded_legacy.add(
+                            (source_file, target_file, str(attrs.get("confidence", "direct")))
+                        )
+                yield from sorted(yielded_legacy)
+                return
+        if self._nx_graph is None:
+            return
+        yielded_nx: set[tuple[str, str, str]] = set()
+        for source, target, attrs in self._graph.edges(data=True):
+            source_file = str(attrs.get("source_file", self._graph.nodes[source].get("file", "")))
+            target_file = str(attrs.get("target_file", self._graph.nodes[target].get("file", "")))
+            if (
+                (target_files is None or target_file in target_files)
+                and (source_files is None or source_file in source_files)
+            ):
+                yielded_nx.add((source_file, target_file, str(attrs.get("confidence", "direct"))))
+        yield from sorted(yielded_nx)
 
     def _resolve_symbol_nodes(self, symbol: str) -> list[str]:
         """Resolve a node id, dotted display name, or bare name to canonical node ids."""
@@ -1708,8 +1784,29 @@ class BlastGraph:
         return int(self._graph.number_of_nodes())
 
     @property
+    def snapshot_node_count(self) -> int:
+        """Return the persisted node count without materializing NetworkX."""
+        if self._lazy_snap is not None:
+            return len(self._lazy_snap.get("node_ids", ()))
+        return self.node_count
+
+    @property
     def edge_count(self) -> int:
         return int(self._graph.number_of_edges())
+
+    @property
+    def canonical_edge_count(self) -> int:
+        """Return persisted graph edge rows without counting expanded resolver records."""
+        if self._canonical_edge_counts is not None:
+            return int(self._canonical_edge_counts.get("edge_row_count", 0))
+        return self.edge_count
+
+    @property
+    def expanded_edge_count(self) -> int:
+        """Return resolver records, including candidate and extra records."""
+        if self._canonical_edge_counts is not None:
+            return int(self._canonical_edge_counts.get("res_edge_count", 0))
+        return len(self.resolution.edges)
 
 
 def build_graph(

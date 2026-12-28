@@ -147,11 +147,15 @@ def test_alias_lookup_visits_edges_once() -> None:
             assert self.visits == 1
             return iter(self.edges)
 
-    facts = {}
+    facts = {
+        "provider.py": parse_python_source(
+            "provider.py", "def get(): pass\n", ["def get(): pass"]
+        )
+    }
     edges = []
     for number in range(600):
         file = f"package{number}/consumer.py"
-        source = "from external import get as local_get\n"
+        source = "from provider import get as local_get\n"
         facts[file] = parse_python_source(file, source, source.splitlines())
         edges.append(ResolvedEdge(file, "consumer", 1, "provider.py", "provider.get",
                                   "call", "name-match-only"))

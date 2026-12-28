@@ -143,6 +143,7 @@ def project_blast_radius_compact(
     include_windows: bool = True,
     grouping: Literal["ungrouped", "grouped"] = "grouped",
     max_tokens: int = 3500,
+    patch_budget: int | None = None,
     profile: Literal["full", "core"] = "full",
 ) -> dict[str, Any]:
     """Project a full blast-radius response into a compact, weak-model-safe schema."""
@@ -213,7 +214,10 @@ def project_blast_radius_compact(
     if view == "evidence" and grouping == "grouped" and repo_root is not None:
         py_files = [f for f in sites_by_file if f.endswith(".py")]
         file_sources = {
-            f: raw for f in py_files if (raw := _read_contained_bytes(repo_root, f)) is not None
+            f: raw
+            for f in py_files
+            if (repo_root / f).is_file()
+            and (raw := _read_contained_bytes(repo_root, f)) is not None
         }
         resolved_sites = [
             SiteRecord(
@@ -247,8 +251,7 @@ def project_blast_radius_compact(
         )
         if windows_by_file:
             out["windows_by_file"] = windows_by_file
-        if omitted:
-            out["windows_omitted"] = omitted
+        out["windows_omitted"] = omitted
         for rel, slist in sites_by_file.items():
             for site in slist:
                 meta = site_meta.get((rel, site["line"]))
@@ -257,6 +260,17 @@ def project_blast_radius_compact(
                         if mkey in meta:
                             site[mkey] = meta[mkey]
 
+    if view == "patch" and patch_budget is not None:
+        patch_fields: dict[str, Any] = {
+            key: out[key] for key in ("windows_by_file", "windows_omitted") if key in out
+        }
+        bounded_patch = fit_compact_budget(
+            {"sites_by_file": {}, **patch_fields}, patch_budget, profile, ()
+        )
+        bounded_patch.pop("sites_by_file", None)
+        for key in ("windows_by_file", "windows_omitted"):
+            out.pop(key, None)
+        out.update(bounded_patch)
     return fit_compact_budget(out, max_tokens, profile, _BLAST_SAFETY_KEYS)
 
 

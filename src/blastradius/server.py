@@ -251,12 +251,15 @@ def run_get_blast_radius(
     change_type: str = "signature",
     mutation_kind: str = "breaking_change",
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    patch_budget: int | None = None,
     calibrated: bool = False,
     output_profile: Literal["full", "compact"] = "full",
     profile: Literal["full", "core"] = "full",
     view: str = "summary",
 ) -> dict[str, Any]:
     """Synchronous implementation of consolidated ``get_blast_radius``."""
+    if patch_budget is not None and patch_budget < 1:
+        raise ValueError("patch_budget must be positive")
     from blastradius import snapshot_service as _snap
     from dataclasses import asdict
     from blastradius.blast import (
@@ -324,7 +327,13 @@ def run_get_blast_radius(
 
                 if not isinstance(exc, CacheCorruptionError) or _attempt == 1:
                     raise
+                from blastradius.sqlite_cache import save_sqlite_delta
+
                 _snap.invalidate_cached_graph_state(repo_root)
+                try:
+                    save_sqlite_delta(repo_root, reset_all=True)
+                except OSError:
+                    pass
         static_affected_files = {
             str(entry.get("file", ""))
             for entry in result.get("affected", [])
@@ -419,7 +428,9 @@ def run_get_blast_radius(
             error_payload = enforce_response_budget(error_payload, max_tokens)
         if output_profile == "compact":
             return canonicalize_dict(
-                project_blast_radius_compact(error_payload, max_tokens=max_tokens)
+                project_blast_radius_compact(
+                    error_payload, max_tokens=max_tokens, patch_budget=patch_budget
+                )
             )
         return canonicalize_dict(error_payload)
     if warnings:
@@ -432,6 +443,7 @@ def run_get_blast_radius(
                 affected_objs=prediction_objs,
                 repo_root=repo_root_resolved,
                 max_tokens=max_tokens,
+                patch_budget=patch_budget,
                 profile=profile,
                 view=compact_view,
             )
@@ -482,7 +494,13 @@ def run_get_symbol_context(
 
                 if not isinstance(exc, CacheCorruptionError) or _attempt == 1:
                     raise
+                from blastradius.sqlite_cache import save_sqlite_delta
+
                 _snap.invalidate_cached_graph_state(repo_root)
+                try:
+                    save_sqlite_delta(repo_root, reset_all=True)
+                except OSError:
+                    pass
     except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
             "ambiguous": False,
@@ -692,7 +710,13 @@ def run_verify_edit_impact(
 
                 if not isinstance(exc, CacheCorruptionError) or _attempt == 1:
                     raise
+                from blastradius.sqlite_cache import save_sqlite_delta
+
                 _snap.invalidate_cached_graph_state(repo_root)
+                try:
+                    save_sqlite_delta(repo_root, reset_all=True)
+                except OSError:
+                    pass
         result["stale_files"] = stale_files
     except (ValueError, OSError, KeyError) as exc:
         return canonicalize_dict({
@@ -873,6 +897,7 @@ def create_mcp_server(
             change_type: str = "signature",
             mutation_kind: str = "breaking_change",
             max_tokens: int = DEFAULT_MAX_TOKENS,
+            patch_budget: int | None = None,
             calibrated: bool = False,
             view: str = view,
             repo_path: str | None = None,
@@ -888,6 +913,7 @@ def create_mcp_server(
                     change_type=change_type,
                     mutation_kind=mutation_kind,
                     max_tokens=max_tokens,
+                    patch_budget=patch_budget,
                     calibrated=calibrated,
                     repo_path=repo_path,
                     mcp_roots=roots,
@@ -1256,6 +1282,11 @@ def main(
     env_prof, env_out = _resolve_profile_env()
     eff_prof = profile or env_prof
     eff_out = output_profile or env_out
+    if eff_prof == "core" and eff_out == "compact":
+        from blastradius.core_stdio import run as run_core_stdio
+
+        run_core_stdio()
+        return
     existing = globals().get("mcp")
     if (
         existing is not None
