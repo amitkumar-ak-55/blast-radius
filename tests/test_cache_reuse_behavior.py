@@ -20,7 +20,8 @@ def _git_commit(repo: Path) -> None:
         ["git", "config", "user.email", "t@e.com"],
         ["git", "config", "user.name", "T"],
         ["git", "add", "."],
-        ["git", "commit", "-q", "-m", "init"],
+        # Background maintenance can remove its lock between the two byte snapshots.
+        ["git", "-c", "maintenance.auto=false", "commit", "-q", "-m", "init"],
     ):
         subprocess.run(cmd, cwd=repo, check=True, capture_output=True)
 
