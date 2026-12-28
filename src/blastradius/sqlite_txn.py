@@ -33,6 +33,20 @@ def execute_sqlite_delta_tx(
     in_tx = True
     try:
         was_incompat = init_sqlite_schema(conn, journal_mode=journal_mode)
+        if slots_to_write and not reset_all and head_meta is None and not copy_slots_from:
+            clean_slots = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT slot FROM snapshot_slots WHERE slot IN (?, ?)",
+                    ("clean_head", "clean_head_edges"),
+                )
+            }
+            if clean_slots == {"clean_head", "clean_head_edges"}:
+                slots_to_write = []
+                copy_slots_from = [
+                    ("latest", "clean_head"),
+                    ("latest_edges", "clean_head_edges"),
+                ]
         if reset_all or was_incompat:
             conn.execute("DELETE FROM file_facts")
             conn.execute("DELETE FROM snapshot_slots")

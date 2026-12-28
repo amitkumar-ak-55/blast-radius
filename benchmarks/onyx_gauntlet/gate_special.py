@@ -1507,12 +1507,21 @@ def _run_scenario_a(
         if not alternative.is_file():
             return {"status": "BLOCKED", "error": "Alias alternative target is not a file"}
 
-        old_block = f'"{alias_old}": [\n        "{original_target}"\n      ],'
-        new_block = f'"{alias_old}": [\n        "{changed_target}"\n      ],'
-        new_text = text.replace(old_block, new_block, 1)
-        if new_text == text:
-            new_text = text.replace(f'"{alias_old}": ["{original_target}"]',
-                                    f'"{alias_old}": ["{changed_target}"]', 1)
+        alias_pattern = re.compile(
+            rf'("{re.escape(alias_old)}"\s*:\s*\[\s*)'
+            rf'"{re.escape(original_target)}"(\s*\])'
+        )
+        new_text, replacements = alias_pattern.subn(
+            rf'\1"{changed_target}"\2', text, count=1
+        )
+        if replacements == 0:
+            scalar_pattern = re.compile(
+                rf'("{re.escape(alias_old)}"\s*:\s*")'
+                rf'{re.escape(original_target)}(")'
+            )
+            new_text, replacements = scalar_pattern.subn(
+                rf'\1{changed_target}\2', text, count=1
+            )
         if new_text == text:
             return {"status": "BLOCKED", "error": "Alias mutation anchor not found"}
         _write_modified(repo, tsconfig, new_text.encode("utf-8"))

@@ -100,7 +100,7 @@ def test_7ga_clean_head_shares_two_blobs_compressed_meta_and_preserves_user_file
     con2.close()
     assert slots_after["clean_head"] == slots["clean_head"]
     assert slots_after["clean_head_edges"] == slots["clean_head_edges"]
-    assert blobs_after <= 4
+    assert blobs_after == 2
 
     # Corrupt schema_version -> rebuild must preserve unknown user_notes.txt
     con3 = sqlite3.connect(db_path)
