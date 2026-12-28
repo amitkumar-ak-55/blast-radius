@@ -7,6 +7,7 @@ import ctypes
 import faulthandler
 import json
 import os
+import sys
 import sqlite3
 import threading
 import time
@@ -18,7 +19,7 @@ _DIAGNOSTIC_STATE: dict[str, Any] = {}
 
 
 def _memory_sample() -> dict[str, float | None]:
-    if os.name != "nt":
+    if sys.platform != "win32":
         return {"available_ram_mib": None, "working_set_mib": None}
 
     class _MemoryStatus(ctypes.Structure):

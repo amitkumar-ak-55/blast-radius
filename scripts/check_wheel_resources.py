@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import hashlib
 import json
+import importlib.util
 import subprocess
 import sys
 import tempfile
@@ -49,7 +50,7 @@ def main() -> int:
                 "pip",
                 "wheel",
                 "--no-deps",
-                "--no-build-isolation",
+                *(["--no-build-isolation"] if importlib.util.find_spec("hatchling") else []),
                 "--wheel-dir",
                 str(wheel_dir),
                 str(repo_root),
