@@ -439,6 +439,33 @@ def test_merged_window_respects_max_window_chars_and_marks_omitted() -> None:
     assert status[5] == (False, "window_too_large")
 
 
+def test_patch_budget_preserves_overall_compact_sites(tmp_path: Path) -> None:
+    from blastradius.compact_format import project_blast_radius_compact
+
+    _write(tmp_path, "caller.py", "def caller():\n    target()\n")
+    full = {
+        "total_affected": 1,
+        "truncated": False,
+        "affected": [{"file": "caller.py", "line": 2, "confidence": "direct"}],
+    }
+    result = project_blast_radius_compact(
+        full, repo_root=tmp_path, view="patch", max_tokens=3500, patch_budget=300
+    )
+    assert result["total_affected"] == 1
+    assert result["sites_by_file"]
+    assert "windows_omitted" in result
+
+
+def test_patch_budget_reports_omitted_windows() -> None:
+    from blastradius.compact_budget import fit_compact_budget
+
+    windows = {"caller.py": [{"start": i, "lines": ["x" * 80]} for i in range(10)]}
+    result = fit_compact_budget(
+        {"sites_by_file": {}, "windows_by_file": windows}, 100, "full", ()
+    )
+    assert result["windows_omitted"] == 10
+
+
 def test_core_compact_truncation_preserves_recovery_hint_and_layer_2_modules(
     tmp_path: Path,
 ) -> None:

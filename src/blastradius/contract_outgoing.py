@@ -8,10 +8,13 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from blastradius.contract_outgoing_extra import collect_client_endpoints
+from blastradius.contract_outgoing_extra import lookup_http_candidates
 from blastradius.service_ownership import (
     FrontendCall,
     OwnershipIndex,
+    changed_frontend_cfg_dirs,
     corroborated_service_for_request,
+    is_client_file_in_scope,
     match_http_service_ownership,
 )
 
@@ -20,9 +23,11 @@ if TYPE_CHECKING:
     from blastradius.indexer import ContractEndpoint
 
 __all__ = [
+    "changed_frontend_cfg_dirs",
     "check_python_outgoing_contracts",
     "collect_client_endpoints",
     "compute_disappeared_owned_by_symbol",
+    "is_client_file_in_scope",
 ]
 
 
@@ -46,12 +51,13 @@ def compute_disappeared_owned_by_symbol(
     """Match baseline vs current HTTP occurrences per ``(file, symbol)`` multiset."""
     if baseline_client_endpoints is None:
         return {}, {}, {}
+    cfg_dirs = changed_frontend_cfg_dirs(changed_files)
     base_by_fs: dict[tuple[str, str], list[ContractEndpoint]] = {}
     base_counts: dict[tuple[str, str], Counter[tuple[str, str]]] = {}
     for b in baseline_client_endpoints:
         if b.protocol != "http":
             continue
-        if changed_files is not None and b.file not in changed_files:
+        if not is_client_file_in_scope(b.file, changed_files, cfg_dirs):
             continue
         fs = (b.file, b.symbol)
         base_by_fs.setdefault(fs, []).append(b)
@@ -62,7 +68,7 @@ def compute_disappeared_owned_by_symbol(
     for ep in current_client_endpoints:
         if ep.protocol != "http":
             continue
-        if changed_files is not None and ep.file not in changed_files:
+        if not is_client_file_in_scope(ep.file, changed_files, cfg_dirs):
             continue
         fs = (ep.file, ep.symbol)
         curr_counts.setdefault(fs, Counter())[
@@ -105,11 +111,7 @@ def compute_disappeared_owned_by_symbol(
                 continue
             b_meth = b_ep.method.upper()
             b_norm = _norm_ep_path(b_ep.path, param_seg_re)
-            bcands = (
-                base_by_path.get(b_norm, [])
-                if b_meth == "ANY"
-                else base_by_key.get((b_meth, b_norm), [])
-            )
+            bcands = lookup_http_candidates(b_norm, b_meth, base_by_key, base_by_path)
             b_evid = corroborated_service_for_request(froot, b_ep.path, base_own)
             b_dec = match_http_service_ownership(
                 FrontendCall(b_ep.path, b_meth, froot, b_evid), tuple(bcands), base_own

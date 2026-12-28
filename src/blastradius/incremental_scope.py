@@ -51,6 +51,7 @@ def expand_import_targets(
     current_hashes: dict[str, str],
     all_mod_index: dict[str, str],
     ts_configs: list[Any] | None = None,
+    py_scoped_roots: list[tuple[str, str]] | None = None,
 ) -> set[str]:
     """Transitively collect imported files (plus package ``__init__.py``) from ``seeds``."""
     needed = {s for s in seeds if s in current_hashes}
@@ -79,6 +80,18 @@ def expand_import_targets(
                         if (tgt := all_mod_index.get(m)) and tgt not in needed:
                             needed.add(tgt)
                             nxt.append(tgt)
+                    if cand_mod and py_scoped_roots:
+                        rel_mod = cand_mod.replace(".", "/")
+                        for root_rel, scope_dir in py_scoped_roots:
+                            if scope_dir != "." and not (
+                                src == scope_dir or src.startswith(scope_dir + "/")
+                            ):
+                                continue
+                            base_p = rel_mod if root_rel == "." else f"{root_rel}/{rel_mod}"
+                            for cand in (f"{base_p}.py", f"{base_p}/__init__.py"):
+                                if cand in current_hashes and cand not in needed:
+                                    needed.add(cand)
+                                    nxt.append(cand)
                     parts = (cand_mod or "").split(".")
                     for i in range(1, len(parts) + 1):
                         pkg_init = "/".join(parts[:i]) + "/__init__.py"
@@ -86,6 +99,16 @@ def expand_import_targets(
                             if p_cand in current_hashes and p_cand not in needed:
                                 needed.add(p_cand)
                                 nxt.append(p_cand)
+                        if py_scoped_roots:
+                            for root_rel, scope_dir in py_scoped_roots:
+                                if scope_dir != "." and not (
+                                    src == scope_dir or src.startswith(scope_dir + "/")
+                                ):
+                                    continue
+                                sc_init = pkg_init if root_rel == "." else f"{root_rel}/{pkg_init}"
+                                if sc_init in current_hashes and sc_init not in needed:
+                                    needed.add(sc_init)
+                                    nxt.append(sc_init)
                 elif mod.startswith("."):
                     raw = f"{src_dir}/{mod}" if src_dir else mod
                     norm_base = posixpath.normpath(raw)

@@ -173,6 +173,13 @@ def init_sqlite_schema(conn: sqlite3.Connection, *, journal_mode: str = "WAL") -
     return was_incompatible
 
 
+def configure_new_sqlite(conn: sqlite3.Connection) -> None:
+    """Set compact storage defaults before the first SQLite page is allocated."""
+    if conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
+        conn.execute("PRAGMA page_size = 65536")
+        conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+
+
 def try_set_journal_mode(conn: sqlite3.Connection, mode: str) -> None:
     """Switch SQLite journal_mode only when needed, ignoring lock contention."""
     try:

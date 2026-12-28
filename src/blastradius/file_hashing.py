@@ -86,6 +86,7 @@ def _iter_git_paths_fast(
                 git, "-C", str(repo_root),
                 "ls-files", "-z", "--cached", "--others", "--exclude-standard",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True, check=False, timeout=10,
         )
         if proc.returncode != 0:
@@ -173,14 +174,12 @@ def _hash_one_rel(
         size = int(st.st_size)
         if size > MAX_FILE_BYTES:
             return (rel, fpath, mtime_ns, size, f"oversized:{size}", None)
-        if size <= 262_144:
-            with open(checked_path, "rb", buffering=0) as fh:
-                raw = fh.read()
-            digest = hashlib.sha256(raw).hexdigest()
-            kept = raw if (want_bytes and digest != known_hash) else None
-            return (rel, fpath, mtime_ns, size, digest, kept)
         with open(checked_path, "rb") as fh:
-            if _FILE_DIGEST is not None and (not want_bytes or known_hash is not None):
+            # Small files cost less to read once than allocating file_digest's
+            # streaming buffer per path and reopening the read on a hash miss.
+            if size >= 262144 and _FILE_DIGEST is not None and (
+                not want_bytes or known_hash is not None
+            ):
                 digest = _FILE_DIGEST(fh, "sha256").hexdigest()
                 if not want_bytes or digest == known_hash:
                     return (rel, fpath, mtime_ns, size, digest, None)
@@ -227,7 +226,7 @@ def collect_current_file_states(
         ]
 
     if len(rel_paths) >= 64:
-        workers = min(8, os.cpu_count() or 4)
+        workers = min(12, max(8, (os.cpu_count() or 4) * 2))
         chunks = [rel_paths[i::workers] for i in range(workers) if rel_paths[i::workers]]
         with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
             results = [item for sub in pool.map(_hash_chunk, chunks) for item in sub]
@@ -260,7 +259,7 @@ def _is_config_rel(rel: str) -> bool:
         return True
     if name.startswith(("tsconfig", "jsconfig")) and name.endswith(".json"):
         return True
-    if "/" not in rel and name.startswith(("vite.config.", "next.config.")):
+    if name.startswith(("vite.config.", "next.config.")):
         return True
     return False
 
@@ -275,6 +274,7 @@ def _git_listed_config_files(repo_root: Path) -> list[Path] | None:
                 git, "-C", str(repo_root),
                 "ls-files", "-z", "--cached", "--others", "--exclude-standard",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
             timeout=10,
@@ -331,14 +331,13 @@ def collect_config_hashes(
         _hash_file(cfg_path)
     for app_cfg in _find_app_configs(repo_root):
         _hash_file(app_cfg)
-    _hash_file(repo_root / "pyproject.toml")
     for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
         dirnames[:] = sorted(
             d for d in dirnames
             if d not in SKIP_DIRS and not _is_link_or_junction(Path(dirpath) / d)
         )
         for filename in sorted(filenames):
-            if filename == "Dockerfile" or filename.startswith("Dockerfile."):
+            if filename in ("Dockerfile", "pyproject.toml") or filename.startswith("Dockerfile."):
                 _hash_file(Path(dirpath) / filename)
     for pattern in ("vite.config.", "next.config."):
         for p in sorted(p for p in repo_root.iterdir() if p.is_file()):

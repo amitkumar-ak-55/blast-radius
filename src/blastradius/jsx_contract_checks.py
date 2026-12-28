@@ -205,6 +205,7 @@ def check_jsx_prop_contracts(
     new_type_sources: dict[str, str] | None = None,
     old_consumer_sources: Mapping[str, str] | None = None,
     module_namespaces: Mapping[str, dict[str, str]] | None = None,
+    module_namespace_components: Mapping[str, dict[str, tuple[str, str]]] | None = None,
     ts_configs: list[Any] | tuple[Any, ...] = (),
     consumer_filter: set[str] | None = None,
 ) -> list[ContractFinding]:
@@ -228,16 +229,24 @@ def check_jsx_prop_contracts(
             for ns, tgt in (module_namespaces or {}).get(cfile, {}).items()
             if tgt == producer_file
         }
-        if not cmap and not ns_map:
+        ns_comp_map = {
+            loc: orig
+            for loc, (tgt, orig) in (module_namespace_components or {}).get(cfile, {}).items()
+            if tgt == producer_file
+        }
+        if not cmap and not ns_map and not ns_comp_map:
             continue
 
         def _resolve_tag(
             loc: str,
             _cmap: dict[str, str] = cmap,
             _ns_map: dict[str, str] = ns_map,
+            _ns_comp_map: dict[str, str] = ns_comp_map,
         ) -> str | None:
             if loc in _cmap:
                 return _cmap[loc]
+            if loc in _ns_comp_map:
+                return _ns_comp_map[loc]
             if "." in loc:
                 ns, comp_nm = loc.split(".", 1)
                 if ns in _ns_map:

@@ -116,6 +116,7 @@ def build_ownership_index(
     index.service_roots = frozenset(index.file_service.values())
 
     service_ports = compute_service_ports(index.file_service, repo_root)
+    compose_services = _discover_compose_services(repo_root, index.service_roots)
 
     config_files = _find_app_configs(repo_root) if repo_root is not None else []
     cfg_dirs = _config_rel_dirs(config_files, repo_root) if repo_root is not None else []
@@ -141,7 +142,12 @@ def build_ownership_index(
         if facts.next_rewrites:
             seen_rewrite_files.add(file)
         for rewrite in facts.next_rewrites:
-            hint = _rewrite_corroborated_service(rewrite, service_ports)
+            hint = _rewrite_corroborated_service(
+                rewrite,
+                service_ports,
+                service_roots=index.service_roots,
+                compose_services=compose_services,
+            )
             rewrites_acc.setdefault(frontend_root, []).append((rewrite, hint or ""))
     if repo_root is not None:
         from blastradius.extractors.nextjs_helpers import load_contained_next_rewrites
@@ -159,7 +165,12 @@ def build_ownership_index(
             if frontend_root is None:
                 continue
             for rewrite in load_contained_next_rewrites(repo_root, cfg):
-                hint = _rewrite_corroborated_service(rewrite, service_ports)
+                hint = _rewrite_corroborated_service(
+                    rewrite,
+                    service_ports,
+                    service_roots=index.service_roots,
+                    compose_services=compose_services,
+                )
                 rewrites_acc.setdefault(frontend_root, []).append((rewrite, hint or ""))
     index.frontend_rewrites = {k: tuple(v) for k, v in rewrites_acc.items()}
     for root, rules in index.frontend_rewrites.items():
@@ -200,11 +211,23 @@ def recorroborate_rewrites(
     file_service: Mapping[str, str],
     repo_root: Path | None,
 ) -> tuple[dict[str, tuple[tuple[NextRewrite, str], ...]], dict[str, str]]:
-    """Re-compute rewrite service corroboration using ``file_service`` ports."""
+    """Re-compute rewrite service corroboration using ``file_service`` ports and hosts."""
     service_ports = compute_service_ports(file_service, repo_root)
+    service_roots = frozenset(file_service.values())
+    compose_services = _discover_compose_services(repo_root, service_roots)
     out_rewrites = {
         root: tuple(
-            (rw, _rewrite_corroborated_service(rw, service_ports) or "") for rw, _ in pairs
+            (
+                rw,
+                _rewrite_corroborated_service(
+                    rw,
+                    service_ports,
+                    service_roots=service_roots,
+                    compose_services=compose_services,
+                )
+                or "",
+            )
+            for rw, _ in pairs
         )
         for root, pairs in rewrites.items()
     }
@@ -352,18 +375,126 @@ def _enclosing_config_dir(
     return rel or "."
 
 
+def changed_frontend_cfg_dirs(changed_files: set[str] | None) -> set[str]:
+    """Return frontend root directories for changed Next/Vite/package config files."""
+    if not changed_files:
+        return set()
+    dirs: set[str] = set()
+    for rel in changed_files:
+        name = rel.rsplit("/", 1)[-1]
+        if name.startswith(("next.config.", "vite.config.")) or name == "package.json":
+            dirs.add(rel.rsplit("/", 1)[0] if "/" in rel else ".")
+    return dirs
+
+
+def is_client_file_in_scope(
+    rel: str,
+    changed_files: set[str] | None,
+    cfg_dirs: set[str] | None = None,
+) -> bool:
+    """Return True when ``rel`` was edited directly or lives under a changed frontend config."""
+    if changed_files is None or rel in changed_files:
+        return True
+    if not cfg_dirs:
+        return False
+    return "." in cfg_dirs or any(rel.startswith(f"{d}/") for d in cfg_dirs)
+
+
+_LOCAL_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1"})
+
+
+def _discover_compose_services(
+    repo_root: Path | None, service_roots: frozenset[str]
+) -> dict[str, str]:
+    """Map docker-compose service names to unique matching backend ``service_roots``."""
+    if repo_root is None or not service_roots:
+        return {}
+    repo_root = repo_root.resolve()
+    compose_names = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+    out: dict[str, str] = {}
+    for cname in compose_names:
+        cpath = repo_root / cname
+        if not cpath.is_file():
+            continue
+        data_bytes, reason = read_contained_config_bytes(repo_root, cpath)
+        if reason is not None or data_bytes is None:
+            continue
+        try:
+            lines = data_bytes.decode("utf-8-sig").splitlines()
+        except UnicodeDecodeError:
+            continue
+        in_services = False
+        svc_indent: int | None = None
+        cur_svc: str | None = None
+        for raw in lines:
+            stripped = raw.split("#", 1)[0].rstrip()
+            if not stripped.strip():
+                continue
+            indent = len(stripped) - len(stripped.lstrip(" "))
+            tok = stripped.strip()
+            if indent == 0:
+                in_services = tok == "services:"
+                svc_indent = None
+                cur_svc = None
+                continue
+            if not in_services:
+                continue
+            if svc_indent is None or indent <= svc_indent:
+                if tok.endswith(":") and " " not in tok[:-1]:
+                    svc_indent = indent
+                    cur_svc = tok[:-1].strip().strip("'\"")
+                continue
+            if cur_svc and (tok.startswith("context:") or tok.startswith("build:")):
+                val = tok.split(":", 1)[1].strip().strip("'\"")
+                if val and not val.startswith("{"):
+                    ctx_norm = str(PurePosixPath(val.replace("\\", "/").lstrip("./"))) or "."
+                    matches = [
+                        sr
+                        for sr in service_roots
+                        if ctx_norm == "." or sr == ctx_norm or sr.startswith(f"{ctx_norm}/")
+                    ]
+                    if len(matches) == 1:
+                        out[cur_svc.lower()] = matches[0]
+    return out
+
+
+def _host_matches_service(host: str, service_roots: frozenset[str]) -> str | None:
+    """Return unique backend service root whose directory tokens match ``host``."""
+    h = host.lower().strip()
+    if not h or h in _LOCAL_HOSTS or "." in h:
+        return None
+    matches: list[str] = []
+    for sr in sorted(service_roots):
+        if sr in ("", "."):
+            continue
+        segs = [s.lower() for s in sr.split("/") if s]
+        tokens = {t for seg in segs for t in re.split(r"[_-]+", seg) if t}
+        if h in segs or h in tokens:
+            matches.append(sr)
+    return matches[0] if len(matches) == 1 else None
+
+
 def _rewrite_corroborated_service(
-    rewrite: NextRewrite, service_ports: dict[str, int]
+    rewrite: NextRewrite,
+    service_ports: dict[str, int],
+    *,
+    service_roots: frozenset[str] = frozenset(),
+    compose_services: Mapping[str, str] | None = None,
 ) -> str | None:
-    """Return the backend service corroborated by a rewrite destination port."""
+    """Return the backend service corroborated by rewrite port, compose, or service host."""
     destination = getattr(rewrite, "destination", "") or ""
     m = _PORT_RE.search(destination)
-    if not m:
-        return None
-    port = int(m.group(1))
-    matches = [root for root, p in service_ports.items() if p == port]
-    if len(matches) == 1:
-        return matches[0]
+    if m:
+        port = int(m.group(1))
+        matches = [root for root, p in service_ports.items() if p == port]
+        if len(matches) == 1:
+            return matches[0]
+    if destination.startswith(("http://", "https://")):
+        host = (urlparse(destination).hostname or "").lower()
+        if host and compose_services and host in compose_services:
+            return compose_services[host]
+        if host and service_roots:
+            return _host_matches_service(host, service_roots)
     return None
 
 

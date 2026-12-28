@@ -110,7 +110,8 @@ def _run_watch_fortress_readonly(wf_root: Path, expected_commit: str) -> dict[st
 
     try:
         actual_commit = subprocess.check_output(
-            ["git", "-C", str(wf_root), "rev-parse", "--short", "HEAD"],
+            ["git", "-c", f"safe.directory={wf_root}", "-C", str(wf_root),
+             "rev-parse", "--short", "HEAD"],
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()

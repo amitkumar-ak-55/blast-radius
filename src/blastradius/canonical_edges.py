@@ -220,7 +220,7 @@ def unpack_canonical_edges(
             target_name=str(node_rows[d_idx][0]),
             edge_type=str(erow[2]),
             confidence=str(erow[3]),
-            snippet="",
+            snippet=str(erow[7]),
             is_mock=bool(erow[8]),
             source_key=str(node_ids[s_idx]),
             target_key=str(node_ids[d_idx]),

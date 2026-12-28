@@ -10,6 +10,7 @@ from typing import Any
 
 from blastradius.cache import build_cache_entry, deserialize_file_facts
 from blastradius.indexer import FileFacts, parse_file
+from blastradius.performance_trace import TRACE
 from blastradius.sqlite_cache import LazyFileFactsMap, compute_facts_flags
 
 
@@ -221,6 +222,37 @@ def try_build_from_prebuilt_or_inc(
     """Load cached prebuilt graph or run incremental update, flagging corruption."""
     forced_corrupt = False
     try:
+        from blastradius.sqlite_cache import load_sqlite_head_meta
+
+        head_meta = load_sqlite_head_meta(repo_root)
+        if (
+            isinstance(head_meta, dict)
+            and head_meta.get("facts_digest") == facts_digest
+            and head_meta.get("config_digest") == config_digest
+        ):
+            head_loaded = load_resolved_fn(
+                repo_root, facts_digest, config_digest,
+                baseline=True, return_prebuilt=True, skip_edges=True,
+            )
+            if (
+                isinstance(head_loaded, tuple)
+                and len(head_loaded) == 3
+                and isinstance(head_loaded[2], dict)
+                and head_loaded[2].get("dependency_file_index_version") == 2
+            ):
+                if cache_write_ok:
+                    save_delta_fn(
+                        repo_root,
+                        copy_slots_from=[
+                            ("latest", "clean_head"),
+                            ("latest_edges", "clean_head_edges"),
+                        ],
+                        expected_facts_digest=facts_digest,
+                    )
+                res, own, prebuilt = head_loaded
+                return build_graph_fn(
+                    res, file_facts, repo_root, ownership_index=own, prebuilt_graph=prebuilt
+                ), False
         loaded = load_resolved_fn(
             repo_root, facts_digest, config_digest, return_prebuilt=True, skip_edges=True
         )
@@ -254,8 +286,10 @@ def try_build_from_prebuilt_or_inc(
         if (changed or deleted) and (
             prior_resolution is None or prior_prebuilt is None or not prior_resolution.edges
         ):
+            hydrated = getattr(prior_resolution, "_hydrated_slot", None)
             p_loaded = load_resolved_fn(
                 repo_root, digest_fn(prior_hashes.items()), config_digest, return_prebuilt=True,
+                **({"hydrated_slot": hydrated} if hydrated else {}),
             )
             if p_loaded is not None:
                 prior_resolution, prior_ownership, prior_prebuilt = p_loaded
@@ -280,17 +314,34 @@ def try_build_from_prebuilt_or_inc(
                 if h_loaded is not None:
                     prior_resolution, prior_ownership, prior_prebuilt = h_loaded
                     inc_changed, inc_deleted, inc_prior_cfg = d_chg, d_del, True
+        if (
+            head_meta is not None
+            and head_meta.get("config_digest") == config_digest
+            and head_meta.get("hashes") == effective_hashes
+            and isinstance(head_meta.get("facts_digest"), str)
+        ):
+            clean_loaded = load_resolved_fn(
+                repo_root, str(head_meta["facts_digest"]), config_digest,
+                baseline=True, return_prebuilt=True, skip_edges=True,
+            )
+            if clean_loaded is not None:
+                clean_res, clean_own, clean_prebuilt = clean_loaded
+                return build_graph_fn(
+                    clean_res, file_facts, repo_root,
+                    ownership_index=clean_own, prebuilt_graph=clean_prebuilt,
+                ), False
         if prior_prebuilt is None and cached_graph is not None:
             prior_prebuilt = serialize_fn(cached_graph)
-        inc = (
-            resolve_inc_fn(
-                repo_root, file_facts, prior_resolution, prior_ownership, prior_prebuilt,
-                inc_changed, inc_deleted, effective_hashes, disk_flags,
-                prior_config_matches=inc_prior_cfg,
+        with TRACE.stage("incremental_resolution_attempt"):
+            inc = (
+                resolve_inc_fn(
+                    repo_root, file_facts, prior_resolution, prior_ownership, prior_prebuilt,
+                    inc_changed, inc_deleted, effective_hashes, disk_flags,
+                    prior_config_matches=inc_prior_cfg,
+                )
+                if prior_resolution is not None and prior_ownership is not None
+                else None
             )
-            if prior_resolution is not None and prior_ownership is not None
-            else None
-        )
         if inc is not None:
             res, own, updated_prebuilt = inc
             graph = build_graph_fn(

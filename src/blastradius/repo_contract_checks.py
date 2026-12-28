@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from blastradius.cache import load_pre_edit_snapshot
 from blastradius.contract_scope_index import collect_contract_candidate_files
@@ -17,6 +18,9 @@ from blastradius.indexer import (
 )
 from blastradius.mounted_routes import mounted_server_endpoints
 from blastradius.sqlite_cache import LazyFileFactsMap
+
+if TYPE_CHECKING:
+    from blastradius.graph import BlastGraph
 
 
 class _OverlayFactsMap(Mapping[str, FileFacts]):
@@ -88,7 +92,11 @@ def _load_git_head_source(repo_root: Path, rel_file: str) -> str | None:
         return None
     try:
         proc = subprocess.run(
-            [git_bin, "-C", str(repo_root), "show", f"HEAD:{_git_show_path(repo_root, rel_file)}"],
+            [
+                git_bin, "-C", str(repo_root), "show",
+                f"HEAD:{_git_show_path(repo_root, rel_file)}",
+            ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
             timeout=10,
@@ -120,7 +128,11 @@ def _parse_text_facts(rel_file: str, text: str) -> FileFacts | None:
 def _git_show_path(repo_root: Path, rel_file: str) -> str:
     """Map a selected subdirectory's relative path to the git tree root."""
     proc = subprocess.run(
-        ["git", "-C", str(repo_root), "rev-parse", "--show-prefix"],
+        [
+            "git", "-C", str(repo_root), "rev-parse",
+            "--show-prefix",
+        ],
+        stdin=subprocess.DEVNULL,
         capture_output=True, check=False, timeout=10,
     )
     prefix = (
@@ -176,10 +188,10 @@ def _preserve_deleted_producer_aliases(
         unsafe.update(
             call.raw_name for call in facts.calls if call.locally_shadowed
         )
-        if any(name == "*" for imp in facts.imports for name, _ in imp.names):
+        if any(name == "*" and not al for imp in facts.imports for name, al in imp.names):
             continue
         for name, target in bindings.items():
-            if name in local or name in defined or name in unsafe:
+            if name in defined or name in unsafe:
                 continue
             curr_pairs = curr_mods_by_loc.get(name)
             if not curr_pairs:
@@ -190,6 +202,21 @@ def _preserve_deleted_producer_aliases(
                     continue
             elif (module_path_for_file(prod_file), orig) not in curr_pairs:
                 continue
+            existing = local.get(name)
+            if existing is not None:
+                ex_file, ex_orig = existing
+                ex_facts = facts_map.get(ex_file)
+                ex_defines = ex_facts is not None and (
+                    (ex_orig == ex_facts.default_export)
+                    or any(
+                        d.name == ex_orig or d.name.endswith(f".{ex_orig}")
+                        for d in ex_facts.definitions
+                    )
+                )
+                if ex_defines or not ex_file.endswith((".ts", ".tsx", ".js", ".jsx")):
+                    continue
+                if existing == target:
+                    continue
             local[name] = target
 
 
@@ -232,13 +259,45 @@ def _baseline_needs_ownership(
     return False
 
 
-def _collect_git_status_targets(git_bin: str, repo_root: Path) -> tuple[bool, set[str]]:
+def _is_unmaterializable_win_longpath(
+    repo_root: Path,
+    rel_path: str,
+    status_xy: str,
+    cached_hashes: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True for Windows MAX_PATH git checkout misses never present on disk."""
+    if os.name != "nt" or status_xy != " D":
+        return False
+    if cached_hashes is not None and rel_path in cached_hashes:
+        return False
+    full = repo_root / rel_path
+    if len(str(full)) < 258:
+        return False
+    try:
+        return not full.exists()
+    except OSError:
+        return True
+
+
+def _collect_git_status_targets(
+    git_bin: str,
+    repo_root: Path,
+    cached_hashes: Mapping[str, str] | None = None,
+    *,
+    persist_cache: bool = True,
+) -> tuple[bool, set[str]]:
     """Return ``(ok, dirty_or_untracked_paths)`` ignoring ``.blastradius/``."""
     found: set[str] = set()
+    loaded_cache = cached_hashes is not None
+    lazy_hashes = cached_hashes
     try:
         proc = subprocess.run(
-            [git_bin, "-c", "core.quotepath=false", "--no-optional-locks", "-C", str(repo_root),
-             "status", "--porcelain", "-z", "--untracked-files=all", "--", "."],
+            [
+                git_bin, "-c", "core.quotepath=false",
+                "--no-optional-locks", "-C", str(repo_root), "status", "--porcelain", "-z",
+                "--untracked-files=all", "--", ".",
+            ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
             timeout=10,
@@ -250,12 +309,25 @@ def _collect_git_status_targets(git_bin: str, repo_root: Path) -> tuple[bool, se
         for entry in entries:
             if not entry:
                 continue
+            xy = entry[:2]
             path_str = entry[3:]
             if prefix and path_str.startswith(prefix):
                 path_str = path_str[len(prefix):]
             if path_str != ".blastradius" and not path_str.startswith(".blastradius/"):
-                found.add(path_str)
-            if "R" in entry[:2] or "C" in entry[:2]:
+                skip_long = False
+                if _is_unmaterializable_win_longpath(repo_root, path_str, xy, None):
+                    if not loaded_cache and persist_cache:
+                        from blastradius.sqlite_cache import load_sqlite_index
+
+                        sql_idx = load_sqlite_index(repo_root)
+                        lazy_hashes = sql_idx[0] if sql_idx is not None else {}
+                        loaded_cache = True
+                    skip_long = _is_unmaterializable_win_longpath(
+                        repo_root, path_str, xy, lazy_hashes
+                    )
+                if not skip_long:
+                    found.add(path_str)
+            if "R" in xy or "C" in xy:
                 extra = next(entries)
                 if prefix and extra.startswith(prefix):
                     extra = extra[len(prefix):]
@@ -270,8 +342,11 @@ def _git_commit_exists(git_bin: str, repo_root: Path, rev: str = "HEAD") -> bool
     """Return True only when ``rev`` resolves to a real commit object in ``repo_root``."""
     try:
         proc = subprocess.run(
-            [git_bin, "--no-optional-locks", "-C", str(repo_root),
-             "rev-parse", "--verify", f"{rev}^{{commit}}"],
+            [
+                git_bin, "--no-optional-locks", "-C",
+                str(repo_root), "rev-parse", "--verify", f"{rev}^{{commit}}",
+            ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
             timeout=10,
@@ -288,8 +363,10 @@ def run_repo_contract_checks(
     changed_files: set[str] | None = None,
     baseline_sources: dict[str, str] | None = None,
     baseline_dir: Path | None = None,
+    on_graph: Callable[[BlastGraph], None] | None = None,
 ) -> dict[str, Any]:
-    """Run service-scoped HTTP, Python signature, and TSX/JSX prop counterexample checks."""
+    """Check contracts, notifying on_graph only when analysis materializes a graph."""
+    from blastradius.performance_trace import TRACE
     from blastradius.config_io import read_contained_config_bytes
     from blastradius.contract_checks import (
         ContractFinding,
@@ -323,7 +400,9 @@ def run_repo_contract_checks(
         git_bin = shutil.which("git")
         if git_bin is not None:
             pre_git_checked = True
-            status_ok, status_targets = _collect_git_status_targets(git_bin, repo_root)
+            status_ok, status_targets = _collect_git_status_targets(
+                git_bin, repo_root, persist_cache=persist_cache
+            )
             if status_ok:
                 targets.update(status_targets)
                 head_ok = _git_commit_exists(git_bin, repo_root)
@@ -361,6 +440,8 @@ def run_repo_contract_checks(
         discovery_failed = False
     else:
         graph, _, stale = ensure_graph_state(repo_root, persist_cache=persist_cache)
+        if on_graph is not None:
+            on_graph(graph)
         curr_facts = graph._file_facts
         curr_res = graph.resolution
         ownership = graph._ownership_index
@@ -418,7 +499,9 @@ def run_repo_contract_checks(
         else:
             discovery_failed = not targets and git_bin is None
             if not targets and git_bin is not None:
-                status_ok, status_targets = _collect_git_status_targets(git_bin, repo_root)
+                status_ok, status_targets = _collect_git_status_targets(
+                    git_bin, repo_root, persist_cache=persist_cache
+                )
                 if status_ok:
                     targets.update(status_targets)
                     if not targets:
@@ -454,18 +537,20 @@ def run_repo_contract_checks(
     from blastradius.contract_outgoing_extra import collect_client_endpoints
 
     ts_configs = _load_ts_path_config(repo_root)
-    curr_server_eps = mounted_server_endpoints(
-        _contract_fact_values(curr_facts), curr_res.resolved_routes
-    )
+    with TRACE.stage("filefacts_hydration_and_http_surface"):
+        curr_server_eps = mounted_server_endpoints(
+            _contract_fact_values(curr_facts), curr_res.resolved_routes
+        )
     if getattr(curr_res, "has_traced_http_calls", False):
         traced_calls = list(curr_res.traced_http_calls)
     else:
         curr_facts_dict = curr_facts if isinstance(curr_facts, dict) else dict(curr_facts)
-        traced_calls = trace_http_wrapper_calls(
-            curr_facts,
-            lambda sf, mod: _resolve_ts_module_file(sf, mod, curr_facts_dict, ts_configs),
-            repo_root=repo_root,
-        )
+        with TRACE.stage("http_contract_discovery"):
+            traced_calls = trace_http_wrapper_calls(
+                curr_facts,
+                lambda sf, mod: _resolve_ts_module_file(sf, mod, curr_facts_dict, ts_configs),
+                repo_root=repo_root,
+            )
     curr_client_eps = collect_client_endpoints(curr_facts, curr_res, traced_calls)
 
     base_ownership_init: Any = None
@@ -490,9 +575,10 @@ def run_repo_contract_checks(
         if same_contract_set:
             base_server_eps = curr_server_eps
         else:
-            base_server_eps = mounted_server_endpoints(
-                _contract_fact_values(gl_state.base_facts), base_res_val.resolved_routes
-            )
+            with TRACE.stage("baseline_filefacts_hydration_and_http_surface"):
+                base_server_eps = mounted_server_endpoints(
+                    _contract_fact_values(gl_state.base_facts), base_res_val.resolved_routes
+                )
     scoped_baseline = (
         set(targets)
         if targets and baseline_dir is None and baseline_sources is None
@@ -505,11 +591,27 @@ def run_repo_contract_checks(
     elif gl_state is None and base_facts is not None:
         cached = cached_graph_state(repo_root) if persist_cache else None
         baseline_loaded = None
+        baseline_loaded_from_head = False
+        config_digest = _digest_pairs(_collect_config_hashes(repo_root).items())
         if persist_cache and scoped_baseline is not None and cached is not None:
-            config_digest = _digest_pairs(_collect_config_hashes(repo_root).items())
             baseline_loaded = load_head_resolved_snapshot(
                 repo_root, cached[2], scoped_baseline, config_digest,
             )
+            baseline_loaded_from_head = baseline_loaded is not None
+        if persist_cache and scoped_baseline is not None and baseline_loaded is None:
+            from blastradius.cache import load_resolved_snapshot
+            from blastradius.sqlite_cache import load_sqlite_head_meta
+
+            head_meta = load_sqlite_head_meta(repo_root)
+            if head_meta is not None and head_meta.get("config_digest") == config_digest:
+                head_facts_digest = head_meta.get("facts_digest")
+                if isinstance(head_facts_digest, str):
+                    loaded = load_resolved_snapshot(
+                        repo_root, head_facts_digest, config_digest, baseline=True,
+                    )
+                    if isinstance(loaded, tuple) and len(loaded) == 2:
+                        baseline_loaded = loaded
+                        baseline_loaded_from_head = True
         if baseline_loaded is not None:
             base_res, base_ownership = baseline_loaded
         else:
@@ -531,7 +633,11 @@ def run_repo_contract_checks(
                 reuse_nextjs=curr_res if scoped_baseline is not None and not ts_changed else None,
                 source_overrides=base_src_ovr,
             )
-        if scoped_baseline is not None and not _baseline_needs_ownership(
+        if baseline_loaded_from_head:
+            # The persisted HEAD baseline already carries the ownership index
+            # corresponding to its exact source/configuration identity.
+            pass
+        elif scoped_baseline is not None and not _baseline_needs_ownership(
             base_facts, scoped_baseline
         ):
             # Ordinary source edits leave every service boundary unchanged, so the
@@ -586,19 +692,20 @@ def run_repo_contract_checks(
         findings.append(ContractFinding(
             "baseline", "indeterminate", ".", 1, "no_baseline_available", {}
         ))
-    findings.extend(
-        check_http_contract_diffs(
-            base_server_eps,
-            curr_server_eps,
-            tuple(curr_client_eps),
-            ownership,
-            traced_calls,
-            baseline_ownership_index=base_ownership,
-            rewrite_evidence=getattr(curr_res, "client_rewrite_evidence", None),
-            baseline_client_endpoints=base_client_eps,
-            changed_files=targets,
+    with TRACE.stage("contract_comparison"):
+        findings.extend(
+            check_http_contract_diffs(
+                base_server_eps,
+                curr_server_eps,
+                tuple(curr_client_eps),
+                ownership,
+                traced_calls,
+                baseline_ownership_index=base_ownership,
+                rewrite_evidence=getattr(curr_res, "client_rewrite_evidence", None),
+                baseline_client_endpoints=base_client_eps,
+                changed_files=targets,
+            )
         )
-    )
 
     if base_facts is None and targets:
         for rel in sorted(targets):
@@ -613,6 +720,7 @@ def run_repo_contract_checks(
         collect_py_module_aliases,
         collect_ts_namespace_aliases,
     )
+    from blastradius.tsx_barrel_helpers import resolve_ts_namespace_components
 
     py_consumers: dict[str, str] = {}
     unchanged_py_producers: dict[str, str] = {}
@@ -623,6 +731,7 @@ def run_repo_contract_checks(
     py_mod_aliases: dict[str, dict[str, str]] = {}
     base_py_mod_aliases: dict[str, dict[str, str]] = {}
     ts_ns_aliases: dict[str, dict[str, str]] = {}
+    ts_ns_components: dict[str, dict[str, tuple[str, str]]] = {}
     extra_jsx_producers: set[str] = set()
     needed_unchanged_jsx_prods: set[str] = set()
     changed_py: set[str] = set()
@@ -630,9 +739,10 @@ def run_repo_contract_checks(
     if base_sources or (targets & set(curr_facts)):
         curr_file_keys = set(curr_facts)
         deleted_files = set(base_sources) - curr_file_keys
-        candidate_files = collect_contract_candidate_files(
-            targets, base_sources, curr_res, base_res, curr_file_keys, curr_facts=curr_facts
-        )
+        with TRACE.stage("dependency_expansion"):
+            candidate_files = collect_contract_candidate_files(
+                targets, base_sources, curr_res, base_res, curr_file_keys, curr_facts=curr_facts
+            )
         aliases_by_file = _collect_import_aliases(
             curr_facts,
             curr_res,
@@ -643,8 +753,23 @@ def run_repo_contract_checks(
         py_mod_aliases = collect_py_module_aliases(
             curr_facts, deleted_files, candidate_files=candidate_files
         )
-        ts_ns_aliases = collect_ts_namespace_aliases(
-            curr_facts, ts_configs, candidate_files=candidate_files
+        has_ts_edit = any(
+            f.endswith((".ts", ".tsx", ".jsx", ".d.ts"))
+            for f in (set(base_sources) | targets)
+        )
+        ts_ns_aliases = (
+            collect_ts_namespace_aliases(
+                curr_facts, ts_configs, candidate_files=candidate_files
+            )
+            if has_ts_edit
+            else {}
+        )
+        ts_ns_components = (
+            resolve_ts_namespace_components(
+                curr_facts, ts_configs, candidate_files=candidate_files
+            )
+            if has_ts_edit
+            else {}
         )
         if base_facts is not None and base_res is not None:
             if base_res is curr_res and not deleted_files:
@@ -727,6 +852,11 @@ def run_repo_contract_checks(
                 tgt in all_jsx_producers for tgt in nsmp.values()
             ):
                 needed_ts_consumers.add(cfile)
+        for cfile, nscmp in ts_ns_components.items():
+            if cfile in curr_facts and cfile.endswith((".tsx", ".jsx")) and any(
+                tgt in all_jsx_producers for tgt, _ in nscmp.values()
+            ):
+                needed_ts_consumers.add(cfile)
         for cfile in changed_py & curr_file_keys:
             for mp_src in (aliases_by_file.get(cfile, {}), base_aliases_by_file.get(cfile, {})):
                 for _, (tgt, _) in mp_src.items():
@@ -746,6 +876,13 @@ def run_repo_contract_checks(
                     ):
                         needed_unchanged_jsx_prods.add(tgt)
             for tgt in ts_ns_aliases.get(cfile, {}).values():
+                if (
+                    tgt.endswith((".tsx", ".jsx"))
+                    and tgt not in all_jsx_producers
+                    and tgt in curr_facts
+                ):
+                    needed_unchanged_jsx_prods.add(tgt)
+            for tgt, _ in ts_ns_components.get(cfile, {}).values():
                 if (
                     tgt.endswith((".tsx", ".jsx"))
                     and tgt not in all_jsx_producers
@@ -827,6 +964,7 @@ def run_repo_contract_checks(
                         old_imported_module_aliases=base_aliases_by_file,
                         module_aliases=py_mod_aliases,
                         old_module_aliases=base_py_mod_aliases,
+                        producer_exists=(rel in curr_facts),
                     )
                 )
             if rel in changed_py and rel in py_consumers:
@@ -864,6 +1002,7 @@ def run_repo_contract_checks(
                         new_type_sources=ts_all_sources,
                         old_consumer_sources=base_sources,
                         module_namespaces=ts_ns_aliases,
+                        module_namespace_components=ts_ns_components,
                         ts_configs=ts_configs,
                     )
                 )
@@ -883,6 +1022,7 @@ def run_repo_contract_checks(
                 new_type_sources=ts_all_sources,
                 old_consumer_sources=base_sources,
                 module_namespaces=ts_ns_aliases,
+                module_namespace_components=ts_ns_components,
                 ts_configs=ts_configs,
             )
         )
@@ -901,6 +1041,7 @@ def run_repo_contract_checks(
                 new_type_sources=ts_all_sources,
                 old_consumer_sources=base_sources,
                 module_namespaces=ts_ns_aliases,
+                module_namespace_components=ts_ns_components,
                 ts_configs=ts_configs,
                 consumer_filter=changed_jsx,
             )

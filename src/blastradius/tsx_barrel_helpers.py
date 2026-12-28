@@ -113,3 +113,74 @@ def collect_consumer_jsx_calls(
             out.append((loc, ln, has_sp, frozenset(passed)))
         stack.extend(reversed(n.children))
     return out
+
+
+def resolve_ts_namespace_components(
+    facts_map: Mapping[str, Any],
+    ts_configs: list[Any] | tuple[Any, ...] = (),
+    candidate_files: set[str] | None = None,
+) -> dict[str, dict[str, tuple[str, str]]]:
+    """Map ``cfile -> {'Ns.Comp': (producer_file, orig_comp)}`` through TS barrels."""
+    from blastradius.resolver import _resolve_ts_module_file
+
+    cfgs = list(ts_configs)
+    ts_cache: dict[tuple[str, str], str | None] = {}
+
+    def _res(sf: str, mod: str) -> str | None:
+        sdir = sf.rsplit("/", 1)[0] if "/" in sf else ""
+        ck = (sdir, mod)
+        if ck not in ts_cache:
+            ts_cache[ck] = _resolve_ts_module_file(sf, mod, facts_map, cfgs)
+        return ts_cache[ck]
+
+    def _collect_exports(
+        entry_file: str,
+        depth: int = 0,
+        seen: set[str] | None = None,
+    ) -> dict[str, tuple[str, str]]:
+        vis = set(seen or ())
+        if depth > 6 or entry_file in vis or entry_file not in facts_map:
+            return {}
+        vis.add(entry_file)
+        facts = facts_map[entry_file]
+        out: dict[str, tuple[str, str]] = {}
+        for defn in facts.definitions:
+            if "." not in defn.name and not defn.name.startswith("_"):
+                out[defn.name] = (entry_file, defn.name)
+        for rx in facts.reexports:
+            tgt = _res(entry_file, rx.module)
+            if tgt is None:
+                continue
+            sub = _collect_exports(tgt, depth + 1, vis)
+            for orig, alias in rx.names:
+                if orig == "*":
+                    for k, v in sub.items():
+                        out.setdefault(k, v)
+                else:
+                    exp_name = alias or orig
+                    out[exp_name] = sub.get(orig, (tgt, orig))
+        return out
+
+    fact_keys = set(facts_map)
+    scan = (
+        sorted(candidate_files & fact_keys) if candidate_files is not None else sorted(fact_keys)
+    )
+    result: dict[str, dict[str, tuple[str, str]]] = {}
+    exp_cache: dict[str, dict[str, tuple[str, str]]] = {}
+    for cfile in scan:
+        cfacts = facts_map[cfile]
+        if cfacts.language == "python":
+            continue
+        for imp in cfacts.imports:
+            tgt = _res(cfile, imp.module)
+            if tgt is None:
+                continue
+            for orig, alias in imp.names:
+                if orig != "*" or not alias:
+                    continue
+                if tgt not in exp_cache:
+                    exp_cache[tgt] = _collect_exports(tgt)
+                cmap = result.setdefault(cfile, {})
+                for exp_nm, target_pair in exp_cache[tgt].items():
+                    cmap[f"{alias}.{exp_nm}"] = target_pair
+    return {k: v for k, v in result.items() if v}

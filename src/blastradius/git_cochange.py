@@ -93,6 +93,7 @@ def _run_git(repo_root: Path, args: list[str], *, timeout: float = 30.0) -> str 
         proc = subprocess.run(
             ["git", "-c", "core.quotepath=false", *args],
             cwd=str(repo_root),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",

@@ -294,91 +294,214 @@ def _parse_pythonpath_py310(text: str) -> object:
     return None
 
 
+_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git", ".hg", ".svn", ".venv", "venv", "env",
+    "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache",
+    ".ruff_cache", ".blastradius", "dist", "build",
+})
+
+
+def _iter_contained_files(
+    repo_root: Path,
+    exact_names: frozenset[str],
+    prefixes: tuple[str, ...] = (),
+) -> list[Path]:
+    """Walk ``repo_root`` safely (no symlinks) for contained config files."""
+    import os
+
+    root_resolved = repo_root.resolve()
+    found: list[Path] = []
+    for cur_dir, dirs, files in os.walk(root_resolved, followlinks=False):
+        cur_p = Path(cur_dir)
+        kept_dirs: list[str] = []
+        for d in sorted(dirs):
+            if d in _SKIP_DIRS or d.endswith(".egg-info"):
+                continue
+            cand_d = cur_p / d
+            if cand_d.is_symlink():
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+        for fname in sorted(files):
+            if fname not in exact_names and not (
+                prefixes and fname.startswith(prefixes)
+            ):
+                continue
+            fpath = cur_p / fname
+            if fpath.is_symlink():
+                try:
+                    if not fpath.resolve().is_relative_to(root_resolved):
+                        continue
+                except OSError:
+                    continue
+            found.append(fpath)
+    found.sort(key=lambda p: p.relative_to(root_resolved).as_posix())
+    return found
+
+
+def _has_py_package_project(data: dict[str, object]) -> bool:
+    """Return True if parsed ``pyproject.toml`` declares a Python project/build root."""
+    if any(k in data for k in ("project", "build-system")):
+        return True
+    tool = data.get("tool")
+    if isinstance(tool, dict):
+        return any(k in tool for k in ("poetry", "setuptools", "hatch", "pdm", "flit", "uv"))
+    return False
+
+
 def _discover_pyproject_roots(
     repo_root: Path,
+    *,
+    files: list[Path] | None = None,
 ) -> tuple[tuple[RootEvidence, ...], tuple[str, ...], tuple[str, ...]]:
-    """Read ``[tool.pytest.ini_options].pythonpath`` from ``pyproject.toml``."""
-    pyproject = repo_root / "pyproject.toml"
-    if not pyproject.is_file():
+    """Read ``pyproject.toml`` files for pytest ``pythonpath`` and nested project roots."""
+    root_resolved = repo_root.resolve()
+    pyprojects = (
+        files
+        if files is not None
+        else _iter_contained_files(root_resolved, frozenset({"pyproject.toml"}))
+    )
+    if not pyprojects:
         return (), (), ()
-    data_bytes, reason = read_contained_config_bytes(repo_root, pyproject)
-    if reason is not None or data_bytes is None:
-        return (), (), ()
-    try:
-        text = data_bytes.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return (), (), ()
-    raw: object = None
-    if tomllib is not None:
-        try:
-            data = tomllib.loads(text)
-        except tomllib.TOMLDecodeError:
-            return (), (), ()
-        ini = data.get("tool", {}).get("pytest", {}).get("ini_options", {})
-        if not isinstance(data, dict) or not isinstance(ini, dict):
-            return (), (), ()
-        raw = ini.get("pythonpath")
-    else:
-        raw = _parse_pythonpath_py310(text)
-    if raw is None:
-        return (), (), ()
-    warnings: list[str] = []
-    if isinstance(raw, str):
-        entries = [raw]
-    elif isinstance(raw, list):
-        entries = [e for e in raw if isinstance(e, str)]
-        if len(entries) != len(raw):
-            warnings.append(
-                "pyproject.toml: [tool.pytest.ini_options] pythonpath contains "
-                "non-string entries; ignoring invalid entries"
-            )
-    else:
-        warnings.append(
-            "pyproject.toml: [tool.pytest.ini_options] pythonpath must be a "
-            "string or list of strings; ignoring"
-        )
-        return (), (), tuple(warnings)
-    if not entries:
-        return (), (), tuple(warnings)
     evidences: list[RootEvidence] = []
     roots: list[str] = []
-    for entry in entries:
-        root = str(PurePosixPath(entry.replace("\\", "/"))) or "."
-        root_rel = _resolve_contained_dir(repo_root, root)
-        if root_rel is None:
+    warnings: list[str] = []
+    for pyproject in pyprojects:
+        data_bytes, reason = read_contained_config_bytes(root_resolved, pyproject)
+        if reason is not None or data_bytes is None:
             continue
-        evidences.append(
-            RootEvidence(root_rel, ".", "pytest-pythonpath", "pyproject.toml", 0, 0, True)
-        )
-        roots.append(root_rel)
+        try:
+            text = data_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            continue
+        try:
+            rel_pyproject = pyproject.relative_to(root_resolved).as_posix()
+        except ValueError:
+            continue
+        scope_dir = pyproject.parent.relative_to(root_resolved).as_posix() or "."
+        data_obj: dict[str, object] | None = None
+        raw: object = None
+        if tomllib is not None:
+            try:
+                loaded = tomllib.loads(text)
+            except tomllib.TOMLDecodeError:
+                continue
+            if isinstance(loaded, dict):
+                data_obj = loaded
+                tool = loaded.get("tool")
+                pytest_cfg = tool.get("pytest") if isinstance(tool, dict) else None
+                ini = pytest_cfg.get("ini_options") if isinstance(pytest_cfg, dict) else None
+                if isinstance(ini, dict):
+                    raw = ini.get("pythonpath")
+        else:
+            raw = _parse_pythonpath_py310(text)
+
+        if scope_dir != "." and not (pyproject.parent / "__init__.py").exists():
+            is_py_proj = (
+                _has_py_package_project(data_obj)
+                if data_obj is not None
+                else ("[project]" in text or "[build-system]" in text or "[tool.poetry]" in text)
+            )
+            if is_py_proj:
+                evidences.append(
+                    RootEvidence(
+                        scope_dir, scope_dir, "pyproject-root", rel_pyproject, 0, 0, False
+                    )
+                )
+                roots.append(scope_dir)
+                src_dir = pyproject.parent / "src"
+                if src_dir.is_dir() and not (src_dir / "__init__.py").exists():
+                    src_rel = f"{scope_dir}/src"
+                    evidences.append(
+                        RootEvidence(
+                            src_rel, scope_dir, "pyproject-src", rel_pyproject, 0, 0, False
+                        )
+                    )
+                    roots.append(src_rel)
+
+        if raw is None:
+            continue
+        if isinstance(raw, str):
+            entries = [raw]
+        elif isinstance(raw, list):
+            entries = [e for e in raw if isinstance(e, str)]
+            if len(entries) != len(raw):
+                warnings.append(
+                    f"{rel_pyproject}: [tool.pytest.ini_options] pythonpath contains "
+                    "non-string entries; ignoring invalid entries"
+                )
+        else:
+            warnings.append(
+                f"{rel_pyproject}: [tool.pytest.ini_options] pythonpath must be a "
+                "string or list of strings; ignoring"
+            )
+            continue
+        for entry in entries:
+            entry_norm = str(PurePosixPath(entry.replace("\\", "/"))) or "."
+            base_sub = (
+                entry_norm
+                if scope_dir == "."
+                else str(PurePosixPath(scope_dir, entry_norm))
+            )
+            root_rel = _resolve_contained_dir(root_resolved, base_sub)
+            if root_rel is None:
+                continue
+            evidences.append(
+                RootEvidence(root_rel, scope_dir, "pytest-pythonpath", rel_pyproject, 0, 0, True)
+            )
+            roots.append(root_rel)
     return tuple(evidences), tuple(roots), tuple(warnings)
 
 
 def _discover_dockerfile_roots(
     repo_root: Path,
+    *,
+    files: list[Path] | None = None,
 ) -> tuple[tuple[RootEvidence, ...], tuple[str, ...], tuple[str, ...]]:
-    """Optionally corroborate an app root from a ``Dockerfile`` WORKDIR."""
-    dockerfile = repo_root / "Dockerfile"
-    if not dockerfile.is_file():
-        return (), (), ()
-    data_bytes, reason = read_contained_config_bytes(repo_root, dockerfile)
-    if reason is not None or data_bytes is None:
-        return (), (), ()
-    try:
-        lines = data_bytes.decode("utf-8-sig").splitlines()
-    except UnicodeDecodeError:
+    """Optionally corroborate app roots from contained ``Dockerfile`` WORKDIRs."""
+    root_resolved = repo_root.resolve()
+    dockerfiles = (
+        files
+        if files is not None
+        else _iter_contained_files(
+            root_resolved, frozenset({"Dockerfile"}), prefixes=("Dockerfile.",)
+        )
+    )
+    if not dockerfiles:
         return (), (), ()
     evidences: list[RootEvidence] = []
     roots: list[str] = []
-    for line_no, raw in enumerate(lines, start=1):
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#") or not stripped.upper().startswith("WORKDIR "):
+    for dockerfile in dockerfiles:
+        data_bytes, reason = read_contained_config_bytes(root_resolved, dockerfile)
+        if reason is not None or data_bytes is None:
             continue
-        raw_dir = stripped[len("WORKDIR "):].strip().strip('"')
-        target = raw_dir.replace("\\", "/").lstrip("/") or "."
-        root_rel = _resolve_contained_dir(repo_root, target)
-        if root_rel is None or not (repo_root / root_rel).is_dir():
+        try:
+            lines = data_bytes.decode("utf-8-sig").splitlines()
+            rel_df = dockerfile.relative_to(root_resolved).as_posix()
+        except (UnicodeDecodeError, ValueError):
             continue
-        evidences.append(RootEvidence(root_rel, ".", "dockerfile", "Dockerfile", line_no, 0))
-        roots.append(root_rel)
+        scope_dir = dockerfile.parent.relative_to(root_resolved).as_posix() or "."
+        for line_no, raw in enumerate(lines, start=1):
+            stripped = raw.strip()
+            if (
+                not stripped
+                or stripped.startswith("#")
+                or not stripped.upper().startswith("WORKDIR ")
+            ):
+                continue
+            raw_dir = stripped[len("WORKDIR "):].strip().strip('"')
+            target = raw_dir.replace("\\", "/").lstrip("/") or "."
+            if scope_dir == ".":
+                root_rel = _resolve_contained_dir(root_resolved, target)
+            else:
+                scoped_target = (
+                    str(PurePosixPath(scope_dir, target)) if target != "." else scope_dir
+                )
+                root_rel = _resolve_contained_dir(root_resolved, scoped_target)
+                if root_rel is None or not (root_resolved / root_rel).is_dir():
+                    root_rel = _resolve_contained_dir(root_resolved, scope_dir)
+            if root_rel is None or not (root_resolved / root_rel).is_dir():
+                continue
+            evidences.append(RootEvidence(root_rel, scope_dir, "dockerfile", rel_df, line_no, 0))
+            roots.append(root_rel)
     return tuple(evidences), tuple(roots), ()

@@ -208,6 +208,7 @@ def collect_git_diff(repo_root: Path) -> tuple[str, list[str]]:
         try:
             proc = subprocess.run(
                 args,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

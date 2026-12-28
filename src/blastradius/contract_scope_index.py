@@ -12,7 +12,10 @@ def _ensure_res_meta(res: Any) -> dict[str, Any] | None:
     if not getattr(res, "edges", ()):
         raw_loader = getattr(res, "_lazy_raw_edges_loader", None)
         if callable(raw_loader):
-            bundle: dict[str, Any] = raw_loader()
+            from blastradius.performance_trace import TRACE
+
+            with TRACE.stage("edge_loading_for_contract_scope"):
+                bundle: dict[str, Any] = raw_loader()
             return bundle
     return None
 
@@ -31,6 +34,28 @@ def _build_rev_indexes(res: Any) -> tuple[dict[str, set[str]], dict[str, set[str
     group_rev: dict[str, set[str]] = {}
     if res is None:
         return direct_rev, group_rev
+    raw_prebuilt = getattr(res, "_prebuilt_graph", None)
+    if isinstance(raw_prebuilt, dict):
+        file_index = raw_prebuilt.get("dependency_file_index")
+        if isinstance(file_index, dict):
+            from blastradius.lazy_graph_view import expand_file_dependency_index
+
+            decoded = expand_file_dependency_index(
+                file_index,
+                [str(path) for path in raw_prebuilt.get("dependency_node_file_table", [])],
+                raw_prebuilt.get("node_rows", []),
+            )
+            if decoded is not None:
+                return (
+                    {
+                        str(k): {str(v) for v in values}
+                        for k, values in decoded["direct"].items()
+                    },
+                    {
+                        str(k): {str(v) for v in values}
+                        for k, values in decoded["candidate"].items()
+                    },
+                )
     bundle = _ensure_res_meta(res)
     if bundle is not None:
         cached_rev = bundle.get("_rev_indexes")
@@ -61,6 +86,14 @@ def _build_rev_indexes(res: Any) -> tuple[dict[str, set[str]], dict[str, set[str
                 if cg:
                     group_rev.setdefault(cg, set()).add(sf)
         bundle["_rev_indexes"] = (direct_rev, group_rev)
+        from blastradius.performance_trace import TRACE
+
+        TRACE.add_counts(
+            contract_scope_edge_rows=len(bundle["edge_rows"]),
+            contract_scope_candidate_rows=sum(
+                len(items) for items in bundle["candidate_sources"].values()
+            ),
+        )
         return direct_rev, group_rev
 
     for edge in getattr(res, "edges", ()):
@@ -77,17 +110,18 @@ def _py_import_dependents(
     known_files: set[str],
 ) -> set[str]:
     """Find Python files whose imports target ``relevant`` when facts are in memory."""
-    from blastradius.contract_module_aliases import build_mod_to_file
+    from blastradius.contract_module_aliases import (
+        build_scoped_mod_to_file,
+        resolve_py_mod_for_file,
+    )
     from blastradius.indexer import module_path_for_file
     from blastradius.resolver import _resolve_relative_import
 
     py_targets = {f for f in relevant if f.endswith(".py")}
     if not py_targets:
         return set()
-    mod_to_file = build_mod_to_file(known_files | py_targets)
-    target_mods = {m for m, f in mod_to_file.items() if f in py_targets}
-    for tf in py_targets:
-        target_mods.add(module_path_for_file(tf))
+    mod_to_file, scoped_maps = build_scoped_mod_to_file(known_files | py_targets)
+    exact_target_mods = {module_path_for_file(tf) for tf in py_targets}
     out: set[str] = set()
     for rel in sorted(known_files):
         if not rel.endswith(".py") or rel in relevant:
@@ -101,8 +135,18 @@ def _py_import_dependents(
                 if imp.module.startswith(".")
                 else imp.module
             )
-            if rmod in target_mods or any(
-                f"{rmod}.{nm}" in target_mods for nm, _ in imp.names if nm != "*"
+            hit_f = resolve_py_mod_for_file(rel, rmod, mod_to_file, scoped_maps)
+            if hit_f in py_targets or rmod in exact_target_mods:
+                out.add(rel)
+                break
+            if any(
+                (
+                    resolve_py_mod_for_file(rel, f"{rmod}.{nm}", mod_to_file, scoped_maps)
+                    in py_targets
+                )
+                or f"{rmod}.{nm}" in exact_target_mods
+                for nm, _ in imp.names
+                if nm != "*"
             ):
                 out.add(rel)
                 break

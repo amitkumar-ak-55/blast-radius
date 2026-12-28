@@ -197,6 +197,8 @@ def save_cache(repo_root: Path, file_entries: dict[str, Any]) -> bool:
     """
     try:
         cache_dir = _ensure_cache_dir(repo_root)
+        if (cache_dir / "cache.sqlite").is_file():
+            return True
         cache_path = cache_dir / _CACHE_FILE_NAME
         payload = encode_binary_payload(CACHE_MAGIC, _CACHE_VERSION, file_entries)
         _atomic_write_bytes(cache_path, payload)
@@ -215,6 +217,7 @@ def load_resolved_snapshot(
     return_prebuilt: bool = False,
     skip_edges: bool = False,
     allow_sidecars: bool = True,
+    hydrated_slot: dict[str, Any] | None = None,
 ) -> Any:
     """Load persisted ``ResolutionResult`` + ``OwnershipIndex`` when digests match."""
     from blastradius.canonical_edges import unpack_canonical_edges
@@ -224,9 +227,20 @@ def load_resolved_snapshot(
     slot = "clean_head" if baseline else "latest"
     edges_slot = "clean_head_edges" if baseline else "latest_edges"
     edges_digest = f"{facts_digest}:edges"
-    sq_data = load_sqlite_resolved(
-        repo_root, slot, facts_digest, config_digest, allow_sidecars=allow_sidecars
-    )
+    from blastradius.performance_trace import TRACE
+
+    with TRACE.stage("resolved_snapshot_sqlite_open_and_decode"):
+        sq_data = load_sqlite_resolved(
+            repo_root,
+            slot,
+            facts_digest,
+            config_digest,
+            allow_sidecars=allow_sidecars,
+            verify_embedded_edge_slot=(
+                (edges_slot, edges_digest, config_digest)
+                if (return_prebuilt and skip_edges) or hydrated_slot else None
+            ),
+        )
     if sq_data is not None:
         try:
             prebuilt = sq_data.get("prebuilt_graph")
@@ -239,20 +253,14 @@ def load_resolved_snapshot(
                         if not (0 <= row[1] < len(nft)):
                             raise CacheCorruptionError("node_file_table index out of range")
                         row[1] = nft[row[1]]
+                from blastradius.snapshot_node_ids import restore_node_ids
+
+                restore_node_ids(prebuilt)
             counts = sq_data.get("expected_edge_counts")
             edges_sha256 = str(sq_data.get("edges_sha256", ""))
             pre_edges = None
+            slot_ref: dict[str, Any] = {}
             if return_prebuilt and skip_edges and isinstance(prebuilt, dict) and edges_sha256:
-                if not check_sqlite_slot_exists(
-                    repo_root,
-                    edges_slot,
-                    edges_digest,
-                    config_digest,
-                    allow_sidecars=allow_sidecars,
-                    expected_sha256=edges_sha256,
-                ):
-                    raise CacheCorruptionError(f"missing or corrupt sqlite edge slot {edges_slot}")
-
                 def _load_edges(
                     r: Path = repo_root,
                     s: str = edges_slot,
@@ -262,24 +270,27 @@ def load_resolved_snapshot(
                     cnt: dict[str, int] | None = counts,
                     asc: bool = allow_sidecars,
                 ) -> dict[str, Any]:
-                    ed = load_sqlite_resolved(
-                        r, s, d, c, allow_sidecars=asc, raise_on_corrupt=True
-                    )
+                    with TRACE.stage("lazy_edge_payload_decode"):
+                        ed = load_sqlite_resolved(
+                            r, s, d, c, allow_sidecars=asc, raise_on_corrupt=True
+                        )
                     if ed is None:
                         raise CacheCorruptionError(f"missing sqlite edge slot {s}")
                     unpack_canonical_edges(ed, pb, cnt, build_res_edges=False)
+                    slot_ref.update(sha256=edges_sha256, data=ed)
                     return ed
 
                 prebuilt["_lazy_edges_loader"] = _load_edges
             elif return_prebuilt or not skip_edges:
-                ed_data = load_sqlite_resolved(
-                    repo_root,
-                    edges_slot,
-                    edges_digest,
-                    config_digest,
-                    allow_sidecars=allow_sidecars,
-                    raise_on_corrupt=True,
-                )
+                # Only share rows after SQLite has independently verified the
+                # embedded edge digest and both generation keys above.
+                if hydrated_slot and edges_sha256 and hydrated_slot.get("sha256") == edges_sha256:
+                    ed_data = hydrated_slot["data"]
+                else:
+                    ed_data = load_sqlite_resolved(
+                        repo_root, edges_slot, edges_digest, config_digest,
+                        allow_sidecars=allow_sidecars, raise_on_corrupt=True,
+                    )
                 if ed_data is None:
                     raise CacheCorruptionError(f"missing sqlite edge slot {edges_slot}")
                 if "candidate_targets" in ed_data:
@@ -312,8 +323,15 @@ def load_resolved_snapshot(
                 sq_data, facts_digest, config_digest, skip_edges=skip_edges, pre_edges=pre_edges
             )
             if res_own is not None:
+                if isinstance(prebuilt, dict) and not hasattr(res_own[0], "_prebuilt_graph"):
+                    # The compact graph carries the persisted reverse dependency
+                    # index.  Keep it available even when canonical edges were
+                    # eagerly restored; contract scope must not decode them a
+                    # second time just to find affected source files.
+                    object.__setattr__(res_own[0], "_prebuilt_graph", prebuilt)
                 if return_prebuilt and skip_edges and isinstance(prebuilt, dict) and edges_sha256:
                     res_obj = res_own[0]
+                    object.__setattr__(res_obj, "_hydrated_slot", slot_ref)
 
                     def _load_raw_edges(
                         r: Path = repo_root,
@@ -370,7 +388,10 @@ def load_resolved_snapshot(
                         return bundle
 
                     object.__setattr__(res_obj, "_lazy_raw_edges_loader", _load_raw_edges)
+                    object.__setattr__(res_obj, "_prebuilt_graph", prebuilt)
                 if return_prebuilt:
+                    if isinstance(prebuilt, dict) and not hasattr(res_own[0], "_prebuilt_graph"):
+                        object.__setattr__(res_own[0], "_prebuilt_graph", prebuilt)
                     return res_own[0], res_own[1], prebuilt
                 return res_own
         except CacheCorruptionError:
@@ -439,21 +460,30 @@ def save_resolved_snapshot(
     from blastradius.canonical_edges import pack_canonical_edges
     from blastradius.resolved_codec import _pack_edge
     from blastradius.sqlite_cache import save_sqlite_delta
+    from blastradius.lazy_graph_view import (
+        add_extra_file_dependencies,
+        compact_file_dependency_index,
+    )
+    from blastradius.performance_trace import TRACE
 
     try:
-        payload = serialize_resolved_snapshot(
-            facts_digest,
-            config_digest,
-            resolution,
-            ownership,
-            include_edges=(prebuilt_graph is None),
-        )
+        with TRACE.stage("serialization"):
+            payload = serialize_resolved_snapshot(
+                facts_digest,
+                config_digest,
+                resolution,
+                ownership,
+                include_edges=(prebuilt_graph is None),
+            )
         edges_list = payload.pop("edges", [])
         cand_targets = payload.pop("candidate_targets", {})
         unres_imports = payload.pop("unresolved_imports", {})
         reexp_imps = payload.pop("reexport_importers", {})
         if prebuilt_graph is not None:
+            from blastradius.snapshot_node_ids import pack_node_ids
+
             pb_copy = dict(prebuilt_graph)
+            pack_node_ids(pb_copy)
             pb_copy.pop("file_table", None)
             pb_copy.pop("edge_rows", None)
             pb_copy.pop("candidate_sources", None)
@@ -471,6 +501,14 @@ def save_resolved_snapshot(
                 compact_nodes.append([row[0], fi, *row[2:]])
             pb_copy["node_file_table"] = nft
             pb_copy["node_rows"] = compact_nodes
+            dep_index = pb_copy.get("dependency_file_index")
+            if isinstance(dep_index, dict):
+                add_extra_file_dependencies(
+                    dep_index, edge_payload.get("extra_res_edges", [])
+                )
+                pb_copy["dependency_file_index"] = compact_file_dependency_index(dep_index, nft)
+                pb_copy["dependency_file_index_version"] = 2
+            pb_copy["canonical_edge_counts"] = counts
             payload["prebuilt_graph"] = pb_copy
             payload["expected_edge_counts"] = counts
         else:
@@ -479,21 +517,23 @@ def save_resolved_snapshot(
             edge_payload["unresolved_imports"] = unres_imports
             edge_payload["reexport_importers"] = reexp_imps
 
-        edges_raw = json.dumps(edge_payload, separators=(",", ":"), ensure_ascii=False).encode(
-            "utf-8"
-        )
-        edges_blob = lzma.compress(edges_raw, preset=6)
+        with TRACE.stage("database_compression"):
+            edges_raw = json.dumps(edge_payload, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+            edges_blob = lzma.compress(edges_raw, preset=2)
         payload["edges_sha256"] = hashlib.sha256(edges_blob).hexdigest()
         raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        main_blob = zlib.compress(raw, level=9)
-        return save_sqlite_delta(
-            repo_root,
-            resolved_slots=[
-                ("latest", facts_digest, config_digest, main_blob),
-                ("latest_edges", f"{facts_digest}:edges", config_digest, edges_blob),
-            ],
-            expected_facts_digest=facts_digest,
-        )
+        main_blob = zlib.compress(raw, level=6)
+        with TRACE.stage("database_persistence"):
+            return save_sqlite_delta(
+                repo_root,
+                resolved_slots=[
+                    ("latest", facts_digest, config_digest, main_blob),
+                    ("latest_edges", f"{facts_digest}:edges", config_digest, edges_blob),
+                ],
+                expected_facts_digest=facts_digest,
+            )
     except (OSError, TypeError, ValueError) as exc:
         print(f"[blastradius] warning: cannot write resolved cache: {exc}", file=sys.stderr)
         return False

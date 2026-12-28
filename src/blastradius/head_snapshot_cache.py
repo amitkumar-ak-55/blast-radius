@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import shutil
@@ -31,6 +32,7 @@ _HEAD_META = "resolved.head.json"
 def _head_commit(repo_root: Path, git: str) -> str | None:
     proc = subprocess.run(
         [git, "-C", str(repo_root), "rev-parse", "HEAD"],
+        stdin=subprocess.DEVNULL,
         capture_output=True, check=False, timeout=10,
     )
     return proc.stdout.decode("ascii").strip() if proc.returncode == 0 else None
@@ -42,6 +44,7 @@ def preserve_head_resolved_snapshot(
     config_digest: str,
     *,
     config_hashes: dict[str, str] | None = None,
+    facts_digest: str | None = None,
 ) -> bool:
     """Keep a separate resolution in SQLite ``clean_head`` only when worktree matches HEAD."""
     from blastradius.python_root_evidence import _discover_dockerfile_roots
@@ -54,7 +57,7 @@ def preserve_head_resolved_snapshot(
         if commit is None:
             return False
         prior = load_sqlite_head_meta(repo_root)
-        f_digest = digest_pairs(hashes.items())
+        f_digest = facts_digest if facts_digest is not None else digest_pairs(hashes.items())
         if (
             prior is not None
             and prior.get("commit") == commit
@@ -66,9 +69,35 @@ def preserve_head_resolved_snapshot(
             )
             and (config_hashes is None or isinstance(prior.get("config_hashes"), dict))
         ):
+            db_path = contained_cache_path(repo_root, _SQLITE_FILE_NAME)
+            if db_path.is_file():
+                try:
+                    with contextlib.closing(sqlite3.connect(str(db_path), timeout=2.0)) as conn:
+                        row = conn.execute(
+                            "SELECT facts_digest, config_digest FROM snapshot_slots "
+                            "WHERE slot = 'latest'"
+                        ).fetchone()
+                    if (
+                        row is None
+                        or str(row[0]) != f_digest
+                        or str(row[1]) != config_digest
+                    ):
+                        save_sqlite_delta(
+                            repo_root,
+                            copy_slots_from=[
+                                ("latest", "clean_head"),
+                                ("latest_edges", "clean_head_edges"),
+                            ],
+                        )
+                except (sqlite3.Error, OSError):
+                    pass
             return True
         status = subprocess.run(
-            [git, "-C", str(repo_root), "status", "--porcelain", "--untracked-files=all"],
+        [
+            git, "-C", str(repo_root), "status",
+            "--porcelain", "--untracked-files=all",
+        ],
+            stdin=subprocess.DEVNULL,
             capture_output=True, check=False, timeout=10,
         )
         if status.returncode != 0 or status.stdout.strip(b"\r\n "):
@@ -87,6 +116,7 @@ def preserve_head_resolved_snapshot(
             metadata["config_hashes"] = config_hashes
         return save_sqlite_delta(
             repo_root,
+            # New HEAD: seed the baseline from the freshly persisted working tree.
             copy_slots_from=[("clean_head", "latest"), ("clean_head_edges", "latest_edges")],
             head_meta=metadata,
             expected_facts_digest=f_digest,

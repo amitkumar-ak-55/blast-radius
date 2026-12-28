@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import re
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -32,10 +34,12 @@ def collect_client_endpoints(
     resolved_paths_by_line: dict[tuple[str, int], set[str]] = {}
     resolved_fetch_by_path: dict[tuple[str, int, str], str] = {}
     resolved_fetch_by_line: dict[tuple[str, int], list[str]] = {}
+    traced_fetch_counts: Counter[tuple[str, int, str]] = Counter()
     for tc in traced_calls:
         if tc.receiver == "fetch" and tc.status == "resolved":
             norm_tc = tc.path.split("?", 1)[0].rstrip("/") or "/"
             resolved_paths_by_line.setdefault((tc.file, tc.line), set()).add(norm_tc)
+            traced_fetch_counts[(tc.file, tc.line, norm_tc)] += 1
             if tc.method:
                 resolved_fetch_by_path[(tc.file, tc.line, norm_tc)] = tc.method
                 resolved_fetch_by_line.setdefault((tc.file, tc.line), []).append(tc.method)
@@ -60,6 +64,10 @@ def collect_client_endpoints(
             if (ep.file, ep.line, ep.symbol) in client_override_keys:
                 continue
             norm_p = ep.path.split("?", 1)[0].rstrip("/") or "/"
+            norm_param_p = re.sub(r"\$\{[^}]+\}", "{param}", norm_p)
+            if traced_fetch_counts.get((ep.file, ep.line, norm_param_p), 0) > 0:
+                traced_fetch_counts[(ep.file, ep.line, norm_param_p)] -= 1
+                continue
             if (ep.file, ep.line) in suppressed_exact and norm_p not in resolved_paths_by_line.get(
                 (ep.file, ep.line), ()
             ):
@@ -106,31 +114,16 @@ def dotted_attr_chain(node: ast.expr) -> list[str] | None:
 def _match_targets(pattern: ast.AST) -> set[str]:
     if isinstance(pattern, ast.MatchAs):
         out = _match_targets(pattern.pattern) if pattern.pattern else set()
-        if pattern.name:
-            out.add(pattern.name)
-        return out
+        return out | ({pattern.name} if pattern.name else set())
     if isinstance(pattern, ast.MatchStar):
         return {pattern.name} if pattern.name else set()
-    if isinstance(pattern, ast.MatchSequence):
-        out = set()
-        for p in pattern.patterns:
-            out.update(_match_targets(p))
-        return out
+    if isinstance(pattern, (ast.MatchSequence, ast.MatchOr)):
+        return {n for p in pattern.patterns for n in _match_targets(p)}
     if isinstance(pattern, ast.MatchMapping):
         out = {pattern.rest} if pattern.rest else set()
-        for p in pattern.patterns:
-            out.update(_match_targets(p))
-        return out
+        return out | {n for p in pattern.patterns for n in _match_targets(p)}
     if isinstance(pattern, ast.MatchClass):
-        out = set()
-        for p in (*pattern.patterns, *pattern.kwd_patterns):
-            out.update(_match_targets(p))
-        return out
-    if isinstance(pattern, ast.MatchOr):
-        out = set()
-        for p in pattern.patterns:
-            out.update(_match_targets(p))
-        return out
+        return {n for p in (*pattern.patterns, *pattern.kwd_patterns) for n in _match_targets(p)}
     return set()
 
 
@@ -275,6 +268,39 @@ def match_call_target(
     return None
 
 
+def lookup_http_candidates(
+    norm_path: str,
+    method: str,
+    by_key: Mapping[tuple[str, str], list[Any]],
+    by_path: Mapping[str, list[Any]],
+) -> list[Any]:
+    """Look up matching server endpoints by exact path or parameterized ``{}`` segments."""
+    exact = (
+        by_path.get(norm_path, [])
+        if method == "ANY"
+        else by_key.get((method, norm_path), [])
+    )
+    if exact:
+        return exact
+    c_segs = [] if norm_path == "/" else norm_path.strip("/").split("/")
+    matched: list[Any] = []
+    for srv_path, eps in by_path.items():
+        if "{}" not in srv_path:
+            continue
+        s_segs = [] if srv_path == "/" else srv_path.strip("/").split("/")
+        if len(c_segs) != len(s_segs):
+            continue
+        if not all(
+            cs == ss or ss == "{}" for cs, ss in zip(c_segs, s_segs, strict=False)
+        ):
+            continue
+        if method == "ANY":
+            matched.extend(eps)
+        else:
+            matched.extend(ep for ep in eps if ep.method.upper() == method)
+    return matched
+
+
 def detect_wrong_method_http_break(
     ep: Any,
     norm_path: str,
@@ -293,7 +319,7 @@ def detect_wrong_method_http_break(
         return False
     if not ep.path.startswith("/") or "*" in ep.path:
         return False
-    path_cands = curr_by_path.get(norm_path, [])
+    path_cands = lookup_http_candidates(norm_path, "ANY", {}, curr_by_path)
     if not path_cands:
         return False
     froot = ownership_index.frontend_root_of_file.get(ep.file)

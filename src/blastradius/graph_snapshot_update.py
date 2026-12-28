@@ -117,6 +117,7 @@ def update_prebuilt_graph(
 ) -> dict[str, Any]:
     """Incrementally update a serialized graph snapshot without touching untouched FileFacts."""
     changed_all = set(changed_facts) | deleted
+    file_table = [str(item) for item in prior_snap.get("file_table", [])]
     node_ids: list[str] = []
     node_rows: list[list[Any]] = []
     id_to_idx: dict[str, int] = {}
@@ -275,7 +276,16 @@ def update_prebuilt_graph(
                         "", False, -1,
                     ])
 
+    from blastradius.lazy_graph_view import build_file_dependency_index
+    from blastradius.performance_trace import TRACE
+
+    with TRACE.stage("dependency_file_index_rebuild"):
+        dependency_file_index = build_file_dependency_index(
+            node_ids, node_rows, edge_rows, cand_sources, file_table
+        )
+    TRACE.add_counts(dependency_index_edge_rows=len(edge_rows))
     return {
+        "file_table": file_table,
         "node_ids": node_ids,
         "node_rows": node_rows,
         "edge_rows": edge_rows,
@@ -288,4 +298,6 @@ def update_prebuilt_graph(
         "state_by_key": [[k[0], k[1], v] for k, v in state_map.items()],
         "endpoints_by_norm_path": endpoints_by_norm,
         "accepted_http_contracts": accepted_http,
+        "dependency_file_index": dependency_file_index,
+        "dependency_file_index_version": 1,
     }

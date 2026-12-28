@@ -298,6 +298,7 @@ def check_python_signature_contracts(
     old_imported_module_aliases: Mapping[str, dict[str, tuple[str, str]]] | None = None,
     module_aliases: Mapping[str, dict[str, str]] | None = None,
     old_module_aliases: Mapping[str, dict[str, str]] | None = None,
+    producer_exists: bool | None = None,
 ) -> list[ContractFinding]:
     """Compare pre/post Python standalone signatures against stable-binding calls."""
     from collections import Counter
@@ -395,7 +396,8 @@ def check_python_signature_contracts(
                 )
             elif orig not in old_sigs:
                 if orig not in new_sigs:
-                    if new_src and not new_dyn and orig not in new_non_sig:
+                    exists = producer_exists if producer_exists is not None else bool(new_src)
+                    if exists and not new_dyn and orig not in new_non_sig:
                         findings.append(
                             ContractFinding(
                                 "python_signature",
@@ -422,7 +424,18 @@ def check_python_signature_contracts(
                         ContractFinding("python_signature", st_new, cfile, ln, rsn_new, ev)
                     )
             elif orig not in new_sigs:
-                if orig in new_inelig:
+                if new_dyn:
+                    findings.append(
+                        ContractFinding(
+                            "python_signature",
+                            "indeterminate",
+                            cfile,
+                            ln,
+                            "dynamic_or_unparseable_producer",
+                            ev,
+                        )
+                    )
+                elif orig in new_inelig:
                     findings.append(
                         ContractFinding(
                             "python_signature", "indeterminate", cfile, ln, new_inelig[orig], ev
@@ -491,8 +504,15 @@ def check_http_contract_diffs(
     changed_files: set[str] | None = None,
 ) -> list[ContractFinding]:
     """Compare pre/post HTTP server routes against all current client calls."""
-    from blastradius.contract_outgoing import compute_disappeared_owned_by_symbol
-    from blastradius.contract_outgoing_extra import detect_wrong_method_http_break
+    from blastradius.contract_outgoing import (
+        changed_frontend_cfg_dirs,
+        compute_disappeared_owned_by_symbol,
+        is_client_file_in_scope,
+    )
+    from blastradius.contract_outgoing_extra import (
+        detect_wrong_method_http_break,
+        lookup_http_candidates,
+    )
 
     base_own = baseline_ownership_index or ownership_index
     findings: list[ContractFinding] = []
@@ -558,20 +578,12 @@ def check_http_contract_diffs(
         froot = ownership_index.frontend_root_of_file.get(ep.file)
         evid = corroborated_service_for_request(froot, ep.path, ownership_index)
         fcall = FrontendCall(ep.path, key[2], froot, evid)
-        ccands = (
-            curr_by_path.get(key[3], [])
-            if key[2] == "ANY"
-            else curr_by_key.get((key[2], key[3]), [])
-        )
+        ccands = lookup_http_candidates(key[3], key[2], curr_by_key, curr_by_path)
         curr_dec = match_http_service_ownership(fcall, tuple(ccands), ownership_index)
         if same_http_baseline:
             base_dec = curr_dec
         else:
-            bcands = (
-                base_by_path.get(key[3], [])
-                if key[2] == "ANY"
-                else base_by_key.get((key[2], key[3]), [])
-            )
+            bcands = lookup_http_candidates(key[3], key[2], base_by_key, base_by_path)
             base_froot = base_own.frontend_root_of_file.get(ep.file)
             base_evid = corroborated_service_for_request(base_froot, ep.path, base_own)
             base_fcall = FrontendCall(ep.path, key[2], base_froot, base_evid)
@@ -623,6 +635,12 @@ def check_http_contract_diffs(
                 )
             else:
                 deferred_unowned.append((ep, key, ev))
+    cfg_dirs = changed_frontend_cfg_dirs(changed_files)
+    for _d_ep, d_key, d_ev in deferred_unowned:
+        if isinstance((d_rw := d_ev.get("rewrite")), dict) and isinstance(
+            d_orig := d_rw.get("original_path"), str
+        ):
+            suppressed_rewrite_originals.add((_d_ep.file, _d_ep.line, d_key[2], d_orig))
     for ep, key, ev in deferred_unowned:
         if (ep.file, ep.line, key[2], ep.path) in suppressed_rewrite_originals:
             continue
@@ -655,7 +673,14 @@ def check_http_contract_diffs(
                 )
             )
         elif (
-            (changed_files is None or ep.file in changed_files)
+            (
+                is_client_file_in_scope(ep.file, changed_files, cfg_dirs)
+                or (
+                    isinstance((rw := ev.get("rewrite")), dict)
+                    and changed_files is not None
+                    and rw.get("config_file") in changed_files
+                )
+            )
             and ep.path.startswith("/")
             and "*" not in ep.path
             and disappeared_owned.get(fs, 0) > 0

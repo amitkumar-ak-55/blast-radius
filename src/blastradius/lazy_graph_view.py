@@ -88,6 +88,151 @@ def edge_row_to_pair(
     )
 
 
+def build_file_dependency_index(
+    node_ids: list[str],
+    node_rows: list[list[Any]],
+    edge_rows: list[list[Any]],
+    candidate_sources: dict[str, list[list[Any]]],
+    file_table: list[str] | None,
+) -> dict[str, dict[str, list[str]]]:
+    """Build compact file-level reverse indexes from canonical rows."""
+    direct: dict[str, set[str]] = {}
+    candidates: dict[str, set[str]] = {}
+    files = file_table or []
+    for row in edge_rows:
+        if len(row) < 10:
+            raise CacheCorruptionError("corrupt edge row")
+        s_idx, d_idx = int(row[0]), int(row[1])
+        if not (0 <= s_idx < len(node_rows) and 0 <= d_idx < len(node_rows)):
+            raise CacheCorruptionError("edge node index out of range")
+        source = _resolve_file(row[5], str(node_rows[s_idx][1]), files)
+        target = _resolve_file(row[6], str(node_rows[d_idx][1]), files)
+        if target:
+            direct.setdefault(target, set()).add(source)
+    for group, items in candidate_sources.items():
+        target_sources = candidates.setdefault(str(group), set())
+        for item in items:
+            if len(item) < 8:
+                raise CacheCorruptionError("corrupt candidate source row")
+            s_idx = int(item[0])
+            if not 0 <= s_idx < len(node_ids):
+                raise CacheCorruptionError("candidate source node index out of range")
+            target_sources.add(_resolve_file(item[4], str(node_rows[s_idx][1]), files))
+    return {
+        "direct": {key: sorted(value) for key, value in sorted(direct.items())},
+        "candidate": {key: sorted(value) for key, value in sorted(candidates.items())},
+    }
+
+
+def add_extra_file_dependencies(
+    index: dict[str, dict[str, list[str]]], extra_res_edges: list[list[Any]]
+) -> None:
+    """Add file-level dependencies represented only by packed resolver edges."""
+    direct = index.setdefault("direct", {})
+    for item in extra_res_edges:
+        if len(item) < 2 or not isinstance(item[1], list):
+            raise CacheCorruptionError("corrupt extra resolver edge")
+        packed = item[1]
+        if len(packed) < 4:
+            raise CacheCorruptionError("truncated extra resolver edge")
+        source_file, target_file = str(packed[0]), str(packed[3])
+        if source_file and target_file:
+            direct.setdefault(target_file, []).append(source_file)
+    for target, sources in direct.items():
+        direct[target] = sorted(set(sources))
+
+
+def compact_file_dependency_index(
+    index: dict[str, dict[str, list[str]]], node_file_table: list[str]
+) -> dict[str, Any]:
+    """Encode file-level dependency paths as references to the persisted file table."""
+    known = {path: pos for pos, path in enumerate(node_file_table)}
+    extra_paths = sorted(
+        {
+            path
+            for groups in index.values()
+            for paths in groups.values()
+            for path in paths
+            if path not in known
+        }
+    )
+    extra = {path: len(node_file_table) + pos for pos, path in enumerate(extra_paths)}
+
+    def encode(groups: dict[str, list[str]]) -> dict[str, list[int]]:
+        return {
+            key: [known[path] if path in known else extra[path] for path in sorted(paths)]
+            for key, paths in sorted(groups.items())
+        }
+
+    def encode_direct(groups: dict[str, list[str]]) -> list[list[Any]]:
+        return [
+            [known[path] if path in known else extra[path], encode({"_": paths})["_"]]
+            for path, paths in sorted(groups.items())
+        ]
+
+    return {
+        "encoding": "file-ref-v1",
+        "extra_file_table": extra_paths,
+        "direct": encode_direct(index.get("direct", {})),
+        "candidate": encode(index.get("candidate", {})),
+    }
+
+
+def expand_file_dependency_index(
+    index: dict[str, Any], node_file_table: list[str], node_rows: list[list[Any]]
+) -> dict[str, dict[str, list[str]]] | None:
+    """Decode the compact dependency index, returning ``None`` for unknown formats."""
+    if index.get("encoding") != "file-ref-v1":
+        if isinstance(index.get("direct"), dict) and isinstance(index.get("candidate"), dict):
+            return index  # type: ignore[return-value]
+        return None
+    extra = index.get("extra_file_table")
+    direct = index.get("direct")
+    candidate = index.get("candidate")
+    if not isinstance(extra, list) or not isinstance(candidate, dict):
+        raise CacheCorruptionError("corrupt dependency file index")
+    if not isinstance(direct, (dict, list)):
+        raise CacheCorruptionError("corrupt dependency file index")
+    files = list(node_file_table)
+    files.extend(str(path) for path in extra)
+    if not node_file_table:
+        files = []
+        seen: set[str] = set()
+        for row in node_rows:
+            if len(row) > 1 and (path := str(row[1])) not in seen:
+                seen.add(path)
+                files.append(path)
+        files.extend(str(path) for path in extra)
+
+    def decode(groups: dict[Any, Any] | list[Any]) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        entries = groups.items() if isinstance(groups, dict) else groups
+        for entry in entries:
+            if isinstance(groups, dict):
+                key, refs = entry
+                key_ref = None
+            else:
+                if not isinstance(entry, list) or len(entry) != 2:
+                    raise CacheCorruptionError("corrupt dependency file index row")
+                key_ref, refs = entry
+                key = key_ref
+            if not isinstance(refs, list):
+                raise CacheCorruptionError("corrupt dependency file index row")
+            if key_ref is not None:
+                if not isinstance(key_ref, int) or not 0 <= key_ref < len(files):
+                    raise CacheCorruptionError("dependency file index key out of range")
+                key = files[key_ref]
+            paths: list[str] = []
+            for ref in refs:
+                if not isinstance(ref, int) or not 0 <= ref < len(files):
+                    raise CacheCorruptionError("dependency file index reference out of range")
+                paths.append(files[ref])
+            out[str(key)] = sorted(set(paths))
+        return out
+
+    return {"direct": decode(direct), "candidate": decode(candidate)}
+
+
 _SnapEdgeContext = tuple[
     dict[int, list[int]],
     list[list[Any]],
@@ -111,7 +256,10 @@ class IndexedSnapView:
     def _ensure_adj(self) -> dict[int, list[int]]:
         if self._in_adj is not None:
             return self._in_adj
-        ensure_snap_edges_loaded(self._snap)
+        from blastradius.performance_trace import TRACE
+
+        with TRACE.stage("adjacency_construction"):
+            ensure_snap_edges_loaded(self._snap)
         adj: dict[int, list[int]] = {}
         n_nodes = len(self.node_ids)
         for pos, erow in enumerate(self._snap["edge_rows"]):
@@ -121,6 +269,7 @@ class IndexedSnapView:
             if not (0 <= s_idx < n_nodes and 0 <= d_idx < n_nodes):
                 raise CacheCorruptionError("edge node index out of range")
             adj.setdefault(d_idx, []).append(pos)
+        TRACE.add_counts(adjacency_edge_rows=len(self._snap["edge_rows"]))
         self._in_adj = adj
         return adj
 

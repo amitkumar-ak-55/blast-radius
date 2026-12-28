@@ -134,7 +134,8 @@ def _ts_wiring_unchanged(cf: FileFacts, bf: FileFacts) -> bool:
         and _strip_line_val(cf.http_client_defs) == _strip_line_val(bf.http_client_defs)
         and _strip_line_val(cf.next_rewrites) == _strip_line_val(bf.next_rewrites)
         and _strip_line_val(cf.server_action_defs) == _strip_line_val(bf.server_action_defs)
-        and _strip_line_val(cf.server_action_refs) == _strip_line_val(bf.server_action_refs)
+        and [(r.action_expr, r.trigger_kind, r.enclosing_function) for r in cf.server_action_refs]
+        == [(r.action_expr, r.trigger_kind, r.enclosing_function) for r in bf.server_action_refs]
     )
 
 
@@ -191,6 +192,30 @@ def bindings_unchanged(cf: FileFacts, bf: FileFacts) -> bool:
     )
 
 
+def py_consumer_bindings_compatible(cf: FileFacts, bf: FileFacts) -> bool:
+    """Return True iff Python edits keep imports, globals, and existing def identities intact."""
+    if (
+        [(i.module, tuple(i.names), i.is_from) for i in cf.imports]
+        != [(i.module, tuple(i.names), i.is_from) for i in bf.imports]
+        or {a.name for a in cf.assignments} != {a.name for a in bf.assignments}
+    ):
+        return False
+    bf_defs = {(d.name, d.qualified_name, d.kind) for d in bf.definitions}
+    cf_defs = {(d.name, d.qualified_name, d.kind) for d in cf.definitions}
+    if not bf_defs.issubset(cf_defs):
+        return False
+    new_defs = cf_defs - bf_defs
+    if not new_defs:
+        return True
+    from blastradius.indexer import module_path_for_file
+
+    mod_prefix = module_path_for_file(cf.file)
+    return all(
+        kind == "function" and qname == f"{mod_prefix}.{name}"
+        for name, qname, kind in new_defs
+    )
+
+
 def has_newly_resolved_import(
     base_res: object,
     changed: set[str],
@@ -210,7 +235,10 @@ def has_newly_resolved_import(
     if callable(raw_loader):
         raw_loader()
     unresolved = getattr(base_res, "unresolved_imports", {})
-    return any(name in unresolved for name in new_names)
+    cand_targets = getattr(base_res, "candidate_targets", {})
+    return any(
+        name in unresolved or f"python:{name}" in cand_targets for name in new_names
+    )
 
 
 def can_skip_reverse_consumers(

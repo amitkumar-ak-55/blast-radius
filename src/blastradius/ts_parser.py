@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 from pathlib import Path
 
 import tree_sitter
@@ -25,13 +26,22 @@ from blastradius.indexer import (
 
 _TS_LANGUAGE = tree_sitter.Language(tree_sitter_typescript.language_typescript())
 _TSX_LANGUAGE = tree_sitter.Language(tree_sitter_typescript.language_tsx())
-_TS_PARSER = tree_sitter.Parser(_TS_LANGUAGE)
-_TSX_PARSER = tree_sitter.Parser(_TSX_LANGUAGE)
+_PARSER_LOCAL = threading.local()
+
+
+def _parser_for(is_tsx: bool) -> tree_sitter.Parser:
+    """Return a parser owned by the current worker thread."""
+    attribute = "tsx_parser" if is_tsx else "ts_parser"
+    parser = getattr(_PARSER_LOCAL, attribute, None)
+    if parser is None:
+        parser = tree_sitter.Parser(_TSX_LANGUAGE if is_tsx else _TS_LANGUAGE)
+        setattr(_PARSER_LOCAL, attribute, parser)
+    return parser
 
 
 def parse_ts_tree(filepath: str, src_bytes: bytes) -> tree_sitter.Tree:
     """Parse TS/TSX/JS/JSX source bytes with the appropriate tree-sitter grammar."""
-    parser = _TSX_PARSER if filepath.endswith((".tsx", ".jsx")) else _TS_PARSER
+    parser = _parser_for(filepath.endswith((".tsx", ".jsx")))
     return parser.parse(src_bytes)
 
 _TS_BUILTIN_TYPES: frozenset[str] = frozenset({
@@ -1494,10 +1504,12 @@ def _is_jsx_ampersand_error(node: tree_sitter.Node, buf: bytearray) -> bool:
     )
 
 
-def _parse_ts_tree(parser: tree_sitter.Parser, src_bytes: bytes) -> tree_sitter.Tree:
+def _parse_ts_tree(
+    parser: tree_sitter.Parser, src_bytes: bytes, *, is_tsx: bool
+) -> tree_sitter.Tree:
     """Parse TS/TSX bytes, recovering from tree-sitter's strict JSX '&' entity rule."""
     tree = parser.parse(src_bytes)
-    if not tree.root_node.has_error or parser is not _TSX_PARSER:
+    if not tree.root_node.has_error or not is_tsx:
         return tree
 
     buf = bytearray(src_bytes)
@@ -1526,9 +1538,10 @@ def _parse_ts_tree(parser: tree_sitter.Parser, src_bytes: bytes) -> tree_sitter.
 def parse_ts_source(posix: str, source: str, lines: list[str]) -> FileFacts:
     """Parse already-decoded TypeScript/TSX/JS/JSX source text into FileFacts."""
     # Parse .js with TSX grammar so React/CRA files with JSX in .js parse without errors.
-    parser = _TSX_PARSER if posix.endswith((".tsx", ".jsx", ".js", ".mjs")) else _TS_PARSER
+    is_tsx = posix.endswith((".tsx", ".jsx", ".js", ".mjs"))
+    parser = _parser_for(is_tsx)
     src_bytes = source.encode("utf-8")
-    tree = _parse_ts_tree(parser, src_bytes)
+    tree = _parse_ts_tree(parser, src_bytes, is_tsx=is_tsx)
     mod_globals = _collect_ts_module_globals(tree.root_node, src_bytes)
     extractor = _TsFactExtractor(posix, source, lines, module_globals=mod_globals)
     if tree.root_node.has_error:

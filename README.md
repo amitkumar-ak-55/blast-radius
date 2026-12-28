@@ -103,6 +103,10 @@ blastradius uninstall --repo . --yes --remove-cache
 
 # Run the MCP stdio server (bare `blastradius` behaves the same when streams are redirected)
 blastradius serve
+
+# Optionally prepare and persist the repository index before an agent session
+blastradius prepare --repo .
+blastradius prepare --repo . --json
 ```
 
 Or use `.mcp.json` (included in this repository):
@@ -223,7 +227,7 @@ When planning a signature change on `create_user` (lines 5–11 of `auth.py` in 
 
 ## Caching & Repository Hygiene
 
-Parsed per-file AST facts are cached atomically (temporary file + `os.replace`) under `<repo_root>/.blastradius/cache.json` keyed by SHA-256 content hash, with an auto-created `.blastradius/.gitignore` containing `*`. On subsequent queries, only changed files are re-parsed and cross-file edges are re-resolved. If the repository is read-only, BlastRadius falls back to in-memory indexing and includes a warning.
+Parsed per-file AST facts and resolved snapshots are cached in a single SQLite store (`<repo_root>/.blastradius/cache.sqlite`, schema v8) keyed by SHA-256 content hash, with an auto-created `.blastradius/.gitignore` containing `*`. On subsequent queries, only changed files are re-parsed and cross-file edges are incrementally updated when safe. If the repository is read-only, BlastRadius falls back to in-memory indexing and includes a warning.
 
 File discovery skips `.git`, `.hg`, `.svn`, `.venv`, `venv`, `env`, `node_modules`, `__pycache__`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.blastradius`, `dist`, `build`, `*.egg-info`, directory symlinks, symlinks resolving outside `repo_root`, files with NUL bytes in the first 8 KB, and Python files larger than 1 MB. Files are decoded with `utf-8-sig` and normalized across CRLF and LF endings.
 
@@ -386,11 +390,12 @@ indexing avoids storing the candidate Cartesian product. Internal `edge_count`
 counts materialized graph edges, excluding shared candidate groups.
 
 Contract import aliases use one edge-indexing pass and dictionary lookups per
-import, preserving last-match ordering. The cache contains per-file facts, not a
-second serialized graph. Cache format 11 stores compact JSON compressed with
-stdlib zlib in a base64 JSON envelope, written by atomic replacement. Older or
-corrupt caches are rebuilt; unchanged warm snapshots do not rewrite the cache.
-`persist_cache=False` bypasses disk caching entirely.
+import, preserving last-match ordering. SQLite cache schema v8 stores compressed
+per-file facts (`zlib`/`lzma`) alongside deduplicated resolved snapshot slots
+(`latest` and `clean_head`) in `<repo_root>/.blastradius/cache.sqlite`, using
+bounded incremental vacuuming and zero disk writes when `persist_cache=False`.
+Older or corrupt caches are rebuilt; unchanged warm snapshots do not rewrite
+the cache.
 
 Reproduce the generated scale experiment with
 `python benchmarks/run_scale_cache.py --files 8884 --out benchmarks/results/v13_scale_cache.json`.
