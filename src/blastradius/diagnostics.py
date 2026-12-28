@@ -20,7 +20,13 @@ _DIAGNOSTIC_STATE: dict[str, Any] = {}
 
 def _memory_sample() -> dict[str, float | None]:
     if sys.platform != "win32":
-        return {"available_ram_mib": None, "working_set_mib": None}
+        return {
+            "available_ram_mib": None,
+            "working_set_mib": None,
+            "private_mib": None,
+            "peak_private_mib": None,
+            "page_fault_count": None,
+        }
 
     class _MemoryStatus(ctypes.Structure):
         _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong),
@@ -49,11 +55,23 @@ def _memory_sample() -> dict[str, float | None]:
     counters.cb = ctypes.sizeof(counters)
     process = ctypes.windll.kernel32.GetCurrentProcess()
     working_set: float | None = None
+    private: float | None = None
+    peak_private: float | None = None
+    page_faults: int | None = None
     if ctypes.windll.psapi.GetProcessMemoryInfo(
         process, ctypes.byref(counters), counters.cb
     ):
         working_set = round(counters.working_set_size / 1048576, 2)
-    return {"available_ram_mib": available, "working_set_mib": working_set}
+        private = round(counters.pagefile_usage / 1048576, 2)
+        peak_private = round(counters.peak_pagefile_usage / 1048576, 2)
+        page_faults = int(counters.page_fault_count)
+    return {
+        "available_ram_mib": available,
+        "working_set_mib": working_set,
+        "private_mib": private,
+        "peak_private_mib": peak_private,
+        "page_fault_count": page_faults,
+    }
 
 
 def start_child_diagnostics(directory: str | Path) -> None:
@@ -80,7 +98,7 @@ def start_child_diagnostics(directory: str | Path) -> None:
         connection.set_trace_callback(trace)
         return connection
 
-    sqlite3.connect = connect  # type: ignore[assignment]
+    cast(Any, sqlite3).connect = connect
     started = time.perf_counter()
     stop = threading.Event()
 
@@ -99,8 +117,10 @@ def start_child_diagnostics(directory: str | Path) -> None:
     thread = threading.Thread(target=sample, name="blastradius-diagnostic", daemon=True)
     thread.start()
     faulthandler.dump_traceback_later(5, repeat=True, file=stacks)
+    initial = _memory_sample()
     _DIAGNOSTIC_STATE.update({"stop": stop, "thread": thread, "stacks": stacks,
-                              "samples": samples, "started": started, "sql": sql_counts})
+                              "samples": samples, "started": started, "sql": sql_counts,
+                              "initial_page_fault_count": initial.get("page_fault_count")})
 
     def finish() -> None:
         faulthandler.cancel_dump_traceback_later()
@@ -111,6 +131,10 @@ def start_child_diagnostics(directory: str | Path) -> None:
             "cpu_s": round(time.process_time(), 4), **_memory_sample(),
             "sqlite": dict(sql_counts),
         }
+        initial_faults = _DIAGNOSTIC_STATE.get("initial_page_fault_count")
+        current_faults = record.get("page_fault_count")
+        if isinstance(initial_faults, int) and isinstance(current_faults, int):
+            record["page_fault_delta"] = current_faults - initial_faults
         with samples.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, sort_keys=True) + "\n")
             handle.flush()

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 
-def _windows_workers(pid: int) -> dict[int, int]:
+def _windows_workers(pid: int) -> dict[int, dict[str, int]]:
     """Observe both the venv launcher and the interpreter it starts."""
     from ctypes import wintypes as w
 
@@ -43,23 +43,42 @@ def _windows_workers(pid: int) -> dict[int, int]:
         if not handle:
             continue
         try:
-            # PROCESS_MEMORY_COUNTERS has two DWORDs followed by eight SIZE_Ts.
-            counts = (ctypes.c_size_t * (8 + 8 // ctypes.sizeof(ctypes.c_size_t)))()
-            if kernel.K32GetProcessMemoryInfo(handle, counts, ctypes.sizeof(counts)):
-                result[worker] = int(counts[8 // ctypes.sizeof(ctypes.c_size_t)])
+            class Counters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", w.DWORD), ("page_fault_count", w.DWORD),
+                    ("peak_working_set_size", ctypes.c_size_t),
+                    ("working_set_size", ctypes.c_size_t),
+                    ("quota_peak_paged_pool_usage", ctypes.c_size_t),
+                    ("quota_paged_pool_usage", ctypes.c_size_t),
+                    ("quota_peak_non_paged_pool_usage", ctypes.c_size_t),
+                    ("quota_non_paged_pool_usage", ctypes.c_size_t),
+                    ("pagefile_usage", ctypes.c_size_t),
+                    ("peak_pagefile_usage", ctypes.c_size_t),
+                ]
+            counts = Counters()
+            counts.cb = ctypes.sizeof(counts)
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counts), counts.cb):
+                result[worker] = {
+                    "working_set": int(counts.working_set_size),
+                    "peak_working_set": int(counts.peak_working_set_size),
+                    "private": int(counts.pagefile_usage),
+                    "peak_private": int(counts.peak_pagefile_usage),
+                    "page_faults": int(counts.page_fault_count),
+                }
         finally:
             kernel.CloseHandle(handle)
     return result
 
 
-def _peaks(pid: int) -> dict[int, int]:
+def _peaks(pid: int) -> dict[int, dict[str, int]]:
     if os.name == "nt":
         return _windows_workers(pid)
     path = Path("/proc") / str(pid) / "status"
     if path.exists():
         for line in path.read_text().splitlines():
             if line.startswith("VmHWM:"):
-                return {pid: int(line.split()[1]) * 1024}
+                return {pid: {"peak_working_set": int(line.split()[1]) * 1024}}
     return {}
 
 
@@ -70,7 +89,8 @@ class WorkerMonitor:
         self.pid = pid
         self.directory = repo / ".blastradius" if storage else None
         self.done = threading.Event()
-        self.peaks: dict[int, int] = {}
+        self.peaks: dict[int, dict[str, int]] = {}
+        self.initial_page_faults: dict[int, int] = {}
         self.storage_peak = 0
         self.errors: list[str] = []
         self.samples = 0
@@ -83,8 +103,11 @@ class WorkerMonitor:
 
         while not self.done.is_set():
             try:
-                for pid, size in _peaks(self.pid).items():
-                    self.peaks[pid] = max(self.peaks.get(pid, 0), size)
+                for pid, current in _peaks(self.pid).items():
+                    prior = self.peaks.setdefault(pid, {})
+                    self.initial_page_faults.setdefault(pid, current.get("page_faults", 0))
+                    for key, value in current.items():
+                        prior[key] = max(prior.get(key, 0), value)
                 available = available_ram_mib()
                 if available is not None:
                     self.minimum_ram = (
@@ -116,8 +139,24 @@ class WorkerMonitor:
         if self.worker.is_alive():
             self.errors.append("worker monitoring failed to stop")
         result = {
-            "pid": self.pid, "peak_by_pid": self.peaks,
-            "peak_working_set_bytes": max(self.peaks.values(), default=None),
+            "pid": self.pid,
+            "peak_by_pid": {
+                pid: item.get("peak_working_set", 0)
+                for pid, item in self.peaks.items()
+            },
+            "memory_by_pid": self.peaks,
+            "peak_working_set_bytes": max(
+                (item.get("peak_working_set", 0) for item in self.peaks.values()),
+                default=None,
+            ),
+            "peak_private_bytes": max(
+                (item.get("peak_private", 0) for item in self.peaks.values()),
+                default=None,
+            ),
+            "page_fault_delta": sum(
+                item.get("page_faults", 0) - self.initial_page_faults.get(pid, 0)
+                for pid, item in self.peaks.items()
+            ),
             "available_ram_min_mib": self.minimum_ram,
             "samples": self.samples, "errors": self.errors,
         }

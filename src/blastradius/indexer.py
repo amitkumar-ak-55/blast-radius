@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import gc
 import fnmatch
 import os
 import re
@@ -1566,8 +1567,16 @@ def parse_file(
 def index_repo(repo_root: Path) -> dict[str, FileFacts]:
     """Walk a repository and extract per-file AST facts for all supported files."""
     repo_root = repo_root.resolve()
-    return {
-        facts.file: facts
-        for fpath in iter_source_files(repo_root)
-        for facts in (parse_file(fpath, repo_root),)
-    }
+    facts_by_file: dict[str, FileFacts] = {}
+    parsed = 0
+    for fpath in iter_source_files(repo_root):
+        facts = parse_file(fpath, repo_root)
+        facts_by_file[facts.file] = facts
+        parsed += 1
+        # Parsing creates large, cyclic AST/extractor graphs.  Refcounting
+        # releases the usual case, while periodic collection bounds cyclic
+        # garbage without retaining source buffers across the repository walk.
+        if parsed % 128 == 0:
+            gc.collect()
+    gc.collect()
+    return facts_by_file

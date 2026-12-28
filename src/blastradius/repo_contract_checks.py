@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import gc
 import os
 import shutil
 import subprocess
@@ -541,6 +542,7 @@ def run_repo_contract_checks(
         curr_server_eps = mounted_server_endpoints(
             _contract_fact_values(curr_facts), curr_res.resolved_routes
         )
+    gc.collect()
     if getattr(curr_res, "has_traced_http_calls", False):
         traced_calls = list(curr_res.traced_http_calls)
     else:
@@ -648,6 +650,7 @@ def run_repo_contract_checks(
         base_server_eps = mounted_server_endpoints(
             _contract_fact_values(base_facts), base_res.resolved_routes
         )
+        gc.collect()
 
     base_client_eps: tuple[ContractEndpoint, ...] | None = None
     if base_facts is not None and base_res is not None:
