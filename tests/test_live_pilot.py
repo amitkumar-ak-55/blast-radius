@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -27,6 +29,7 @@ from benchmarks.live_pilot.runners import (
     _build_codex_exec_cmd,
     _build_codex_resume_cmd,
     _extract_codex_thread_id,
+    _run_aux_diagnostic,
     _write_claude_hook_config,
 )
 from benchmarks.live_pilot.stop_hook import evaluate_stop_hook, format_block_message
@@ -583,3 +586,19 @@ def test_openrouter_guard_strict_free_only() -> None:
     ):
         with pytest.raises(ValueError):
             verify_free_openrouter_model(bad, models_payload=payload)
+
+
+def test_aux_diagnostic_skips_cold_and_catches_timeout(tmp_path: Path) -> None:
+    cold_repo = tmp_path / "cold"
+    cold_repo.mkdir()
+    res_cold = _run_aux_diagnostic(Path(sys.executable), cold_repo)
+    assert res_cold == {"skipped": True, "reason": "no_warm_cache"}
+
+    warm_repo = tmp_path / "warm"
+    (warm_repo / ".blastradius").mkdir(parents=True)
+    with patch(
+        "benchmarks.live_pilot.runners.subprocess.run",
+        side_effect=subprocess.TimeoutExpired(cmd=["blastradius"], timeout=120),
+    ):
+        res_timeout = _run_aux_diagnostic(Path(sys.executable), warm_repo)
+    assert res_timeout == {"skipped": True, "error": "TimeoutExpired"}

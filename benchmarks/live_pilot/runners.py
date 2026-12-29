@@ -93,18 +93,18 @@ def _check_leftover_sessions(run_dir: Path) -> int:
 
 
 def _run_aux_diagnostic(pilot_python: Path, run_dir: Path) -> dict[str, Any]:
+    if not (run_dir / ".blastradius").exists():
+        return {"skipped": True, "reason": "no_warm_cache"}
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
-    proc = subprocess.run(
-        [str(pilot_python), "-m", "blastradius", "check", "--repo", str(run_dir), "--json"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        timeout=120,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [str(pilot_python), "-m", "blastradius", "check", "--repo", str(run_dir), "--json"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", env=env, timeout=120, check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {"skipped": True, "error": type(exc).__name__}
     try:
         return dict(json.loads(proc.stdout))
     except (json.JSONDecodeError, TypeError):
