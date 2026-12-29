@@ -1,0 +1,5 @@
+Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.
+Reading additional input from stdin. Close stdin to start the turn.
+2026-12-29T18:48:48.170565Z ERROR codex_core::session::session: failed to load skill C:\Users\bhagy\AppData\Local\Temp\br_pilot\runs\R06_T2_mcp\.agents\skills\onyx-cli\SKILL.md: missing YAML frontmatter delimited by ---
+2026-12-29T18:48:49.234037Z  WARN codex_mcp_startup: MCP server unavailable server_name="stitch" reason="startup still pending; omitted from this turn"
+2026-12-29T18:49:41.852504Z ERROR codex_core::tools::router: error=apply_patch verification failed: Failed to read file to update C:\Users\bhagy\AppData\Local\Temp\br_pilot\runs\R06_T2_mcp\backend\server\api_key\api.py: The system cannot find the path specified. (os error 3)

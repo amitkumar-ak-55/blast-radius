@@ -1,0 +1,322 @@
+diff --git a/backend/ee/onyx/server/enterprise_settings/api.py b/backend/ee/onyx/server/enterprise_settings/api.py
+index ccd1f5918b..dece93c9c4 100644
+--- a/backend/ee/onyx/server/enterprise_settings/api.py
++++ b/backend/ee/onyx/server/enterprise_settings/api.py
+@@ -55,7 +55,12 @@ from shared_configs.contextvars import get_current_tenant_id
+ admin_router = APIRouter(
+     prefix="/admin/enterprise-settings",
+     dependencies=[
+-        Depends(restrict_in_playground(PlaygroundRestrictedFeature.WHITELABEL))
++        Depends(
++            restrict_in_playground(
++                PlaygroundRestrictedFeature.WHITELABEL,
++                reason="whitelabel settings",
++            )
++        )
+     ],
+ )
+ basic_router = APIRouter(prefix="/enterprise-settings")
+@@ -351,7 +356,13 @@ def get_active_scim_token(
+ @admin_router.post(
+     "/scim/token",
+     status_code=201,
+-    dependencies=[Depends(restrict_in_playground(PlaygroundRestrictedFeature.SCIM))],
++    dependencies=[
++        Depends(
++            restrict_in_playground(
++                PlaygroundRestrictedFeature.SCIM, reason="SCIM token management"
++            )
++        )
++    ],
+ )
+ def create_scim_token(
+     body: ScimTokenCreate,
+diff --git a/backend/ee/onyx/server/features/hooks/api.py b/backend/ee/onyx/server/features/hooks/api.py
+index 226f1079ba..68c2ef9ac0 100644
+--- a/backend/ee/onyx/server/features/hooks/api.py
++++ b/backend/ee/onyx/server/features/hooks/api.py
+@@ -184,7 +184,13 @@ def _validate_endpoint(
+ 
+ router = APIRouter(
+     prefix="/admin/hooks",
+-    dependencies=[Depends(restrict_in_playground(PlaygroundRestrictedFeature.HOOKS))],
++    dependencies=[
++        Depends(
++            restrict_in_playground(
++                PlaygroundRestrictedFeature.HOOKS, reason="hook configuration"
++            )
++        )
++    ],
+ )
+ 
+ 
+diff --git a/backend/ee/onyx/server/log_export/api.py b/backend/ee/onyx/server/log_export/api.py
+index 820ff50071..1165f8458f 100644
+--- a/backend/ee/onyx/server/log_export/api.py
++++ b/backend/ee/onyx/server/log_export/api.py
+@@ -61,7 +61,11 @@ logger = setup_logger()
+ 
+ router = APIRouter(
+     dependencies=[
+-        Depends(restrict_in_playground(PlaygroundRestrictedFeature.LOG_EXPORT))
++        Depends(
++            restrict_in_playground(
++                PlaygroundRestrictedFeature.LOG_EXPORT, reason="log export"
++            )
++        )
+     ]
+ )
+ 
+diff --git a/backend/ee/onyx/server/manage/standard_answer.py b/backend/ee/onyx/server/manage/standard_answer.py
+index 42bb737046..b32d199b75 100644
+--- a/backend/ee/onyx/server/manage/standard_answer.py
++++ b/backend/ee/onyx/server/manage/standard_answer.py
+@@ -30,7 +30,12 @@ from onyx.server.playground import PlaygroundRestrictedFeature, restrict_in_play
+ router = APIRouter(
+     prefix="/manage",
+     dependencies=[
+-        Depends(restrict_in_playground(PlaygroundRestrictedFeature.STANDARD_ANSWERS))
++        Depends(
++            restrict_in_playground(
++                PlaygroundRestrictedFeature.STANDARD_ANSWERS,
++                reason="standard answer management",
++            )
++        )
+     ],
+ )
+ 
+diff --git a/backend/ee/onyx/server/tenants/anonymous_users_api.py b/backend/ee/onyx/server/tenants/anonymous_users_api.py
+index 97ea8048d9..34f5941b2a 100644
+--- a/backend/ee/onyx/server/tenants/anonymous_users_api.py
++++ b/backend/ee/onyx/server/tenants/anonymous_users_api.py
+@@ -46,7 +46,12 @@ async def get_anonymous_user_path_api(
+ @router.post(
+     "/anonymous-user-path",
+     dependencies=[
+-        Depends(restrict_in_playground(PlaygroundRestrictedFeature.ANONYMOUS_ACCESS))
++        Depends(
++            restrict_in_playground(
++                PlaygroundRestrictedFeature.ANONYMOUS_ACCESS,
++                reason="anonymous user access",
++            )
++        )
+     ],
+ )
+ async def set_anonymous_user_path_api(
+diff --git a/backend/onyx/server/api_key/api.py b/backend/onyx/server/api_key/api.py
+index 9e997915ca..76fd74f0cf 100644
+--- a/backend/onyx/server/api_key/api.py
++++ b/backend/onyx/server/api_key/api.py
+@@ -29,7 +29,10 @@ router = APIRouter(
+     prefix="/admin/api-key",
+     dependencies=[
+         Depends(
+-            restrict_in_playground(PlaygroundRestrictedFeature.SERVICE_ACCOUNT_KEYS)
++            restrict_in_playground(
++                PlaygroundRestrictedFeature.SERVICE_ACCOUNT_KEYS,
++                reason="service account API keys",
++            )
+         )
+     ],
+ )
+diff --git a/backend/onyx/server/manage/embedding/api.py b/backend/onyx/server/manage/embedding/api.py
+index 18820c3413..c634a633ac 100644
+--- a/backend/onyx/server/manage/embedding/api.py
++++ b/backend/onyx/server/manage/embedding/api.py
+@@ -41,7 +41,12 @@ logger = setup_logger()
+ admin_router = APIRouter(
+     prefix="/admin/embedding",
+     dependencies=[
+-        Depends(restrict_in_playground(PlaygroundRestrictedFeature.EMBEDDING))
++        Depends(
++            restrict_in_playground(
++                PlaygroundRestrictedFeature.EMBEDDING,
++                reason="embedding provider configuration",
++            )
++        )
+     ],
+ )
+ basic_router = APIRouter(prefix="/embedding")
+diff --git a/backend/onyx/server/manage/image_generation/api.py b/backend/onyx/server/manage/image_generation/api.py
+index 16e702bd59..7f8ff5429e 100644
+--- a/backend/onyx/server/manage/image_generation/api.py
++++ b/backend/onyx/server/manage/image_generation/api.py
+@@ -38,7 +38,12 @@ logger = setup_logger()
+ admin_router = APIRouter(
+     prefix="/admin/image-generation",
+     dependencies=[
+-        Depends(restrict_in_playground(PlaygroundRestrictedFeature.LLM_PROVIDERS))
++        Depends(
++            restrict_in_playground(
++                PlaygroundRestrictedFeature.LLM_PROVIDERS,
++                reason="image generation provider configuration",
++            )
++        )
+     ],
+ )
+ 
+diff --git a/backend/onyx/server/manage/llm/api.py b/backend/onyx/server/manage/llm/api.py
+index c8ea00790e..ffb5ece216 100644
+--- a/backend/onyx/server/manage/llm/api.py
++++ b/backend/onyx/server/manage/llm/api.py
+@@ -206,7 +206,12 @@ logger = setup_logger()
+ admin_router = APIRouter(
+     prefix="/admin/llm",
+     dependencies=[
+-        Depends(restrict_in_playground(PlaygroundRestrictedFeature.LLM_PROVIDERS))
++        Depends(
++            restrict_in_playground(
++                PlaygroundRestrictedFeature.LLM_PROVIDERS,
++                reason="LLM provider configuration",
++            )
++        )
+     ],
+ )
+ basic_router = APIRouter(prefix="/llm")
+diff --git a/backend/onyx/server/manage/search_settings.py b/backend/onyx/server/manage/search_settings.py
+index 54d61589a5..bab284efbb 100644
+--- a/backend/onyx/server/manage/search_settings.py
++++ b/backend/onyx/server/manage/search_settings.py
+@@ -135,7 +135,12 @@ from shared_configs.utils import clean_model_name
+ router = APIRouter(
+     prefix="/search-settings",
+     dependencies=[
+-        Depends(restrict_in_playground(PlaygroundRestrictedFeature.EMBEDDING))
++        Depends(
++            restrict_in_playground(
++                PlaygroundRestrictedFeature.EMBEDDING,
++                reason="embedding search settings",
++            )
++        )
+     ],
+ )
+ logger = setup_logger()
+diff --git a/backend/onyx/server/manage/sso/api.py b/backend/onyx/server/manage/sso/api.py
+index 47f9181d8f..4942ef0c69 100644
+--- a/backend/onyx/server/manage/sso/api.py
++++ b/backend/onyx/server/manage/sso/api.py
+@@ -118,7 +118,13 @@ def _reject_unfetchable_idp_url(config: dict[str, Any]) -> None:
+ 
+ admin_router = APIRouter(
+     prefix="/admin/sso",
+-    dependencies=[Depends(restrict_in_playground(PlaygroundRestrictedFeature.SSO))],
++    dependencies=[
++        Depends(
++            restrict_in_playground(
++                PlaygroundRestrictedFeature.SSO, reason="SSO configuration"
++            )
++        )
++    ],
+ )
+ 
+ 
+diff --git a/backend/onyx/server/playground.py b/backend/onyx/server/playground.py
+index e375ff7baa..3ca815b104 100644
+--- a/backend/onyx/server/playground.py
++++ b/backend/onyx/server/playground.py
+@@ -16,7 +16,13 @@ Restrict a whole feature (every write on the router):
+ 
+     router = APIRouter(
+         prefix="/admin/sso",
+-        dependencies=[Depends(restrict_in_playground(PlaygroundRestrictedFeature.SSO))],
++        dependencies=[
++            Depends(
++                restrict_in_playground(
++                    PlaygroundRestrictedFeature.SSO, reason="SSO configuration"
++                )
++            )
++        ],
+     )
+ 
+ Allow one action on a restricted router: add a member for that action to
+@@ -30,7 +36,14 @@ that route only. With a new member LLM_DEFAULT_MODEL, for example:
+ 
+     @router.post(
+         "/default",
+-        dependencies=[Depends(restrict_in_playground(PlaygroundRestrictedFeature.LLM_DEFAULT_MODEL))],
++        dependencies=[
++            Depends(
++                restrict_in_playground(
++                    PlaygroundRestrictedFeature.LLM_DEFAULT_MODEL,
++                    reason="default LLM model selection",
++                )
++            )
++        ],
+     )
+ 
+ Restrict one action on an open router: the same line, with the feature in the
+@@ -38,7 +51,9 @@ list.
+ 
+ Hide a feature completely (reads refused too, so the page cannot load):
+ 
+-    restrict_in_playground(PlaygroundRestrictedFeature.X, block_reads=True)
++    restrict_in_playground(
++        PlaygroundRestrictedFeature.X, reason="hidden feature", block_reads=True
++    )
+ 
+ A setting rather than a route (a field on Settings): ask the list directly
+ with `is_restricted_in_playground(PlaygroundRestrictedFeature.X)` where the
+@@ -148,7 +163,10 @@ class PlaygroundRestriction:
+ 
+ 
+ def restrict_in_playground(
+-    feature: PlaygroundRestrictedFeature, *, block_reads: bool = False
++    feature: PlaygroundRestrictedFeature,
++    *,
++    reason: str,
++    block_reads: bool = False,
+ ) -> PlaygroundRestriction:
+     """Build the dependency for `Depends(...)` on a router or a route."""
+     return PlaygroundRestriction(feature, block_reads=block_reads)
+diff --git a/backend/tests/unit/onyx/server/test_playground_restrictions.py b/backend/tests/unit/onyx/server/test_playground_restrictions.py
+index 8ad8a228d6..167641f286 100644
+--- a/backend/tests/unit/onyx/server/test_playground_restrictions.py
++++ b/backend/tests/unit/onyx/server/test_playground_restrictions.py
+@@ -49,7 +49,10 @@ def _client(
+     monkeypatch.setattr(playground, "PLAYGROUND_RESTRICTIONS", restricted)
+ 
+     router = APIRouter(
+-        prefix="/thing", dependencies=[Depends(restrict_in_playground(ROUTER_FEATURE))]
++        prefix="/thing",
++        dependencies=[
++            Depends(restrict_in_playground(ROUTER_FEATURE, reason="router feature"))
++        ],
+     )
+ 
+     @router.get("")
+@@ -66,7 +69,10 @@ def _client(
+ 
+     # This route has its own feature, so the router's does not apply to it.
+     @router.post(
+-        "/own-feature", dependencies=[Depends(restrict_in_playground(ROUTE_FEATURE))]
++        "/own-feature",
++        dependencies=[
++            Depends(restrict_in_playground(ROUTE_FEATURE, reason="route feature"))
++        ],
+     )
+     def own_feature() -> dict[str, str]:
+         return {"ok": "own-feature"}
+@@ -74,7 +80,11 @@ def _client(
+     hidden = APIRouter(
+         prefix="/hidden",
+         dependencies=[
+-            Depends(restrict_in_playground(ROUTER_FEATURE, block_reads=True))
++            Depends(
++                restrict_in_playground(
++                    ROUTER_FEATURE, reason="hidden router feature", block_reads=True
++                )
++            )
+         ],
+     )
+ 
+@@ -179,7 +189,9 @@ def test_settings_report_the_restrictions_only_on_the_playground(
+ def test_restriction_runs_inline_not_in_the_threadpool() -> None:
+     """A sync dependency costs a thread hop on every request, on every
+     deployment. The restriction must stay async so cloud pays nothing for it."""
+-    assert inspect.iscoroutinefunction(restrict_in_playground(ROUTER_FEATURE).__call__)
++    assert inspect.iscoroutinefunction(
++        restrict_in_playground(ROUTER_FEATURE, reason="async dependency").__call__
++    )
+ 
+ 
+ def test_every_feature_is_restricted_today() -> None:

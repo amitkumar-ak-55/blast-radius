@@ -1,0 +1,14 @@
+ M backend/onyx/server/pat/api.py
+ M backend/tests/integration/.test_durations
+ M backend/tests/integration/common_utils/managers/pat.py
+ M backend/tests/integration/tests/pat/test_pat_api.py
+ M backend/tests/integration/tests/permissions/test_pat_scopes.py
+ M backend/tests/integration/tests/permissions_access/test_basic_access.py
+ M backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py
+ M backend/tests/unit/onyx/server/route_contract_manifest.json
+ M web/src/lib/app/components/AccountPopover.tsx
+ M web/src/lib/swr-keys.ts
+ M web/src/views/settings/PATModal.tsx
+ M web/src/views/settings/ThirdPartyAccessSettings.tsx
+ M web/tests/e2e/admin/permissions/permission_gating.spec.ts
+ M web/tests/e2e/auth/pat_management.spec.ts
