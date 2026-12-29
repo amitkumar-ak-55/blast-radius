@@ -1,0 +1,18 @@
+Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.
+Reading additional input from stdin. Close stdin to start the turn.
+2026-12-29T18:21:02.624062Z ERROR codex_core::session::session: failed to load skill C:\Users\bhagy\AppData\Local\Temp\br_pilot\runs\R01_T1_plain\.agents\skills\onyx-cli\SKILL.md: missing YAML frontmatter delimited by ---
+2026-12-29T18:21:03.757504Z  WARN codex_mcp_startup: MCP server unavailable server_name="stitch" reason="startup still pending; omitted from this turn"
+2026-12-29T18:22:21.684781Z ERROR codex_core::tools::router: error=apply_patch verification failed: Failed to find expected lines in C:\Users\bhagy\AppData\Local\Temp\br_pilot\runs\R01_T1_plain\backend\tests\integration\.test_durations:
+    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-None-admin-allowed]": 0.04946551700001578,
+    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-None-anonymous-anon_denied]": 0.013800500000999527,
+    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-None-basic-allowed]": 0.047429620999999,
+    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-None-bot-denied]": 0.056304127000999,
+    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-None-ext_perm-denied]": 0.042991274999999,
+    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-None-service_account-denied]": 0.049648555999999,
+    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-admin-allowed]": 1.006624794999999,
+    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-anonymous-anon_denied]": 0.005317439000999,
+    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-basic-allowed]": 0.401983155000999,
+    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-bot-denied]": 0.114208475000999,
+    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-holder-allowed]": 0.579062152000999,
+    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-service_account-denied]": 0.141884621000999,
+    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-service_account_holder-allowed]": 0.297758068999999,

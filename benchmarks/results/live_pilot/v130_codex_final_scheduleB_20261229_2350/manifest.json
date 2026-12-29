@@ -1,0 +1,203 @@
+{
+  "blastradius_version": "1.3.0",
+  "caps": {
+    "agent": "codex",
+    "max_hook_retries": 3,
+    "max_turns": 25,
+    "model": "gpt-5.6-luna",
+    "reasoning_effort": "medium",
+    "timeout_s": 600
+  },
+  "harness_git_sha": "bc2a40ceb170b60be7165643ac7947cc2bc92b73",
+  "manifest_sha256": "9ed29aa936afcdd9cb115d2396c5f54faf75fdb296360029ef79986cedd9ee70",
+  "onyx_sha": "a1c75742d4ce848e56b1dd95e174aff2ba31cd1e",
+  "oracle_inventories": {
+    "T1": {
+      "bonus_sites": [
+        {
+          "file": "web/src/lib/app/components/AccountPopover.tsx",
+          "line": 298
+        },
+        {
+          "file": "web/src/lib/swr-keys.ts",
+          "line": 230
+        },
+        {
+          "file": "web/src/lib/swr-keys.ts",
+          "line": 234
+        }
+      ],
+      "core_sites": [
+        {
+          "file": "web/src/views/settings/PATModal.tsx",
+          "line": 418
+        },
+        {
+          "file": "web/src/views/settings/ThirdPartyAccessSettings.tsx",
+          "line": 126
+        }
+      ]
+    },
+    "T2": {
+      "bonus_sites": [],
+      "core_sites": [
+        {
+          "file": "backend/ee/onyx/server/enterprise_settings/api.py",
+          "line": 58
+        },
+        {
+          "file": "backend/ee/onyx/server/enterprise_settings/api.py",
+          "line": 354
+        },
+        {
+          "file": "backend/ee/onyx/server/features/hooks/api.py",
+          "line": 187
+        },
+        {
+          "file": "backend/ee/onyx/server/log_export/api.py",
+          "line": 64
+        },
+        {
+          "file": "backend/ee/onyx/server/manage/standard_answer.py",
+          "line": 33
+        },
+        {
+          "file": "backend/ee/onyx/server/tenants/anonymous_users_api.py",
+          "line": 49
+        },
+        {
+          "file": "backend/onyx/server/api_key/api.py",
+          "line": 32
+        },
+        {
+          "file": "backend/onyx/server/manage/embedding/api.py",
+          "line": 44
+        },
+        {
+          "file": "backend/onyx/server/manage/image_generation/api.py",
+          "line": 41
+        },
+        {
+          "file": "backend/onyx/server/manage/llm/api.py",
+          "line": 209
+        },
+        {
+          "file": "backend/onyx/server/manage/search_settings.py",
+          "line": 138
+        },
+        {
+          "file": "backend/onyx/server/manage/sso/api.py",
+          "line": 121
+        },
+        {
+          "file": "backend/tests/unit/onyx/server/test_playground_restrictions.py",
+          "line": 52
+        },
+        {
+          "file": "backend/tests/unit/onyx/server/test_playground_restrictions.py",
+          "line": 69
+        },
+        {
+          "file": "backend/tests/unit/onyx/server/test_playground_restrictions.py",
+          "line": 77
+        },
+        {
+          "file": "backend/tests/unit/onyx/server/test_playground_restrictions.py",
+          "line": 182
+        }
+      ]
+    },
+    "T3": {
+      "bonus_sites": [],
+      "core_sites": [
+        {
+          "file": "web/src/app/admin/bots/SlackBotTable.tsx",
+          "line": 127
+        },
+        {
+          "file": "web/src/app/admin/bots/[bot-id]/SlackChannelConfigsTable.tsx",
+          "line": 180
+        },
+        {
+          "file": "web/src/app/admin/documents/feedback/DocumentFeedbackTable.tsx",
+          "line": 166
+        },
+        {
+          "file": "web/src/app/admin/documents/sets/page.tsx",
+          "line": 354
+        },
+        {
+          "file": "web/src/app/ee/admin/performance/query-history/QueryHistoryTable.tsx",
+          "line": 245
+        },
+        {
+          "file": "web/src/app/ee/admin/performance/query-history/QueryHistoryTable.tsx",
+          "line": 370
+        },
+        {
+          "file": "web/src/app/ee/admin/standard-answer/page.tsx",
+          "line": 336
+        }
+      ]
+    }
+  },
+  "pilot_wheel": {
+    "direct_url": null,
+    "dist_version": "1.3.0",
+    "module_file": "C:\\Users\\bhagy\\AppData\\Local\\Temp\\br_pilot\\venv_v130\\Lib\\site-packages\\blastradius\\__init__.py",
+    "record_sha256": "2533dd828bd48aa17cc75054c201e76c35e249705612b659e34151cb3a39322e",
+    "venv_python": "C:\\Users\\bhagy\\AppData\\Local\\Temp\\br_pilot\\venv_v130\\Scripts\\python.exe",
+    "version": "1.3.0"
+  },
+  "prompts": {
+    "T1": "Update the Personal Access Token (PAT) API router prefix in backend/onyx/server/pat/api.py from \"/user/pats\" to \"/user/pats-v2\", and update all callers and references across the repository so everything stays consistent. Do not add compatibility shims, duplicate/alias routers, or redirects, and do not change unrelated endpoints.",
+    "T2": "In backend/onyx/server/playground.py, update restrict_in_playground to require a keyword-only parameter `reason: str` with no default value, and update every call site across the codebase to pass an appropriate reason. Do not add a default value, *args, or **kwargs.",
+    "T3": "In web/src/components/PageSelector.tsx, rename the required prop onPageChange in PageSelectorProps to onSelectPage (and update PageSelector's implementation accordingly), and update all JSX consumers across the repository. Do not keep onPageChange as an optional or deprecated fallback prop."
+  },
+  "schedules": {
+    "runs": [
+      {
+        "arm": "plain",
+        "task_id": "T1"
+      },
+      {
+        "arm": "hook",
+        "task_id": "T1"
+      },
+      {
+        "arm": "mcp",
+        "task_id": "T1"
+      },
+      {
+        "arm": "plain",
+        "task_id": "T2"
+      },
+      {
+        "arm": "hook",
+        "task_id": "T2"
+      },
+      {
+        "arm": "mcp",
+        "task_id": "T2"
+      }
+    ],
+    "selected": "B"
+  },
+  "tasks": {
+    "T1": {
+      "producer_file": "backend/onyx/server/pat/api.py",
+      "slug": "http-pat-prefix",
+      "title": "HTTP PAT Router Prefix Rename"
+    },
+    "T2": {
+      "producer_file": "backend/onyx/server/playground.py",
+      "slug": "py-fanin-sig",
+      "title": "Python Fan-In Signature Change (restrict_in_playground)"
+    },
+    "T3": {
+      "producer_file": "web/src/components/PageSelector.tsx",
+      "slug": "tsx-closed-prop",
+      "title": "TSX Closed-Interface Prop Rename (PageSelector)"
+    }
+  }
+}

@@ -1,0 +1,346 @@
+diff --git a/backend/onyx/server/pat/api.py b/backend/onyx/server/pat/api.py
+index c8d2fcba1d..6996f05d9a 100644
+--- a/backend/onyx/server/pat/api.py
++++ b/backend/onyx/server/pat/api.py
+@@ -29,7 +29,7 @@ from onyx.utils.logger import setup_logger
+ 
+ logger = setup_logger()
+ 
+-router = APIRouter(prefix="/user/pats")
++router = APIRouter(prefix="/user/pats-v2")
+ 
+ 
+ def _validate_assignable_scopes(scopes: list[Permission] | None) -> None:
+diff --git a/backend/tests/integration/.test_durations b/backend/tests/integration/.test_durations
+index ccd86835b2..4a1e3cfca0 100644
+--- a/backend/tests/integration/.test_durations
++++ b/backend/tests/integration/.test_durations
+@@ -448,12 +448,12 @@
+     "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/tool-None-bot-denied]": 0.0525540109999838,
+     "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/tool-None-ext_perm-denied]": 0.05375140199998896,
+     "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/tool-None-service_account-denied]": 0.03771689500001685,
+-    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-None-admin-allowed]": 0.04946551700001578,
+-    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-None-anonymous-anon_denied]": 0.013800500999991527,
+-    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-None-basic-allowed]": 0.04742962099999204,
+-    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-None-bot-denied]": 0.0563041270000042,
+-    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-None-ext_perm-denied]": 0.042991274999963025,
+-    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-None-service_account-denied]": 0.04964855599999396,
++    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-v2-None-admin-allowed]": 0.04946551700001578,
++    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-v2-None-anonymous-anon_denied]": 0.013800500999991527,
++    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-v2-None-basic-allowed]": 0.04742962099999204,
++    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-v2-None-bot-denied]": 0.0563041270000042,
++    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-v2-None-ext_perm-denied]": 0.042991274999963025,
++    "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/pats-v2-None-service_account-denied]": 0.04964855599999396,
+     "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/projects-None-admin-allowed]": 0.047159365000027265,
+     "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/projects-None-anonymous-anon_denied]": 0.003994814999998653,
+     "backend/tests/integration/tests/permissions_access/test_basic_access.py::test_access_matrix[GET-/user/projects-None-basic-allowed]": 0.045070264000003135,
+@@ -511,14 +511,14 @@
+     "backend/tests/integration/tests/permissions_access/test_connector_read_access.py::test_ext_perm_user_denied[GET-/manage/connector]": 0.1181087150000053,
+     "backend/tests/integration/tests/permissions_access/test_connector_read_access.py::test_limited_service_account_denied[GET-/manage/connector/1]": 0.040910770999971646,
+     "backend/tests/integration/tests/permissions_access/test_connector_read_access.py::test_limited_service_account_denied[GET-/manage/connector]": 0.14963874700001156,
+-    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-admin-allowed]": 1.0066247949999934,
+-    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-anonymous-anon_denied]": 0.005317439000009472,
+-    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-basic-allowed]": 0.4019831550000106,
+-    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-bot-denied]": 0.11420847500002651,
+-    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-ext_perm-denied]": 0.12101876399998446,
+-    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-holder-allowed]": 0.5790621520000059,
+-    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-service_account-denied]": 0.14188462100000265,
+-    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-body0-service_account_holder-allowed]": 0.2977580689999684,
++    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-v2-body0-admin-allowed]": 1.0066247949999934,
++    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-v2-body0-anonymous-anon_denied]": 0.005317439000009472,
++    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-v2-body0-basic-allowed]": 0.4019831550000106,
++    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-v2-body0-bot-denied]": 0.11420847500002651,
++    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-v2-body0-ext_perm-denied]": 0.12101876399998446,
++    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-v2-body0-holder-allowed]": 0.5790621520000059,
++    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-v2-body0-service_account-denied]": 0.14188462100000265,
++    "backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py::test_access_matrix[POST-/user/pats-v2-body0-service_account_holder-allowed]": 0.2977580689999684,
+     "backend/tests/integration/tests/permissions_access/test_manage_actions.py::test_access_matrix[DELETE-/admin/integrations/999999-None-admin-allowed]": 0.0452792800000168,
+     "backend/tests/integration/tests/permissions_access/test_manage_actions.py::test_access_matrix[DELETE-/admin/integrations/999999-None-anonymous-anon_denied]": 0.004320091000010962,
+     "backend/tests/integration/tests/permissions_access/test_manage_actions.py::test_access_matrix[DELETE-/admin/integrations/999999-None-basic-denied]": 0.038813975000010714,
+@@ -2341,4 +2341,4 @@
+     "tests/integration/tests/usergroup/test_permission_lifecycle.py::test_revoked_permission_can_be_regranted": 20.09,
+     "tests/integration/tests/usergroup/test_user_group_deletion.py::test_user_group_deletion": 39.94,
+     "tests/integration/tests/usergroup/test_usergroup_syncing.py::test_removing_connector": 107.23
+-}
+\ No newline at end of file
++}
+diff --git a/backend/tests/integration/common_utils/managers/pat.py b/backend/tests/integration/common_utils/managers/pat.py
+index 3c83b86e8f..afdf8f1400 100644
+--- a/backend/tests/integration/common_utils/managers/pat.py
++++ b/backend/tests/integration/common_utils/managers/pat.py
+@@ -27,7 +27,7 @@ class PATManager:
+         if scopes is not None:
+             body["scopes"] = [scope.value for scope in scopes]
+         return client.post(
+-            f"{API_SERVER_URL}/user/pats",
++            f"{API_SERVER_URL}/user/pats-v2",
+             json=body,
+             headers=user_performing_action.headers,
+             cookies=user_performing_action.cookies,
+@@ -56,7 +56,7 @@ class PATManager:
+     def selectable_scopes(user_performing_action: DATestUser) -> list[dict[str, str]]:
+         """Fetch the scopes a user may assign when minting a token."""
+         response = client.get(
+-            f"{API_SERVER_URL}/user/pats/scopes",
++            f"{API_SERVER_URL}/user/pats-v2/scopes",
+             headers=user_performing_action.headers,
+             cookies=user_performing_action.cookies,
+             timeout=60,
+@@ -110,7 +110,7 @@ class PATManager:
+             List of DATestPAT (without raw tokens)
+         """
+         response = client.get(
+-            f"{API_SERVER_URL}/user/pats",
++            f"{API_SERVER_URL}/user/pats-v2",
+             headers=user_performing_action.headers,
+             cookies=user_performing_action.cookies,
+             timeout=60,
+@@ -127,7 +127,7 @@ class PATManager:
+             user_performing_action: User revoking the token
+         """
+         response = client.delete(
+-            f"{API_SERVER_URL}/user/pats/{token_id}",
++            f"{API_SERVER_URL}/user/pats-v2/{token_id}",
+             headers=user_performing_action.headers,
+             cookies=user_performing_action.cookies,
+             timeout=60,
+diff --git a/backend/tests/integration/tests/pat/test_pat_api.py b/backend/tests/integration/tests/pat/test_pat_api.py
+index b516518b6f..596796af77 100644
+--- a/backend/tests/integration/tests/pat/test_pat_api.py
++++ b/backend/tests/integration/tests/pat/test_pat_api.py
+@@ -106,7 +106,7 @@ def test_pat_user_isolation_and_authentication(
+     # Verify user A cannot delete user B's token using their PAT
+     assert user_a_pats[0].token is not None
+     delete_response = client.delete(
+-        f"{API_SERVER_URL}/user/pats/{user_b_pats[0].id}",
++        f"{API_SERVER_URL}/user/pats-v2/{user_b_pats[0].id}",
+         headers=PATManager.get_auth_headers(user_a_pats[0].token),
+         timeout=60,
+     )
+@@ -116,7 +116,7 @@ def test_pat_user_isolation_and_authentication(
+     assert len(user_b_list_after) == 2
+ 
+     delete_fake = client.delete(
+-        f"{API_SERVER_URL}/user/pats/999999",
++        f"{API_SERVER_URL}/user/pats-v2/999999",
+         headers=user_a.headers,
+         timeout=60,
+     )
+@@ -173,7 +173,7 @@ def test_pat_validation_errors(reset: None) -> None:  # noqa: ARG001
+ 
+     # Empty name should fail
+     empty_name_response = client.post(
+-        f"{API_SERVER_URL}/user/pats",
++        f"{API_SERVER_URL}/user/pats-v2",
+         json={"name": "", "expiration_days": 30},
+         headers=user.headers,
+         timeout=60,
+@@ -182,7 +182,7 @@ def test_pat_validation_errors(reset: None) -> None:  # noqa: ARG001
+ 
+     long_name = "a" * 101
+     long_name_response = client.post(
+-        f"{API_SERVER_URL}/user/pats",
++        f"{API_SERVER_URL}/user/pats-v2",
+         json={"name": long_name, "expiration_days": 30},
+         headers=user.headers,
+         timeout=60,
+@@ -190,7 +190,7 @@ def test_pat_validation_errors(reset: None) -> None:  # noqa: ARG001
+     assert long_name_response.status_code == 422
+ 
+     negative_exp_response = client.post(
+-        f"{API_SERVER_URL}/user/pats",
++        f"{API_SERVER_URL}/user/pats-v2",
+         json={"name": "Test Token", "expiration_days": -1},
+         headers=user.headers,
+         timeout=60,
+@@ -198,7 +198,7 @@ def test_pat_validation_errors(reset: None) -> None:  # noqa: ARG001
+     assert negative_exp_response.status_code == 422
+ 
+     zero_exp_response = client.post(
+-        f"{API_SERVER_URL}/user/pats",
++        f"{API_SERVER_URL}/user/pats-v2",
+         json={"name": "Test Token", "expiration_days": 0},
+         headers=user.headers,
+         timeout=60,
+@@ -214,7 +214,7 @@ def test_pat_validation_errors(reset: None) -> None:  # noqa: ARG001
+     assert valid_pat.id is not None
+ 
+     missing_name_response = client.post(
+-        f"{API_SERVER_URL}/user/pats",
++        f"{API_SERVER_URL}/user/pats-v2",
+         json={"expiration_days": 30},
+         headers=user.headers,
+         timeout=60,
+diff --git a/backend/tests/integration/tests/permissions/test_pat_scopes.py b/backend/tests/integration/tests/permissions/test_pat_scopes.py
+index 59f6c7f2f2..1eb9623a6c 100644
+--- a/backend/tests/integration/tests/permissions/test_pat_scopes.py
++++ b/backend/tests/integration/tests/permissions/test_pat_scopes.py
+@@ -7,7 +7,7 @@ from tests.integration.common_utils.http_client import request_status
+ from tests.integration.common_utils.managers.pat import PATManager
+ from tests.integration.common_utils.test_models import DATestUser
+ 
+-BASIC_ACCESS_ENDPOINT = ("GET", "/user/pats")
++BASIC_ACCESS_ENDPOINT = ("GET", "/user/pats-v2")
+ IDENTITY_ENDPOINT = ("GET", "/me")
+ # The caller's own usage; scope-exempt like /me.
+ OWN_USAGE_ENDPOINT = ("GET", "/user/usage")
+diff --git a/backend/tests/integration/tests/permissions_access/test_basic_access.py b/backend/tests/integration/tests/permissions_access/test_basic_access.py
+index 721ca7cb19..1dd2192624 100644
+--- a/backend/tests/integration/tests/permissions_access/test_basic_access.py
++++ b/backend/tests/integration/tests/permissions_access/test_basic_access.py
+@@ -34,7 +34,7 @@ ENDPOINTS: list[Endpoint] = [
+     ("GET", "/settings", None),
+     ("GET", "/notifications", None),
+     ("GET", "/search-settings/get-all-search-settings", None),
+-    ("GET", "/user/pats", None),
++    ("GET", "/user/pats-v2", None),
+     ("GET", "/plugins", None),
+     ("GET", "/user/projects", None),
+     ("GET", "/persona/labels", None),
+diff --git a/backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py b/backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py
+index 8c53d60f8c..d9f7aaa63b 100644
+--- a/backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py
++++ b/backend/tests/integration/tests/permissions_access/test_create_user_api_keys.py
+@@ -1,7 +1,7 @@
+ """Integration tests for CREATE_USER_API_KEYS permission gate.
+ 
+ Covers the personal-access-token creation endpoint in
+-``backend/onyx/server/pat/api.py`` (router prefix ``/user/pats``).
++``backend/onyx/server/pat/api.py`` (router prefix ``/user/pats-v2``).
+ The basic-access GET endpoints on the same router are covered by
+ ``test_basic_access.py`` — this file only exercises the CREATE token.
+ 
+@@ -47,7 +47,7 @@ _CREATE_PAT_BODY: dict[str, Any] = {
+ }
+ 
+ ENDPOINTS: list[Endpoint] = [
+-    ("POST", "/user/pats", _CREATE_PAT_BODY),
++    ("POST", "/user/pats-v2", _CREATE_PAT_BODY),
+ ]
+ 
+ 
+diff --git a/backend/tests/unit/onyx/server/route_contract_manifest.json b/backend/tests/unit/onyx/server/route_contract_manifest.json
+index ccffa9f3be..4e446d8723 100644
+--- a/backend/tests/unit/onyx/server/route_contract_manifest.json
++++ b/backend/tests/unit/onyx/server/route_contract_manifest.json
+@@ -57,7 +57,7 @@
+   "DELETE /scim/v2/Users/{user_id}": "verify_scim_token",
+   "DELETE /search-settings/delete-search-settings": "admin",
+   "DELETE /search-settings/delete-unstructured-api-key": "admin",
+-  "DELETE /user/pats/{token_id}": "basic",
++  "DELETE /user/pats-v2/{token_id}": "basic",
+   "DELETE /user/profile-image": "basic",
+   "DELETE /user/projects/file/{file_id}": "basic",
+   "DELETE /user/projects/{project_id}": "basic",
+@@ -351,8 +351,8 @@
+   "GET /tool/{tool_id}": "basic",
+   "GET /user/assistant/preferences": "basic",
+   "GET /user/files/recent": "basic",
+-  "GET /user/pats": "basic",
+-  "GET /user/pats/scopes": "basic",
++  "GET /user/pats-v2": "basic",
++  "GET /user/pats-v2/scopes": "basic",
+   "GET /user/projects": "basic",
+   "GET /user/projects/file/{file_id}": "basic",
+   "GET /user/projects/files/{project_id}": "basic",
+@@ -674,7 +674,7 @@
+   "POST /tenants/users/invite/approve": "admin",
+   "POST /tenants/users/invite/deny": "basic",
+   "POST /tenants/users/invite/request": "admin",
+-  "POST /user/pats": "create:user_api_keys",
++  "POST /user/pats-v2": "create:user_api_keys",
+   "POST /user/profile-image": "basic",
+   "POST /user/projects/create": "basic",
+   "POST /user/projects/file/statuses": "basic",
+diff --git a/web/src/lib/app/components/AccountPopover.tsx b/web/src/lib/app/components/AccountPopover.tsx
+index ffd4d79e64..e8d621ec5e 100644
+--- a/web/src/lib/app/components/AccountPopover.tsx
++++ b/web/src/lib/app/components/AccountPopover.tsx
+@@ -295,7 +295,7 @@ export default function AccountPopover() {
+ 
+   const handlePopoverOpen = (state: boolean) => {
+     if (state) {
+-      preload("/api/user/pats", errorHandlingFetcher);
++      preload("/api/user/pats-v2", errorHandlingFetcher);
+       preload("/api/federated/oauth-status", errorHandlingFetcher);
+       if (vectorDbEnabled) {
+         preload("/api/manage/connector-status", errorHandlingFetcher);
+diff --git a/web/src/lib/swr-keys.ts b/web/src/lib/swr-keys.ts
+index eff3deceda..86604a5ba9 100644
+--- a/web/src/lib/swr-keys.ts
++++ b/web/src/lib/swr-keys.ts
+@@ -227,11 +227,11 @@ export const SWR_KEYS = {
+ 
+   userProjects: "/api/user/projects",
+   recentFiles: "/api/user/files/recent",
+-  userPats: "/api/user/pats",
++  userPats: "/api/user/pats-v2",
+   oauthProviderGrants: "/api/oauth-provider/grants",
+   oauthProviderConsent: (requestId: string): string =>
+     `/api/oauth-provider/consent?request=${encodeURIComponent(requestId)}`,
+-  userPatScopes: "/api/user/pats/scopes",
++  userPatScopes: "/api/user/pats-v2/scopes",
+   notifications: "/api/notifications",
+   notificationsSummary: "/api/notifications/summary",
+   notificationsPage: (pageNum: number, pageSize: number) => {
+diff --git a/web/src/views/settings/PATModal.tsx b/web/src/views/settings/PATModal.tsx
+index 491a3d5348..df3edee716 100644
+--- a/web/src/views/settings/PATModal.tsx
++++ b/web/src/views/settings/PATModal.tsx
+@@ -415,7 +415,7 @@ export function usePATCreation({
+ 
+     setIsCreating(true);
+     try {
+-      const response = await fetch("/api/user/pats", {
++      const response = await fetch("/api/user/pats-v2", {
+         method: "POST",
+         headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({
+diff --git a/web/src/views/settings/ThirdPartyAccessSettings.tsx b/web/src/views/settings/ThirdPartyAccessSettings.tsx
+index 7a1ab91302..f147cb384b 100644
+--- a/web/src/views/settings/ThirdPartyAccessSettings.tsx
++++ b/web/src/views/settings/ThirdPartyAccessSettings.tsx
+@@ -123,7 +123,7 @@ function PersonalAccessTokensSection() {
+   const deletePAT = useCallback(
+     async (patId: number) => {
+       try {
+-        const response = await fetch(`/api/user/pats/${patId}`, {
++      const response = await fetch(`/api/user/pats-v2/${patId}`, {
+           method: "DELETE",
+         });
+ 
+diff --git a/web/tests/e2e/admin/permissions/permission_gating.spec.ts b/web/tests/e2e/admin/permissions/permission_gating.spec.ts
+index abaaa0c0d6..ed2709aa1c 100644
+--- a/web/tests/e2e/admin/permissions/permission_gating.spec.ts
++++ b/web/tests/e2e/admin/permissions/permission_gating.spec.ts
+@@ -870,7 +870,7 @@ test.describe("Permission gating: CREATE_USER_API_KEYS", () => {
+       await expect(thirdPartyAccessPage.newTokenButton).toBeEnabled();
+ 
+       // Create a PAT via API so Phase 2 can test "token exists but no permission"
+-      const createResponse = await page.request.post("/api/user/pats", {
++      const createResponse = await page.request.post("/api/user/pats-v2", {
+         data: {
+           name: `E2E PAT ${Date.now()}`,
+           expiration_days: 30,
+@@ -927,7 +927,7 @@ test.describe("Permission gating: CREATE_USER_API_KEYS", () => {
+           await page.context().clearCookies();
+           await apiLogin(page, email, password);
+           await page.request
+-            .delete(`/api/user/pats/${createdPatId}`)
++            .delete(`/api/user/pats-v2/${createdPatId}`)
+             .catch(() => {});
+         }
+       });
+diff --git a/web/tests/e2e/auth/pat_management.spec.ts b/web/tests/e2e/auth/pat_management.spec.ts
+index a2f8be3f2c..a085912bbf 100644
+--- a/web/tests/e2e/auth/pat_management.spec.ts
++++ b/web/tests/e2e/auth/pat_management.spec.ts
+@@ -136,7 +136,7 @@ test("PAT Scoped Token (limited access)", async ({ page }, testInfo) => {
+   });
+   expect(meResponse.ok()).toBeTruthy();
+   const patsResponse = await ctx.request.get(
+-    "http://localhost:3000/api/user/pats",
++    "http://localhost:3000/api/user/pats-v2",
+     { headers: { Authorization: `Bearer ${tokenValue}` } }
+   );
+   expect(patsResponse.status()).toBe(403);

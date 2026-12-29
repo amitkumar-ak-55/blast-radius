@@ -379,6 +379,23 @@ On a capable batching model (`codex`, `gpt-5.6-luna`, `model_reasoning_effort="l
 
 Both arms passed the capable-model local refactors. Tool use increased input tokens and wall time on those tasks, with no measured improvement in correctness. The weak-model discovery result applies to the evaluated workload. Neither trial measures v1.3 post-edit verification.
 
+### Live Agent Pilot (Onyx, 8,883 Files)
+
+A pre-registered 6-run live pilot ([pilot_report.md](benchmarks/results/live_pilot/v130_codex_final_scheduleB_20261229_2350/pilot_report.md), `manifest_sha256: 9ed29aa9...`) evaluated the published **`blastradius-skill==1.3.0`** PyPI wheel against `onyx-dot-app/onyx` (`a1c75742`, 8,883 Python files) using `codex-cli 0.180.0` (`gpt-5.6-luna`, `medium` reasoning effort, `n = 1` per cell across Schedule B: `T1, T2` × `plain, hook, mcp`):
+
+| Task | Arm | Pass@1 | Recall | Hook Inv/Blocks | MCP Calls | Wall (s) | BR Overhead (s) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`T1`** (`http-pat-prefix`) | `plain` | `1` | `5/5` | `0/0` | `0` | `223.3s` | `0.0s` |
+| **`T1`** (`http-pat-prefix`) | `hook` | `1` | `5/5` | `1/0` | `0` | `398.0s` | `100.0s` |
+| **`T1`** (`http-pat-prefix`) | `mcp` | `1` | `5/5` | `0/0` | `0` | `249.9s` | `0.0s` |
+| **`T2`** (`py-fanin-sig`) | `plain` | `1` | `16/16` | `0/0` | `0` | `228.0s` | `0.0s` |
+| **`T2`** (`py-fanin-sig`) | `hook` | `1` | `16/16` | `1/0` | `0` | `249.1s` | `37.8s` |
+| **`T2`** (`py-fanin-sig`) | `mcp` | `1` | `16/16` | `0/0` | `0` | `278.6s` | `0.0s` |
+
+1. **Frontier ceiling on grep-discoverable refactors:** `gpt-5.6-luna` solved `6/6` runs on pass 1 via `rg` alone (`0` anti-cheat violations, `0` collateral churn).
+2. **Zero false positives at 8.8k-file scale:** `blastradius-skill==1.3.0` stayed silent (`hook_blocks: 0`) on real multi-file agent diffs while catching `5/5` seeded `T1` breaks during oracle verification.
+3. **Passive MCP is ignored without workflow enforcement:** Even with `mcp__blastradius__*` verified in Codex's live tool registry, the agent logged `mcp_calls: 0` when unprompted—validating why BlastRadius pairs a deterministic Stop Hook + `SKILL.md` workflow rather than relying on passive MCP registration alone.
+
 ## Large repositories and cache storage
 
 Unresolved same-name calls retain every candidate at `name-match-only` confidence.
