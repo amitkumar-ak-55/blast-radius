@@ -276,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--agent", choices=("claude", "codex", "gemini"), default="claude")
     parser.add_argument("--provider", choices=("default", "openrouter"), default="default")
     parser.add_argument("--model", default=None)
+    parser.add_argument("--reasoning-effort", choices=("low", "medium", "high"), default=None)
     parser.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS)
     parser.add_argument("--timeout-s", type=int, default=DEFAULT_TIMEOUT_S)
     parser.add_argument("--max-hook-retries", type=int, default=DEFAULT_MAX_HOOK_RETRIES)
@@ -317,6 +318,7 @@ def main(argv: list[str] | None = None) -> int:
         schedule=args.schedule, runs=runs, agent=args.agent, model=model,
         max_turns=args.max_turns, timeout_s=args.timeout_s,
         max_hook_retries=args.max_hook_retries, wheel_info=wheel_info,
+        reasoning_effort=args.reasoning_effort,
     )
     write_manifest(out_dir, manifest)
     results: list[dict[str, Any]] = []
@@ -328,18 +330,13 @@ def main(argv: list[str] | None = None) -> int:
             run_id=f"R{idx:02d}_{task_id}_{arm}", task_id=task_id, arm=arm,
             agent=args.agent, model=model, max_turns=args.max_turns,
             timeout_s=args.timeout_s, max_hook_retries=args.max_hook_retries,
-            provider=args.provider,
+            provider=args.provider, reasoning_effort=args.reasoning_effort,
         )
         results.append(rec)
-
-    (out_dir / "pilot_results.json").write_text(
-        json.dumps({"manifest_sha256": manifest["manifest_sha256"], "runs": results}, indent=2)
-        + "\n",
-        encoding="utf-8",
-    )
-    (out_dir / "pilot_report.md").write_text(
-        _render_report(manifest, results), encoding="utf-8"
-    )
+    res_obj = {"manifest_sha256": manifest["manifest_sha256"], "runs": results}
+    res_str = json.dumps(res_obj, indent=2) + "\n"
+    (out_dir / "pilot_results.json").write_text(res_str, encoding="utf-8")
+    (out_dir / "pilot_report.md").write_text(_render_report(manifest, results), encoding="utf-8")
     if args.cleanup_all and not args.keep_base_cache:
         cleanup_all(pilot_root)
     return 0

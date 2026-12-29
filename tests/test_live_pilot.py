@@ -369,23 +369,30 @@ def test_runners_hook_timeout_and_codex_commands(tmp_path: Path) -> None:
     exec_cmd = _build_codex_exec_cmd(
         exe="codex",
         arm="mcp",
-        model="gpt-5.3-codex",
+        model="gpt-5.6-luna",
         prompt="hello",
         pilot_python=Path(sys.executable),
         run_dir=run_dir,
+        reasoning_effort="medium",
     )
     assert "--full-auto" not in exec_cmd
     assert "-s" in exec_cmd and exec_cmd[exec_cmd.index("-s") + 1] == "workspace-write"
     assert 'approval_policy="never"' in exec_cmd
+    assert 'model_reasoning_effort="medium"' in exec_cmd
     assert "--web-search" in exec_cmd
     assert exec_cmd[exec_cmd.index("--web-search") + 1] == "disabled"
 
     tid = _extract_codex_thread_id('{"type":"thread.started","thread_id":"thr_123"}\n')
     assert tid == "thr_123"
     resume_with_tid = _build_codex_resume_cmd(
-        exe="codex", model="gpt-5.3-codex", thread_id=tid, hook_msg="fix",
+        exe="codex",
+        model="gpt-5.6-luna",
+        thread_id=tid,
+        hook_msg="fix",
+        reasoning_effort="medium",
     )
     assert "--full-auto" not in resume_with_tid
+    assert 'model_reasoning_effort="medium"' in resume_with_tid
     assert "--web-search" in resume_with_tid
     assert "thr_123" in resume_with_tid and "--last" not in resume_with_tid
 

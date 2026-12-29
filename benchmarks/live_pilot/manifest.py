@@ -175,6 +175,7 @@ def build_manifest_payload(
     timeout_s: int,
     max_hook_retries: int,
     wheel_info: dict[str, Any],
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     """Construct the pre-registration manifest payload and compute its SHA-256 lock."""
     core_payload = {
@@ -203,6 +204,7 @@ def build_manifest_payload(
         "caps": {
             "agent": agent,
             "model": model,
+            "reasoning_effort": reasoning_effort,
             "max_turns": max_turns,
             "timeout_s": timeout_s,
             "max_hook_retries": max_hook_retries,

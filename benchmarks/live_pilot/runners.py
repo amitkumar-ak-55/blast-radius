@@ -154,14 +154,8 @@ def _extract_codex_thread_id(stdout_text: str) -> str | None:
 
 
 def _build_codex_exec_cmd(
-    *,
-    exe: str,
-    arm: str,
-    model: str,
-    prompt: str,
-    pilot_python: Path,
-    run_dir: Path,
-    provider: str = "default",
+    *, exe: str, arm: str, model: str, prompt: str, pilot_python: Path,
+    run_dir: Path, provider: str = "default", reasoning_effort: str | None = None,
 ) -> list[str]:
     mcp_flags: list[str] = []
     if arm == "mcp":
@@ -174,27 +168,25 @@ def _build_codex_exec_cmd(
             "-c", f'mcp_servers.blastradius.env.BLASTRADIUS_REPO_ROOT="{root_posix}"',
         ]
     prov_flags = codex_openrouter_flags() if provider == "openrouter" else []
+    eff_flags = ["-c", f'model_reasoning_effort="{reasoning_effort}"'] if reasoning_effort else []
     return [
         exe, "exec", "--json", "-s", "workspace-write",
         "-c", 'approval_policy="never"', "--web-search", "disabled", "--trust",
-        "--model", model, *prov_flags, *mcp_flags, prompt,
+        "--model", model, *eff_flags, *prov_flags, *mcp_flags, prompt,
     ]
 
 
 def _build_codex_resume_cmd(
-    *,
-    exe: str,
-    model: str,
-    thread_id: str | None,
-    hook_msg: str,
-    provider: str = "default",
+    *, exe: str, model: str, thread_id: str | None, hook_msg: str,
+    provider: str = "default", reasoning_effort: str | None = None,
 ) -> list[str]:
     target = thread_id if thread_id else "--last"
     prov_flags = codex_openrouter_flags() if provider == "openrouter" else []
+    eff_flags = ["-c", f'model_reasoning_effort="{reasoning_effort}"'] if reasoning_effort else []
     return [
         exe, "exec", "resume", "--json", "--web-search", "disabled",
         "-c", 'approval_policy="never"', "-c", 'sandbox_mode="workspace-write"',
-        "--model", model, *prov_flags, target, hook_msg,
+        "--model", model, *eff_flags, *prov_flags, target, hook_msg,
     ]
 
 
@@ -202,6 +194,7 @@ def _run_codex(
     *, run_dir: Path, run_id: str, arm: str, prompt: str, model: str,
     timeout_s: int, max_hook_retries: int, state_dir: Path,
     pilot_python: Path, provider: str = "default",
+    reasoning_effort: str | None = None,
 ) -> tuple[int, str, str]:
     exe = shutil.which("codex")
     if not exe:
@@ -209,8 +202,8 @@ def _run_codex(
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     cmd = _build_codex_exec_cmd(
-        exe=exe, arm=arm, model=model, prompt=prompt,
-        pilot_python=pilot_python, run_dir=run_dir, provider=provider,
+        exe=exe, arm=arm, model=model, prompt=prompt, pilot_python=pilot_python,
+        run_dir=run_dir, provider=provider, reasoning_effort=reasoning_effort,
     )
     t_start = time.perf_counter()
     res = run_command_with_tree_kill(cmd, cwd=run_dir, env=env, timeout_s=timeout_s)
@@ -226,7 +219,8 @@ def _run_codex(
             if hook_rc == 0 or not hook_msg:
                 break
             rcmd = _build_codex_resume_cmd(
-                exe=exe, model=model, thread_id=thread_id, hook_msg=hook_msg, provider=provider,
+                exe=exe, model=model, thread_id=thread_id, hook_msg=hook_msg,
+                provider=provider, reasoning_effort=reasoning_effort,
             )
             rres = run_command_with_tree_kill(rcmd, cwd=run_dir, env=env, timeout_s=remaining)
             all_stdout.append(rres.stdout)
@@ -251,6 +245,7 @@ def execute_single_run(
     timeout_s: int,
     max_hook_retries: int,
     provider: str = "default",
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     """Execute one isolated sequential agent run, grade it, archive it, and clean up."""
     spec = TASKS[task_id]
@@ -286,8 +281,8 @@ def execute_single_run(
         elif agent == "codex":
             exit_code, stdout_text, stderr_text = _run_codex(
                 run_dir=run_dir, run_id=run_id, arm=arm, prompt=spec.prompt, model=model,
-                timeout_s=timeout_s, max_hook_retries=max_hook_retries,
-                state_dir=state_dir, pilot_python=pilot_python, provider=provider,
+                timeout_s=timeout_s, max_hook_retries=max_hook_retries, state_dir=state_dir,
+                pilot_python=pilot_python, provider=provider, reasoning_effort=reasoning_effort,
             )
         elif agent == "gemini":
             exit_code, stdout_text, stderr_text = run_gemini(
