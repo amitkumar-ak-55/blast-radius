@@ -379,22 +379,40 @@ On a capable batching model (`codex`, `gpt-5.6-luna`, `model_reasoning_effort="l
 
 Both arms passed the capable-model local refactors. Tool use increased input tokens and wall time on those tasks, with no measured improvement in correctness. The weak-model discovery result applies to the evaluated workload. Neither trial measures v1.3 post-edit verification.
 
-### Live Agent Pilot (Onyx, 8,883 Files)
+### Pre-Registered Live Agent Pilot (Onyx, `v1.3.0`)
 
-A pre-registered 6-run live pilot ([pilot_report.md](benchmarks/results/live_pilot/v130_codex_final_scheduleB_20261229_2350/pilot_report.md), `manifest_sha256: 9ed29aa9...`) evaluated the published **`blastradius-skill==1.3.0`** PyPI wheel against `onyx-dot-app/onyx` (`a1c75742`, 8,883 Python files) using `codex-cli 0.180.0` (`gpt-5.6-luna`, `medium` reasoning effort, `n = 1` per cell across Schedule B: `T1, T2` × `plain, hook, mcp`):
+To test BlastRadius inside a real coding-agent loop rather than synthetic micro-repos, we ran a locked 6-run pilot (**Schedule B**: 2 breaking refactors × 3 arms) against the published PyPI **`blastradius-skill==1.3.0`** wheel (`direct_url: null`) on `onyx-dot-app/onyx` (`a1c75742`, 8,883 Python files; settled `.blastradius` cache `48.9 MiB` / `51,314,690` bytes, warm clean `HEAD` check `0.59 s`) using `codex-cli 0.180.0` (`gpt-5.6-luna`, `reasoning_effort=medium`, web search disabled, zero BlastRadius hints in the task prompt):
 
-| Task | Arm | Pass@1 | Recall | Hook Inv/Blocks | MCP Calls | Wall (s) | BR Overhead (s) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`T1`** (`http-pat-prefix`) | `plain` | `1` | `5/5` | `0/0` | `0` | `223.3s` | `0.0s` |
-| **`T1`** (`http-pat-prefix`) | `hook` | `1` | `5/5` | `1/0` | `0` | `398.0s` | `100.0s` |
-| **`T1`** (`http-pat-prefix`) | `mcp` | `1` | `5/5` | `0/0` | `0` | `249.9s` | `0.0s` |
-| **`T2`** (`py-fanin-sig`) | `plain` | `1` | `16/16` | `0/0` | `0` | `228.0s` | `0.0s` |
-| **`T2`** (`py-fanin-sig`) | `hook` | `1` | `16/16` | `1/0` | `0` | `249.1s` | `37.8s` |
-| **`T2`** (`py-fanin-sig`) | `mcp` | `1` | `16/16` | `0/0` | `0` | `278.6s` | `0.0s` |
+* **`T1` (`http-pat-prefix`):** Rename a FastAPI route prefix (`/user/pats` -> `/user/pats-v2`), impacting 5 TypeScript/Next.js frontend consumers (`2` core + `3` extended).
+* **`T2` (`py-fanin-sig`):** Add a required keyword-only parameter (`reason: str`) to `restrict_in_playground`, impacting 16 call sites across `backend/onyx/`, `backend/ee/onyx/`, and tests.
+* **Arms:** `plain` (no BlastRadius), `hook` (deterministic Stop Hook via `blastradius check`), and `mcp` (Core MCP server `blastradius serve --profile core --output-profile compact` registered in Codex's tool list).
 
-1. **Frontier ceiling on grep-discoverable refactors:** `gpt-5.6-luna` solved `6/6` runs on pass 1 via `rg` alone (`0` anti-cheat violations, `0` collateral churn).
-2. **Zero false positives at 8.8k-file scale:** `blastradius-skill==1.3.0` stayed silent (`hook_blocks: 0`) on real multi-file agent diffs while catching `5/5` seeded `T1` breaks during oracle verification.
-3. **Passive MCP is ignored without workflow enforcement:** Even with `mcp__blastradius__*` verified in Codex's live tool registry, the agent logged `mcp_calls: 0` when unprompted—validating why BlastRadius pairs a deterministic Stop Hook + `SKILL.md` workflow rather than relying on passive MCP registration alone.
+#### 6-Run Scorecard
+
+| Run | Task | Arm | Pass@1 | Core / Ext Recall | Anti-Cheat / Churn | Total Tokens | Grep/Read | MCP Calls | Hook Inv / Blocks | Total Wall (s) | BR Overhead (s) |
+| --- | --- | --- | :---: | :---: | :---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| `R01` | `T1` | `plain` | `1` | `2/2` / `5/5` | `0` / `0` | `544,254` | `7` | `0` | `0 / 0` | `223.29` | `0.00` |
+| `R02` | `T1` | `hook` | `1` | `2/2` / `5/5` | `0` / `0` | `1,225,363` | `9` | `0` | `1 / 0` | `397.96` | `100.02` |
+| `R03` | `T1` | `mcp` | `1` | `2/2` / `5/5` | `0` / `0` | `465,548` | `6` | `0` | `0 / 0` | `249.92` | `0.00` |
+| `R04` | `T2` | `plain` | `1` | `16/16` / `16/16` | `0` / `0` | `457,147` | `6` | `0` | `0 / 0` | `227.98` | `0.00` |
+| `R05` | `T2` | `hook` | `1` | `16/16` / `16/16` | `0` / `0` | `541,741` | `9` | `0` | `1 / 0` | `249.07` | `37.76` |
+| `R06` | `T2` | `mcp` | `1` | `16/16` / `16/16` | `0` / `0` | `615,769` | `4` | `0` | `0 / 0` | `278.64` | `0.00` |
+
+Full logs, diffs, and per-run metrics: [`benchmarks/results/live_pilot/v130_codex_final_scheduleB_20261229_2350/pilot_report.md`](benchmarks/results/live_pilot/v130_codex_final_scheduleB_20261229_2350/pilot_report.md).
+
+#### What This Pilot Proved (and What It Didn't)
+
+1. **Zero false positives at 8.8k-file scale:** Across real multi-file Python and TypeScript/Next.js agent diffs, the Stop Hook verified clean completion with `0` false alarms (`hook_blocks: 0`). On the unfixed seeded `T1` diff during pre-flight verification, the same hook caught all `5/5` broken cross-layer call sites in `179` estimated tokens (`LLMGatewaySection.tsx`, `PATModal.test.tsx`, `PATModal.tsx`, and `ThirdPartyAccessSettings.tsx`).
+2. **Agents ignore passive MCP tools (`mcp_calls: 0`):** Even after verifying `mcp__blastradius__*` (`get_blast_radius`, `verify_edit_impact`) live in Codex's tool registry, `gpt-5.6-luna` called BlastRadius `0` times across both MCP runs and fell back to `rg`/shell reads when given a standard unprompted ticket. This is direct empirical evidence for why BlastRadius pairs a deterministic **Stop Hook + `SKILL.md` workflow** rather than relying on passive MCP tool registration alone.
+3. **Frontier ceiling caveat (no Pass@1 recall separation here):** `gpt-5.6-luna` solved all `6/6` runs on pass 1 even in `plain`, with `0` anti-cheat violations and `0` collateral churn. Unique identifiers like `/user/pats` and `restrict_in_playground` are cleanly discoverable with 4–9 `rg` calls. Token and wall-time differences between `plain` and `mcp` reflect run-to-run LLM variance rather than MCP acceleration.
+4. **Windows dirty-check latency (`v1.4` target):** While warm clean `HEAD` checks run in `0.59 s`, the first dirty-tree Stop Hook check on a freshly copied 8,883-file Windows NTFS workspace added `37.76 s` (`T2`) to `100.02 s` (`T1`). Reducing dirty incremental check latency on large NTFS working trees is the primary performance target for `v1.4`.
+
+#### Reproducibility Lock
+
+* **Package:** `blastradius-skill==1.3.0` (`direct_url: null`, `record_sha256: 2533dd828bd48aa17cc75054c201e76c35e249705612b659e34151cb3a39322e`)
+* **Target Repository:** `onyx-dot-app/onyx` @ `a1c75742d4ce848e56b1dd95e174aff2ba31cd1e`
+* **Pilot Harness Commit:** `bc2a40c`
+* **Pre-Registration Manifest SHA-256:** `9ed29aa936afcdd9cb115d2396c5f54faf75fdb296360029ef79986cedd9ee70`
 
 ## Large repositories and cache storage
 
