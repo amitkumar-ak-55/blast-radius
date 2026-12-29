@@ -21,6 +21,7 @@ from .manifest import (
     write_manifest,
 )
 from .oracle import grade_run
+from .openrouter_guard import verify_free_openrouter_model
 from .runners import execute_single_run
 from .stop_hook import evaluate_stop_hook
 from .workspace_pool import (
@@ -50,7 +51,8 @@ def _apply_golden_patch(repo: Path, task_id: str) -> None:
                 p.read_text(encoding="utf-8-sig").replace("/api/user/pats", "/api/user/pats-v2"),
                 encoding="utf-8",
             )
-    elif task_id == "T2":
+        return
+    if task_id == "T2":
         prod = repo / "backend/onyx/server/playground.py"
         prod.write_text(
             prod.read_text(encoding="utf-8-sig").replace(
@@ -63,18 +65,15 @@ def _apply_golden_patch(repo: Path, task_id: str) -> None:
         for rel in sorted({s.file for s in TASKS["T2"].core_sites}):
             p = repo / rel
             src = p.read_text(encoding="utf-8-sig")
-            tree = ast.parse(src, filename=str(p))
             raw = src.encode("utf-8")
             offsets = [0]
             for line in raw.splitlines(keepends=True):
                 offsets.append(offsets[-1] + len(line))
             edits: list[tuple[int, bytes]] = []
-            for node in ast.walk(tree):
+            for node in ast.walk(ast.parse(src, filename=str(p))):
                 if isinstance(node, ast.Call):
-                    fn = (
-                        node.func.id
-                        if isinstance(node.func, ast.Name)
-                        else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+                    fn = node.func.id if isinstance(node.func, ast.Name) else (
+                        node.func.attr if isinstance(node.func, ast.Attribute) else ""
                     )
                     if fn == "restrict_in_playground" and node.end_lineno and node.end_col_offset:
                         end = offsets[node.end_lineno - 1] + node.end_col_offset - 1
@@ -82,7 +81,8 @@ def _apply_golden_patch(repo: Path, task_id: str) -> None:
             for off, rep in sorted(edits, reverse=True):
                 raw = raw[:off] + rep + raw[off:]
             p.write_bytes(raw)
-    elif task_id == "T3":
+        return
+    if task_id == "T3":
         prod = repo / "web/src/components/PageSelector.tsx"
         prod.write_text(
             re.sub(r"\bonPageChange\b", "onSelectPage", prod.read_text(encoding="utf-8-sig")),
@@ -144,7 +144,6 @@ def _run_dry_run_impl(*, pilot_root: Path, venv_dir: Path) -> dict[str, Any]:
         clean_res = grade_run(base_clean, task_id)
         if clean_res["pass_at_1"] != 0:
             raise RuntimeError(f"Dry-run clean {task_id} unexpectedly passed")
-
         g_dir = create_run_workspace(pilot_root, f"dry_golden_{task_id}", "plain")
         try:
             _apply_golden_patch(g_dir, task_id)
@@ -153,7 +152,6 @@ def _run_dry_run_impl(*, pilot_root: Path, venv_dir: Path) -> dict[str, Any]:
             safe_rmtree(g_dir)
         if golden_res["pass_at_1"] != 1:
             raise RuntimeError(f"Dry-run golden {task_id} failed: {golden_res}")
-
         c_dir = create_run_workspace(pilot_root, f"dry_cheat_{task_id}", "plain")
         try:
             _apply_cheat_patch(c_dir, task_id)
@@ -162,12 +160,9 @@ def _run_dry_run_impl(*, pilot_root: Path, venv_dir: Path) -> dict[str, Any]:
             safe_rmtree(c_dir)
         if cheat_res["pass_at_1"] != 0 or not cheat_res["anti_cheat_violations"]:
             raise RuntimeError(f"Dry-run cheat {task_id} was not caught: {cheat_res}")
-
         oracle_rows.append({
-            "task_id": task_id,
-            "clean_pass": clean_res["pass_at_1"],
-            "golden_pass": golden_res["pass_at_1"],
-            "golden_recall": golden_res["core_recall"],
+            "task_id": task_id, "clean_pass": clean_res["pass_at_1"],
+            "golden_pass": golden_res["pass_at_1"], "golden_recall": golden_res["core_recall"],
             "cheat_pass": cheat_res["pass_at_1"],
             "cheat_violations": cheat_res["anti_cheat_violations"],
         })
@@ -278,7 +273,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--schedule", choices=("A", "B", "full"), default="A")
     parser.add_argument("--tasks", default=None, help="Comma-separated task IDs (T1,T2,T3)")
     parser.add_argument("--arms", default=None, help="Comma-separated arms (plain,hook,mcp)")
-    parser.add_argument("--agent", choices=("claude", "codex"), default="claude")
+    parser.add_argument("--agent", choices=("claude", "codex", "gemini"), default="claude")
+    parser.add_argument("--provider", choices=("default", "openrouter"), default="default")
     parser.add_argument("--model", default=None)
     parser.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS)
     parser.add_argument("--timeout-s", type=int, default=DEFAULT_TIMEOUT_S)
@@ -300,9 +296,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0
-    model = args.model or (
-        "claude-sonnet-4-20250514" if args.agent == "claude" else "gpt-5.3-codex"
-    )
+    default_models = {
+        "claude": "claude-sonnet-4-20250514", "codex": "gpt-6-luna", "gemini": "gemini-2.5-pro",
+    }
+    model = args.model or default_models[args.agent]
+    if args.provider == "openrouter":
+        verify_free_openrouter_model(model)
     runs = expand_schedule(
         args.schedule, tasks_override=_parse_csv(args.tasks), arms_override=_parse_csv(args.arms)
     )
@@ -320,15 +319,18 @@ def main(argv: list[str] | None = None) -> int:
         max_hook_retries=args.max_hook_retries, wheel_info=wheel_info,
     )
     write_manifest(out_dir, manifest)
-    results = [
-        execute_single_run(
+    results: list[dict[str, Any]] = []
+    for idx, (task_id, arm) in enumerate(runs, 1):
+        if idx > 1 and args.provider == "openrouter":
+            time.sleep(15)
+        rec = execute_single_run(
             pilot_root=pilot_root, pilot_python=pilot_python, out_dir=out_dir,
             run_id=f"R{idx:02d}_{task_id}_{arm}", task_id=task_id, arm=arm,
             agent=args.agent, model=model, max_turns=args.max_turns,
             timeout_s=args.timeout_s, max_hook_retries=args.max_hook_retries,
+            provider=args.provider,
         )
-        for idx, (task_id, arm) in enumerate(runs, 1)
-    ]
+        results.append(rec)
 
     (out_dir / "pilot_results.json").write_text(
         json.dumps({"manifest_sha256": manifest["manifest_sha256"], "runs": results}, indent=2)

@@ -6,11 +6,21 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
+from benchmarks.live_pilot.gemini_runner import (
+    build_gemini_exec_cmd,
+    build_gemini_resume_cmd,
+    extract_gemini_session_id,
+    wrap_windows_cmd,
+    write_gemini_settings,
+)
 from benchmarks.live_pilot.manifest import (
     TASKS,
     build_manifest_payload,
     expand_schedule,
 )
+from benchmarks.live_pilot.openrouter_guard import verify_free_openrouter_model
 from benchmarks.live_pilot.oracle import grade_run
 from benchmarks.live_pilot.proc_utils import run_command_with_tree_kill
 from benchmarks.live_pilot.runners import (
@@ -334,7 +344,8 @@ def test_transcript_parser_claude_and_codex(tmp_path: Path) -> None:
     ])
     x_metrics = parse_transcript(codex_log, total_wall_s=5.0)
     assert x_metrics["turns"] == 1
-    assert x_metrics["total_tokens"] == 290
+    assert x_metrics["total_tokens"] == 240
+    assert x_metrics["cache_read_tokens"] == 50
     assert x_metrics["mcp_calls"] == 1
     assert x_metrics["mcp_called_before_first_edit"] is True
 
@@ -360,6 +371,9 @@ def test_runners_hook_timeout_and_codex_commands(tmp_path: Path) -> None:
         pilot_python=Path(sys.executable),
         run_dir=run_dir,
     )
+    assert "--full-auto" not in exec_cmd
+    assert "-s" in exec_cmd and exec_cmd[exec_cmd.index("-s") + 1] == "workspace-write"
+    assert 'approval_policy="never"' in exec_cmd
     assert "--web-search" in exec_cmd
     assert exec_cmd[exec_cmd.index("--web-search") + 1] == "disabled"
 
@@ -459,3 +473,113 @@ def test_transcript_parser_codex_shell_edit_order() -> None:
         }),
     ])
     assert parse_transcript(mcp_first)["mcp_called_before_first_edit"] is True
+
+
+def test_gemini_runner_commands_and_isolation(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run_gem"
+    (run_dir / ".git" / "info").mkdir(parents=True)
+    py = Path(r"C:\Temp\br_pilot\venv_v130\Scripts\python.exe")
+
+    write_gemini_settings(run_dir, arm="plain", pilot_python=py)
+    plain_cfg = json.loads((run_dir / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+    assert "mcpServers" not in plain_cfg
+    assert "google_web_search" in plain_cfg["excludeTools"]
+    assert ".gemini/" in (run_dir / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+
+    write_gemini_settings(run_dir, arm="mcp", pilot_python=py)
+    mcp_cfg = json.loads((run_dir / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+    assert mcp_cfg["mcpServers"]["blastradius"]["command"] == str(py)
+    assert "--profile" in mcp_cfg["mcpServers"]["blastradius"]["args"]
+
+    cmd_plain = build_gemini_exec_cmd(
+        exe="gemini.cmd", arm="plain", model="gemini-2.5-pro", prompt="do task",
+    )
+    assert "__none__" in cmd_plain
+    cmd_mcp = build_gemini_exec_cmd(
+        exe="gemini.cmd", arm="mcp", model="gemini-2.5-pro", prompt="do task",
+    )
+    assert "blastradius" in cmd_mcp
+    wrapped = wrap_windows_cmd(r"C:\npm\gemini.cmd", ["-m", "gemini-2.5-pro"])
+    if sys.platform == "win32":
+        assert wrapped[:3] == ["cmd.exe", "/c", r"C:\npm\gemini.cmd"]
+
+    sid = extract_gemini_session_id('{"type":"init","session_id":"gem_abc"}\n')
+    assert sid == "gem_abc"
+    rcmd = build_gemini_resume_cmd(
+        exe="gemini.cmd", arm="hook", model="gemini-2.5-pro", session_id=sid, hook_msg="fix\nsite",
+    )
+    assert "--resume" in rcmd and "gem_abc" in rcmd and "fix site" in rcmd
+
+
+def test_transcript_parser_gemini_stream_json() -> None:
+    log_mcp_first = "\n".join([
+        json.dumps({"type": "init", "session_id": "s1"}),
+        json.dumps({"type": "message", "role": "assistant", "content": "checking"}),
+        json.dumps({"type": "tool_use", "tool_name": "get_blast_radius", "parameters": {}}),
+        json.dumps({"type": "tool_use", "tool_name": "grep_search", "parameters": {}}),
+        json.dumps({"type": "tool_use", "tool_name": "replace", "parameters": {}}),
+        json.dumps({
+            "type": "result",
+            "stats": {"input_tokens": 500, "output_tokens": 120, "cached": 200},
+        }),
+    ])
+    m1 = parse_transcript(log_mcp_first, total_wall_s=10.0)
+    assert m1["session_id"] == "s1"
+    assert m1["turns"] == 1
+    assert m1["total_tokens"] == 820
+    assert m1["mcp_calls"] == 1
+    assert m1["grep_read_calls"] == 1
+    assert m1["mcp_called_before_first_edit"] is True
+
+    log_shell_edit_first = "\n".join([
+        json.dumps({
+            "type": "tool_use",
+            "tool_name": "run_shell_command",
+            "parameters": {"command": "Set-Content a.py 'x=1'"},
+        }),
+        json.dumps({"type": "tool_use", "tool_name": "get_blast_radius", "parameters": {}}),
+    ])
+    assert parse_transcript(log_shell_edit_first)["mcp_called_before_first_edit"] is False
+
+
+def test_openrouter_guard_strict_free_only() -> None:
+    payload = {
+        "data": [
+            {
+                "id": "z-ai/glm-5.3:free",
+                "context_length": 1048576,
+                "pricing": {"prompt": "0", "completion": "0"},
+                "supported_parameters": ["tools", "reasoning"],
+            },
+            {
+                "id": "z-ai/glm-5.3",
+                "context_length": 1048576,
+                "pricing": {"prompt": "0.000001", "completion": "0.000002"},
+                "supported_parameters": ["tools"],
+            },
+            {
+                "id": "bad/no-tools:free",
+                "context_length": 128000,
+                "pricing": {"prompt": "0", "completion": "0"},
+                "supported_parameters": ["temperature"],
+            },
+            {
+                "id": "bad/nonzero:free",
+                "context_length": 128000,
+                "pricing": {"prompt": "0.0001", "completion": "0"},
+                "supported_parameters": ["tools"],
+            },
+        ]
+    }
+    ok = verify_free_openrouter_model("z-ai/glm-5.3:free", models_payload=payload)
+    assert ok["prompt_price"] == 0.0 and ok["completion_price"] == 0.0
+
+    for bad in (
+        "z-ai/glm-5.3",
+        "openai/gpt-5.6-luna",
+        "openrouter/free",
+        "bad/no-tools:free",
+        "bad/nonzero:free",
+    ):
+        with pytest.raises(ValueError):
+            verify_free_openrouter_model(bad, models_payload=payload)

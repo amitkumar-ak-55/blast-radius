@@ -10,7 +10,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .gemini_runner import run_gemini
 from .manifest import TASKS
+from .openrouter_guard import codex_openrouter_flags
 from .oracle import grade_run
 from .proc_utils import run_command_with_tree_kill
 from .stop_hook import evaluate_stop_hook
@@ -159,6 +161,7 @@ def _build_codex_exec_cmd(
     prompt: str,
     pilot_python: Path,
     run_dir: Path,
+    provider: str = "default",
 ) -> list[str]:
     mcp_flags: list[str] = []
     if arm == "mcp":
@@ -170,9 +173,11 @@ def _build_codex_exec_cmd(
             '"--profile","core","--output-profile","compact"]',
             "-c", f'mcp_servers.blastradius.env.BLASTRADIUS_REPO_ROOT="{root_posix}"',
         ]
+    prov_flags = codex_openrouter_flags() if provider == "openrouter" else []
     return [
-        exe, "exec", "--json", "--full-auto", "--web-search", "disabled",
-        "--model", model, *mcp_flags, prompt,
+        exe, "exec", "--json", "-s", "workspace-write",
+        "-c", 'approval_policy="never"', "--web-search", "disabled", "--trust",
+        "--model", model, *prov_flags, *mcp_flags, prompt,
     ]
 
 
@@ -182,26 +187,21 @@ def _build_codex_resume_cmd(
     model: str,
     thread_id: str | None,
     hook_msg: str,
+    provider: str = "default",
 ) -> list[str]:
     target = thread_id if thread_id else "--last"
+    prov_flags = codex_openrouter_flags() if provider == "openrouter" else []
     return [
         exe, "exec", "resume", "--json", "--web-search", "disabled",
         "-c", 'approval_policy="never"', "-c", 'sandbox_mode="workspace-write"',
-        "--model", model, target, hook_msg,
+        "--model", model, *prov_flags, target, hook_msg,
     ]
 
 
 def _run_codex(
-    *,
-    run_dir: Path,
-    run_id: str,
-    arm: str,
-    prompt: str,
-    model: str,
-    timeout_s: int,
-    max_hook_retries: int,
-    state_dir: Path,
-    pilot_python: Path,
+    *, run_dir: Path, run_id: str, arm: str, prompt: str, model: str,
+    timeout_s: int, max_hook_retries: int, state_dir: Path,
+    pilot_python: Path, provider: str = "default",
 ) -> tuple[int, str, str]:
     exe = shutil.which("codex")
     if not exe:
@@ -210,15 +210,12 @@ def _run_codex(
     env["PYTHONUTF8"] = "1"
     cmd = _build_codex_exec_cmd(
         exe=exe, arm=arm, model=model, prompt=prompt,
-        pilot_python=pilot_python, run_dir=run_dir,
+        pilot_python=pilot_python, run_dir=run_dir, provider=provider,
     )
     t_start = time.perf_counter()
     res = run_command_with_tree_kill(cmd, cwd=run_dir, env=env, timeout_s=timeout_s)
-    all_stdout = [res.stdout]
-    all_stderr = [res.stderr]
-    last_rc = res.returncode
+    all_stdout, all_stderr, last_rc = [res.stdout], [res.stderr], res.returncode
     thread_id = _extract_codex_thread_id(res.stdout)
-
     if arm == "hook" and not res.timed_out:
         for _ in range(max_hook_retries):
             remaining = max(30, int(timeout_s - (time.perf_counter() - t_start)))
@@ -228,18 +225,15 @@ def _run_codex(
             )
             if hook_rc == 0 or not hook_msg:
                 break
-            resume_cmd = _build_codex_resume_cmd(
-                exe=exe, model=model, thread_id=thread_id, hook_msg=hook_msg,
+            rcmd = _build_codex_resume_cmd(
+                exe=exe, model=model, thread_id=thread_id, hook_msg=hook_msg, provider=provider,
             )
-            rres = run_command_with_tree_kill(
-                resume_cmd, cwd=run_dir, env=env, timeout_s=remaining,
-            )
+            rres = run_command_with_tree_kill(rcmd, cwd=run_dir, env=env, timeout_s=remaining)
             all_stdout.append(rres.stdout)
             all_stderr.append(rres.stderr)
             last_rc = rres.returncode
             if rres.timed_out:
                 break
-
     return last_rc, "\n".join(all_stdout), "\n".join(all_stderr)
 
 
@@ -256,6 +250,7 @@ def execute_single_run(
     max_turns: int,
     timeout_s: int,
     max_hook_retries: int,
+    provider: str = "default",
 ) -> dict[str, Any]:
     """Execute one isolated sequential agent run, grade it, archive it, and clean up."""
     spec = TASKS[task_id]
@@ -264,6 +259,7 @@ def execute_single_run(
     run_dir = create_run_workspace(pilot_root, run_id, arm)
     mcp_cfg: Path | None = None
     hook_state = state_dir / f"{run_id}_hook.json"
+    hook_state.unlink(missing_ok=True)
     t0 = time.perf_counter()
     exit_code = -1
     stdout_text = ""
@@ -282,26 +278,22 @@ def execute_single_run(
         elif arm == "mcp" and agent == "claude":
             mcp_cfg = _write_mcp_config(state_dir, run_id, pilot_python, run_dir)
 
-        if agent == "claude":
+        elif agent == "claude":
             exit_code, stdout_text, stderr_text = _run_claude(
-                run_dir=run_dir,
-                prompt=spec.prompt,
-                model=model,
-                max_turns=max_turns,
-                timeout_s=timeout_s,
-                mcp_config=mcp_cfg,
+                run_dir=run_dir, prompt=spec.prompt, model=model,
+                max_turns=max_turns, timeout_s=timeout_s, mcp_config=mcp_cfg,
             )
         elif agent == "codex":
             exit_code, stdout_text, stderr_text = _run_codex(
-                run_dir=run_dir,
-                run_id=run_id,
-                arm=arm,
-                prompt=spec.prompt,
-                model=model,
-                timeout_s=timeout_s,
-                max_hook_retries=max_hook_retries,
-                state_dir=state_dir,
-                pilot_python=pilot_python,
+                run_dir=run_dir, run_id=run_id, arm=arm, prompt=spec.prompt, model=model,
+                timeout_s=timeout_s, max_hook_retries=max_hook_retries,
+                state_dir=state_dir, pilot_python=pilot_python, provider=provider,
+            )
+        elif agent == "gemini":
+            exit_code, stdout_text, stderr_text = run_gemini(
+                run_dir=run_dir, run_id=run_id, arm=arm, prompt=spec.prompt, model=model,
+                timeout_s=timeout_s, max_hook_retries=max_hook_retries,
+                state_dir=state_dir, pilot_python=pilot_python,
             )
         else:
             raise ValueError(f"Unsupported agent {agent!r}")

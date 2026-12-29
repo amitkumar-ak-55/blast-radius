@@ -16,12 +16,15 @@ _GREP_READ_NAMES = {
     "find_by_name",
     "grep_search",
     "view_file",
+    "list_directory",
+    "search_file_content",
 }
 _EDIT_NAMES = {
     "edit",
     "write",
     "edit_file",
     "write_file",
+    "replace",
     "replace_file_content",
     "multi_replace_file_content",
     "notebookedit",
@@ -82,6 +85,8 @@ def parse_transcript(
     first_mcp_idx: int | None = None
     tool_seq = 0
     result_usage_seen = False
+    codex_seen = False
+    session_id: str | None = None
 
     for raw_line in transcript_text.splitlines():
         line = raw_line.strip()
@@ -95,8 +100,31 @@ def parse_transcript(
             continue
 
         ev_type = str(event.get("type", ""))
+        if isinstance(event.get("session_id"), str) and not session_id:
+            session_id = str(event["session_id"])
+        # Gemini CLI stream-json
+        if ev_type == "message" and event.get("role") == "assistant":
+            turns += 1
+        elif ev_type == "tool_use":
+            tname = str(event.get("tool_name", ""))
+            if _is_mcp_tool(tname):
+                mcp_calls += 1
+                if first_mcp_idx is None:
+                    first_mcp_idx = tool_seq
+            elif _is_grep_read(tname):
+                grep_read_calls += 1
+            elif _is_edit(tname) and first_edit_idx is None:
+                first_edit_idx = tool_seq
+            elif tname == "run_shell_command":
+                params = event.get("parameters", {})
+                cmd = str(params.get("command", "")) if isinstance(params, dict) else ""
+                if any(k in cmd.lower() for k in ("rg ", "grep ", "findstr", "select-string")):
+                    grep_read_calls += 1
+                if _is_shell_edit(cmd) and first_edit_idx is None:
+                    first_edit_idx = tool_seq
+            tool_seq += 1
         # Claude Code stream-json
-        if ev_type == "assistant":
+        elif ev_type == "assistant":
             turns += 1
             msg = event.get("message", {})
             if isinstance(msg, dict):
@@ -122,6 +150,7 @@ def parse_transcript(
             if "num_turns" in event:
                 turns = int(event["num_turns"] or turns)
             usage = event.get("usage", {})
+            stats = event.get("stats", {})
             if isinstance(usage, dict) and usage:
                 result_usage_seen = True
                 input_tokens = int(usage.get("input_tokens", input_tokens) or 0)
@@ -132,9 +161,15 @@ def parse_transcript(
                 cache_write_tokens = int(
                     usage.get("cache_creation_input_tokens", cache_write_tokens) or 0
                 )
+            elif isinstance(stats, dict) and stats:
+                result_usage_seen = True
+                input_tokens = int(stats.get("input_tokens", input_tokens) or 0)
+                output_tokens = int(stats.get("output_tokens", output_tokens) or 0)
+                cache_read_tokens = int(stats.get("cached", cache_read_tokens) or 0)
         # Codex exec --json
         elif ev_type == "turn.completed":
             turns += 1
+            codex_seen = True
             usage = event.get("usage", {})
             if isinstance(usage, dict):
                 input_tokens += int(usage.get("input_tokens", 0) or 0)
@@ -182,7 +217,11 @@ def parse_transcript(
     mcp_before_edit = (
         first_mcp_idx is not None and (first_edit_idx is None or first_mcp_idx < first_edit_idx)
     )
-    total_tokens = input_tokens + output_tokens + cache_read_tokens + cache_write_tokens
+    if codex_seen:
+        # Codex usage.input_tokens already includes cached_input_tokens.
+        total_tokens = input_tokens + output_tokens
+    else:
+        total_tokens = input_tokens + output_tokens + cache_read_tokens + cache_write_tokens
     llm_and_agent_s = round(max(0.0, total_wall_s - hook_overhead_s), 4)
     return {
         "input_tokens": input_tokens,
@@ -199,4 +238,5 @@ def parse_transcript(
         "total_wall_s": round(total_wall_s, 4),
         "blastradius_overhead_s": hook_overhead_s,
         "llm_and_agent_s": llm_and_agent_s,
+        "session_id": session_id,
     }
