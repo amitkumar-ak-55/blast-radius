@@ -2,6 +2,20 @@
 
 For supported static boundaries (cross-layer HTTP routes, imports, and conservative Python/TSX contracts), BlastRadius identifies specific missed consumers with evidence and explicitly surfaces when analysis is incomplete.
 
+## Version 1.5.0 (Pre-Edit GPS)
+
+BlastRadius `v1.5.0` adds daemon-free pre-edit GPS for multi-file and shared-symbol edits:
+
+- **One-shot `view="plan"` + Symbol/Route Resolution:** Call `get_blast_radius(symbol="...", view="plan")` (code symbols like `PersonaSnapshot.from_model` or HTTP routes like `GET /manage/admin/discord-bot/config`) without knowing `filepath` or `modified_lines` upfront. Returns `plan.edit_order` (`backend -> barrel_shared -> frontend -> tests`) with adaptive snippets and a scoped `plan.scan_summary`.
+- **Symbol-Scoped `PreToolUse` + `Stop` Hooks:** `blastradius init --agent claude --prepare` registers both a fail-open, stdlib-only `PreToolUse` (`Edit|Write|MultiEdit`, ignoring `Read`/`Grep`/`Glob`) backed by a `target_index` SQLite lookup (`1.69 ms` warm OS read on Onyx) and the `Stop` contract-check hook.
+- **Mixed-Diff Speed & Safe Pre-Warm:** On `onyx-dot-app/onyx` (`8,883` files, commit `a1c75742`, Windows 11):
+  - 8-file mixed-diff (`R04_T5_hook`) `blastradius check`: **`82.79 s` -> `5.32-5.61 s`** (`0` false positives)
+  - Clean `HEAD` `blastradius check`: **`0.48 s`**, settled `cache.sqlite`: **`60.31 MiB`**
+- **Live Codex A/B Pilot on `onyx-dot-app/onyx` (`gpt-5.6-luna`, `8,883` files, 10 runs across Slice A `medium` and Slice B `low`):**
+  - `gps` achieved **`MCP Before Edit = True` on 5/5 `gps` runs** (`Pass@1 = 1` on `5/5`, `0` collateral, `0` false hook blocks).
+  - Slice A (`medium`, `T2/T4/T5`): `T5` cut `Grep/Read` `8 -> 4` and total tokens `500,849 -> 432,763` (`-13.6%`); `T4` `plain` timed out at `756.84 s` (`0/3`) while `gps` passed `3/3` in `132.19 s` (`331,690` tokens); `T2` both passed `16/16` (`plain`: `314,570` tokens / `204.98 s`, `gps`: `442,286` tokens / `207.95 s`).
+  - Slice B (`low`, `T4/T5`): `T5` cut `Grep/Read` `5 -> 4` and total tokens `450,988 -> 363,678` (`-19.4%`); `T4` cut `Grep/Read` `6 -> 4` (`220,321` vs `244,355` tokens), both `Pass@1 = 1`.
+
 ## Version 1.3.0
 
 Run `blastradius check --repo .` at handoff to compare supported contracts with the Git baseline. The report distinguishes a confirmed break, successful checks, incomplete analysis, and a change with no applicable checks. Use `--json` for coverage counts and individual check statuses.
