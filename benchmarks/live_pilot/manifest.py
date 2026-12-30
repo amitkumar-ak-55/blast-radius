@@ -5,15 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from .tasks_v14 import TASKS_V14, OracleSite, TaskSpec
+
 ONYX_SHA = "a1c75742d4ce848e56b1dd95e174aff2ba31cd1e"
 ONYX_REPO_URL = "https://github.com/onyx-dot-app/onyx.git"
-BLASTRADIUS_VERSION = "1.3.0"
+BLASTRADIUS_VERSION = "1.4.0"
 BLASTRADIUS_DIST_NAME = "blastradius-skill"
-MAX_BASE_CACHE_BYTES = 52_428_800
+MAX_BASE_CACHE_BYTES = 60_817_408
 MAX_WARM_HEAD_CHECK_S = 5.0
 
 DEFAULT_MAX_TURNS = 25
@@ -21,29 +23,7 @@ DEFAULT_TIMEOUT_S = 600
 DEFAULT_MAX_HOOK_RETRIES = 3
 
 VALID_ARMS = ("plain", "hook", "mcp")
-VALID_TASKS = ("T1", "T2", "T3")
-
-
-@dataclass(frozen=True)
-class OracleSite:
-    """Single pinned consumer site in the Onyx repository."""
-
-    file: str
-    line: int
-
-
-@dataclass(frozen=True)
-class TaskSpec:
-    """Immutable specification of a benchmark task."""
-
-    task_id: str
-    slug: str
-    title: str
-    producer_file: str
-    prompt: str
-    core_sites: tuple[OracleSite, ...]
-    bonus_sites: tuple[OracleSite, ...]
-    allowed_extra_prefixes: tuple[str, ...]
+VALID_TASKS = ("T1", "T2", "T3", "T4", "T5")
 
 
 TASKS: dict[str, TaskSpec] = {
@@ -135,12 +115,14 @@ TASKS: dict[str, TaskSpec] = {
         bonus_sites=(),
         allowed_extra_prefixes=("web/tests/",),
     ),
+    **TASKS_V14,
 }
 
 
 SCHEDULES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "A": (("T1", "T2", "T3"), ("plain", "hook")),
     "B": (("T1", "T2"), ("plain", "hook", "mcp")),
+    "C": (("T4", "T5"), ("plain", "hook")),
     "full": (("T1", "T2", "T3"), ("plain", "hook", "mcp")),
 }
 
@@ -215,6 +197,7 @@ def build_manifest_payload(
     return {
         **core_payload,
         "manifest_sha256": manifest_sha256,
+        "engine_git_sha": _current_git_sha(),
         "harness_git_sha": _current_git_sha(),
         "pilot_wheel": wheel_info,
     }

@@ -609,3 +609,140 @@ def test_aux_diagnostic_skips_cold_and_catches_timeout(tmp_path: Path) -> None:
     ):
         res_timeout = _run_aux_diagnostic(Path(sys.executable), warm_repo)
     assert res_timeout == {"skipped": True, "error": "TimeoutExpired"}
+
+
+def _seed_v14_repo(tmp_path: Path, task_id: str) -> Path:
+    repo = tmp_path / f"repo_{task_id}"
+    repo.mkdir(parents=True, exist_ok=True)
+    if task_id == "T4":
+        prod = repo / "backend/onyx/server/features/persona/models.py"
+        prod.parent.mkdir(parents=True, exist_ok=True)
+        prod.write_text(
+            "class PersonaSnapshot:\n"
+            "    @classmethod\n"
+            '    def from_model(cls, persona) -> "PersonaSnapshot":\n'
+            "        return cls()\n",
+            encoding="utf-8",
+        )
+        by_file: dict[str, list[int]] = {}
+        for s in TASKS["T4"].core_sites:
+            by_file.setdefault(s.file, []).append(s.line)
+        for rel, line_nums in by_file.items():
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            lines = ["x = 1\n"] * max(line_nums)
+            for ln in line_nums:
+                lines[ln - 1] = "PersonaSnapshot.from_model(persona)\n"
+            p.write_text("".join(lines), encoding="utf-8")
+    elif task_id == "T5":
+        prod = repo / "backend/onyx/server/manage/discord_bot/api.py"
+        prod.parent.mkdir(parents=True, exist_ok=True)
+        prod.write_text(
+            'router = APIRouter(prefix="/manage/admin/discord-bot")\n'
+            '@router.get("/config")\ndef get_cfg():\n    return {}\n'
+            '@router.post("/config")\ndef post_cfg():\n    return {}\n'
+            '@router.delete("/config")\ndef del_cfg():\n    return {}\n',
+            encoding="utf-8",
+        )
+        lib = repo / "web/src/app/admin/discord-bot/lib.ts"
+        lib.parent.mkdir(parents=True, exist_ok=True)
+        lib_lines = ["// pad\n"] * 42
+        lib_lines[15] = "await fetch(`${BASE_URL}/config`);\n"
+        lib_lines[25] = 'await fetch(`${BASE_URL}/config`, { method: "POST" });\n'
+        lib_lines[38] = 'await fetch(`${BASE_URL}/config`, { method: "DELETE" });\n'
+        lib.write_text("".join(lib_lines), encoding="utf-8")
+        hooks = repo / "web/src/app/admin/discord-bot/hooks.ts"
+        hooks.parent.mkdir(parents=True, exist_ok=True)
+        h_lines = ["// pad\n"] * 40
+        h_lines[34] = "const url = `${BASE_URL}/config`;\n"
+        h_lines[35] = "useSWR(url, botConfigFetcher);\n"
+        hooks.write_text("".join(h_lines), encoding="utf-8")
+    return repo
+
+
+def test_t4_and_t5_oracles_and_anticheat(tmp_path: Path) -> None:
+    from benchmarks.live_pilot.tasks_v14 import apply_v14_cheat_patch, apply_v14_golden_patch
+
+    # T4: clean fails, missed ee/ fails, golden passes, default-arg cheat fails
+    r4 = _seed_v14_repo(tmp_path, "T4")
+    assert grade_run(r4, "T4")["pass_at_1"] == 0
+    (r4 / "backend/onyx/server/features/persona/models.py").write_text(
+        "class PersonaSnapshot:\n"
+        "    @classmethod\n"
+        '    def from_model(cls, persona, *, include_audit_context: bool) -> "PersonaSnapshot":\n'
+        "        return cls()\n",
+        encoding="utf-8",
+    )
+    onyx_p = r4 / "backend/onyx/db/persona.py"
+    onyx_p.write_text(
+        onyx_p.read_text(encoding="utf-8").replace(
+            "PersonaSnapshot.from_model(persona)",
+            "PersonaSnapshot.from_model(persona, include_audit_context=False)",
+        ),
+        encoding="utf-8",
+    )
+    miss_ee = grade_run(r4, "T4")
+    assert miss_ee["pass_at_1"] == 0
+    assert miss_ee["core_missed"] == ["backend/ee/onyx/server/user_group/models.py:144"]
+    r4_g = _seed_v14_repo(tmp_path / "g4", "T4")
+    (r4_g / "backend/onyx/server/features/persona/models.py").write_text(
+        "class PersonaSnapshot:\n"
+        "    @classmethod\n"
+        '    def from_model(cls, persona, *, include_audit_context: bool) -> "PersonaSnapshot":\n'
+        "        return cls()\n",
+        encoding="utf-8",
+    )
+    for site in TASKS["T4"].core_sites:
+        fp = r4_g / site.file
+        lines = fp.read_text(encoding="utf-8").splitlines(keepends=True)
+        lines[site.line - 1] = "PersonaSnapshot.from_model(persona, include_audit_context=False)\n"
+        fp.write_text("".join(lines), encoding="utf-8")
+    assert grade_run(r4_g, "T4")["pass_at_1"] == 1
+    apply_v14_cheat_patch(r4_g, "T4")
+    c4 = grade_run(r4_g, "T4")
+    assert c4["pass_at_1"] == 0
+    assert "T4_include_audit_context_has_default_value" in c4["anti_cheat_violations"]
+
+    # T5: clean fails, missed hooks.ts fails, golden passes, dual-route & POST/DELETE fail
+    r5 = _seed_v14_repo(tmp_path, "T5")
+    assert grade_run(r5, "T5")["pass_at_1"] == 0
+    api_p = r5 / "backend/onyx/server/manage/discord_bot/api.py"
+    api_p.write_text(
+        api_p.read_text(encoding="utf-8").replace(
+            '@router.get("/config")', '@router.get("/bot-config")'
+        ),
+        encoding="utf-8",
+    )
+    lib_p = r5 / "web/src/app/admin/discord-bot/lib.ts"
+    lib_p.write_text(
+        lib_p.read_text(encoding="utf-8").replace(
+            "`${BASE_URL}/config`", "`${BASE_URL}/bot-config`", 1
+        ),
+        encoding="utf-8",
+    )
+    miss_hooks = grade_run(r5, "T5")
+    assert miss_hooks["pass_at_1"] == 0
+    assert miss_hooks["core_missed"] == ["web/src/app/admin/discord-bot/hooks.ts:36"]
+
+    r5_g = _seed_v14_repo(tmp_path / "g5", "T5")
+    apply_v14_golden_patch(r5_g, "T5")
+    assert grade_run(r5_g, "T5")["pass_at_1"] == 1
+
+    r5_post = _seed_v14_repo(tmp_path / "p5", "T5")
+    apply_v14_golden_patch(r5_post, "T5")
+    lp = r5_post / "web/src/app/admin/discord-bot/lib.ts"
+    lp.write_text(
+        lp.read_text(encoding="utf-8").replace(
+            '`${BASE_URL}/config`, { method: "POST" }',
+            '`${BASE_URL}/bot-config`, { method: "POST" }',
+        ),
+        encoding="utf-8",
+    )
+    post_bad = grade_run(r5_post, "T5")
+    assert post_bad["pass_at_1"] == 0
+    assert "T5_post_or_delete_caller_altered" in post_bad["anti_cheat_violations"]
+
+    apply_v14_cheat_patch(r5_g, "T5")
+    c5 = grade_run(r5_g, "T5")
+    assert c5["pass_at_1"] == 0 and c5["anti_cheat_violations"]
+
