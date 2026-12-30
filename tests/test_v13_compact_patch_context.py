@@ -570,7 +570,7 @@ def test_stdio_per_call_compact_views(tmp_path: Path) -> None:
     assert patch_view["windows_by_file"]
     assert "groups" not in patch_view
     assert invalid == {
-        "error": "view must be summary, evidence, or patch",
+        "error": "view must be summary, evidence, patch, or plan",
         "truncated": False,
         "risk_status": "unavailable",
         "risk_level": None,

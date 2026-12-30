@@ -11,7 +11,7 @@ from typing import Any
 
 _GET_SCHEMA = {
     "type": "object",
-    "required": ["filepath", "modified_lines"],
+    "required": [],
     "properties": {
         "filepath": {"type": "string"},
         "modified_lines": {
@@ -21,6 +21,7 @@ _GET_SCHEMA = {
                 {"type": "string"},
             ]
         },
+        "symbol": {"type": "string"},
         "repo_path": {"type": "string"},
         "cap": {"type": "integer", "minimum": 1},
         "change_type": {"type": "string"},
@@ -28,7 +29,7 @@ _GET_SCHEMA = {
         "max_tokens": {"type": "integer", "minimum": 1},
         "patch_budget": {"type": "integer", "minimum": 1},
         "calibrated": {"type": "boolean"},
-        "view": {"type": "string", "enum": ["summary", "evidence", "patch"]},
+        "view": {"type": "string", "enum": ["summary", "evidence", "patch", "plan"]},
     },
     "additionalProperties": False,
 }
@@ -74,7 +75,9 @@ def _tools() -> list[dict[str, Any]]:
     return [
         {
             "name": "get_blast_radius",
-            "description": "Impact and safety. Compact view: summary, evidence, patch.",
+            "description": (
+                "Pre-edit blast radius (symbol or filepath+lines; view=plan)."
+            ),
             "inputSchema": _GET_SCHEMA,
         },
         {

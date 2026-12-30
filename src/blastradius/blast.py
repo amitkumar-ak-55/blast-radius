@@ -1206,3 +1206,164 @@ def get_symbol_context_result(
         "truncated": bool(callers_res["truncated"] or typedef_res["truncated"]),
     }
     return canonicalize_dict(result)
+
+
+_HTTP_ROUTE_PREFIX_RE = re.compile(
+    r"^(?:(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+)?(/.*)$",
+    re.IGNORECASE,
+)
+
+
+def _norm_route_for_lookup(path: str) -> str:
+    clean = path.split("?", 1)[0].strip()
+    clean = re.sub(r"\{[^}]+\}", "{param}", clean)
+    clean = re.sub(r":([A-Za-z_][A-Za-z0-9_]*)", "{param}", clean)
+    return clean.rstrip("/") or "/"
+
+
+def resolve_blast_target(
+    graph: BlastGraph,
+    repo_root: Path,
+    *,
+    filepath: str | None = None,
+    modified_lines: int | list[int] | str | None = None,
+    symbol: str | None = None,
+) -> dict[str, Any]:
+    """Resolve ``(filepath, modified_lines, symbol)`` into exact file + lines or disambiguation."""
+    rel_filepath: str | None = None
+    if filepath is not None and filepath.strip():
+        rel_filepath = normalize_rel_filepath(filepath, repo_root)
+
+    sym_clean = symbol.strip() if isinstance(symbol, str) and symbol.strip() else None
+
+    if isinstance(modified_lines, str) and not modified_lines.strip():
+        modified_lines = None
+    if rel_filepath is not None and modified_lines is not None:
+        return {
+            "ok": True,
+            "filepath": rel_filepath,
+            "lines": parse_modified_lines(modified_lines),
+            "resolved_symbol": sym_clean,
+        }
+    if rel_filepath is not None and sym_clean is None:
+        return {
+            "ok": False,
+            "ambiguous": False,
+            "error": "modified_lines or symbol is required when filepath is provided",
+            "symbol": None,
+        }
+    if rel_filepath is None and modified_lines is not None and sym_clean is None:
+        return {
+            "ok": False,
+            "ambiguous": False,
+            "error": "filepath is required when modified_lines is provided without symbol",
+            "symbol": None,
+        }
+    if sym_clean is None:
+        return {
+            "ok": False,
+            "ambiguous": False,
+            "error": "filepath and modified_lines (or symbol) are required",
+            "symbol": None,
+        }
+
+    route_m = _HTTP_ROUTE_PREFIX_RE.match(sym_clean)
+    if route_m is not None:
+        req_method = route_m.group(1).upper() if route_m.group(1) else None
+        req_path = _norm_route_for_lookup(route_m.group(2))
+        seen_routes: set[tuple[str, int, str]] = set()
+        exact_matches: list[dict[str, Any]] = []
+        suffix_matches: list[dict[str, Any]] = []
+        for norm_path, ep_items in sorted(graph._endpoints_by_norm_path.items()):
+            for ep, _is_param in ep_items:
+                if ep.role != "server" or ep.protocol != "http":
+                    continue
+                if rel_filepath is not None and ep.file != rel_filepath:
+                    continue
+                if req_method is not None and ep.method.upper() != req_method:
+                    continue
+                ep_norm = _norm_route_for_lookup(ep.path)
+                is_exact = ep_norm == req_path or norm_path == req_path
+                is_suffix = (
+                    ep_norm.endswith(req_path)
+                    or req_path.endswith(ep_norm)
+                    or norm_path.endswith(req_path)
+                )
+                if not is_exact and not is_suffix:
+                    continue
+                key = (ep.file, int(ep.line), ep.symbol)
+                if key in seen_routes:
+                    continue
+                seen_routes.add(key)
+                cand = {
+                    "file": ep.file,
+                    "line_start": int(ep.line),
+                    "line_end": int(ep.line),
+                    "qualified_name": ep.symbol or f"{ep.method.upper()} {ep.path}",
+                    "kind": f"route:{ep.method.upper()} {ep.path}",
+                }
+                if is_exact:
+                    exact_matches.append(cand)
+                else:
+                    suffix_matches.append(cand)
+        route_cands = exact_matches if exact_matches else suffix_matches
+        route_cands.sort(key=lambda c: (c["file"], c["line_start"], c["qualified_name"]))
+        if len(route_cands) == 1:
+            hit = route_cands[0]
+            return {
+                "ok": True,
+                "filepath": hit["file"],
+                "lines": [hit["line_start"]],
+                "resolved_symbol": hit["qualified_name"],
+            }
+        if len(route_cands) > 1:
+            return {
+                "ok": False,
+                "ambiguous": True,
+                "symbol": sym_clean,
+                "candidates": route_cands[:15],
+            }
+        return {
+            "ok": False,
+            "ambiguous": False,
+            "error": f"HTTP route not found: {sym_clean}",
+            "symbol": sym_clean,
+        }
+
+    defs = graph.find_definitions(sym_clean)
+    if rel_filepath is not None:
+        defs = [d for d in defs if d.file == rel_filepath]
+    if not defs:
+        return {
+            "ok": False,
+            "ambiguous": False,
+            "error": f"Symbol not found: {sym_clean}",
+            "symbol": sym_clean,
+        }
+    defs_sorted = sorted(defs, key=lambda d: (d.file, d.line_start, d.name))
+    if len(defs_sorted) == 1:
+        d = defs_sorted[0]
+        ls = max(1, int(d.line_start))
+        le = max(ls, int(d.line_end))
+        return {
+            "ok": True,
+            "filepath": d.file,
+            "lines": list(range(ls, le + 1)),
+            "resolved_symbol": d.name,
+        }
+    cands = [
+        {
+            "file": d.file,
+            "line_start": int(d.line_start),
+            "line_end": int(d.line_end),
+            "qualified_name": d.name,
+            "kind": d.kind,
+        }
+        for d in defs_sorted[:15]
+    ]
+    return {
+        "ok": False,
+        "ambiguous": True,
+        "symbol": sym_clean,
+        "candidates": cands,
+    }

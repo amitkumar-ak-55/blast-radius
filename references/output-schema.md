@@ -10,7 +10,10 @@ All 5 consolidated MCP tools return deterministic JSON with sorted keys, sorted 
 
 ## `get_blast_radius`
 
-Replaces `get_blast_radius`, `assess_change_risk`, and `get_hidden_contracts`. Accepts `filepath`, `modified_lines` (`int | list[int] | "start-end"`), `change_type` (`"internal_body" | "signature" | "return_type" | "schema_or_dto" | "jsx_prop" | "rename" | "delete"`), `mutation_kind` (`"additive_compatible" | "breaking_change"`), `max_tokens` (`int`, default `3500`), `calibrated` (`bool`, default `false`), and `repo_path`.
+Replaces `get_blast_radius`, `assess_change_risk`, and `get_hidden_contracts`. Accepts optional `filepath`, `modified_lines` (`int | list[int] | "start-end"`), optional `symbol` (code symbol or HTTP route path such as `"/user/pats"` or `"GET /user/pats"`), `view` (`"summary" | "evidence" | "patch" | "plan"`), `change_type` (`"internal_body" | "signature" | "return_type" | "schema_or_dto" | "jsx_prop" | "rename" | "delete"`), `mutation_kind` (`"additive_compatible" | "breaking_change"`), `max_tokens` (`int`, default `3500`), `calibrated` (`bool`, default `false`), and `repo_path`.
+
+- When `symbol` resolves to multiple definitions or routes, returns `{"ambiguous": true, "candidates": [...], "symbol": "...", "truncated": false}`.
+- When `view="plan"` is passed, includes `plan` (`{"edit_order": [{"stage": "backend|barrel_shared|frontend|tests", "files": [...]}], "scan_summary": {"indexed_files": N, "direct": N, "via_import": N, "name_match_only": N, "test_files": N, "blind_spots": N, "snippet_mode": "window|one_line|location", "coverage_note": "..."}}`) and `target` (`{"file": "...", "lines": [...], "symbol": "..."}`). In `output_profile="compact"` with `view="plan"`, `plan` is the sole carrier of call sites (omitting duplicate `sites_by_file`).
 
 ```json
 {

@@ -243,8 +243,8 @@ def run_get_symbol_callers(
 
 
 def run_get_blast_radius(
-    filepath: str,
-    modified_lines: int | list[int] | str,
+    filepath: str | None = None,
+    modified_lines: int | list[int] | str | None = None,
     repo_path: str | None = None,
     cap: int = DEFAULT_CAP,
     mcp_roots: list[Path] | None = None,
@@ -256,6 +256,7 @@ def run_get_blast_radius(
     output_profile: Literal["full", "compact"] = "full",
     profile: Literal["full", "core"] = "full",
     view: str = "summary",
+    symbol: str | None = None,
 ) -> dict[str, Any]:
     """Synchronous implementation of consolidated ``get_blast_radius``."""
     if patch_budget is not None and patch_budget < 1:
@@ -266,8 +267,7 @@ def run_get_blast_radius(
         _compute_blast_radius_full as _default_full_blast,
         canonicalize_dict,
         compute_blast_radius,
-        normalize_rel_filepath,
-        parse_modified_lines,
+        resolve_blast_target,
     )
     _compute_full = globals().get("_compute_blast_radius_full") or _default_full_blast
     from blastradius.cache import _SESSION_SITE_CAP, record_pre_edit_snapshot
@@ -275,28 +275,60 @@ def run_get_blast_radius(
     from blastradius.coverage_map import merge_runtime_coverage_tests
     from blastradius.git_cochange import get_cochange_suggestions
     from blastradius.indexer import read_source_file
+    from blastradius.plan_format import build_plan_payload, record_mcp_seen_symbols
     from blastradius.response_budget import enforce_response_budget
     from blastradius.risk import score_prediction, validate_risk_target
 
-    compact_view = cast(Literal["summary", "evidence", "patch"], view)
+    compact_view = cast(Literal["summary", "evidence", "patch", "plan"], view)
     repo_root_resolved: Path | None = None
     prediction_objs: list[Any] | None = None
+    resolved_sym: str | None = None
+    indexed_files_count = 0
     try:
-        if view not in ("summary", "evidence", "patch"):
-            raise ValueError("view must be summary, evidence, or patch")
+        if view not in ("summary", "evidence", "patch", "plan"):
+            raise ValueError("view must be summary, evidence, patch, or plan")
         repo_root = resolve_repo_root(
             repo_path, mcp_roots=mcp_roots, hint_filepath=filepath
         )
         repo_root_resolved = repo_root
-        rel_filepath = normalize_rel_filepath(filepath, repo_root)
-        parsed_lines = parse_modified_lines(modified_lines)
         for _attempt in range(2):
             try:
                 graph, warnings, stale_files = ensure_graph_state(repo_root)
+                target_res = resolve_blast_target(
+                    graph,
+                    repo_root,
+                    filepath=filepath,
+                    modified_lines=modified_lines,
+                    symbol=symbol,
+                )
+                if not target_res.get("ok"):
+                    if target_res.get("ambiguous"):
+                        amb = {
+                            "ambiguous": True,
+                            "candidates": target_res.get("candidates", []),
+                            "symbol": target_res.get("symbol", ""),
+                            "truncated": False,
+                        }
+                        if output_profile == "compact":
+                            return canonicalize_dict(
+                                project_blast_radius_compact(
+                                    amb, max_tokens=max_tokens, patch_budget=patch_budget
+                                )
+                            )
+                        return canonicalize_dict(amb)
+                    raise ValueError(str(target_res.get("error", "invalid blast target")))
+                rel_filepath = str(target_res["filepath"])
+                parsed_lines = list(target_res["lines"])
+                resolved_sym = (
+                    str(target_res["resolved_symbol"])
+                    if target_res.get("resolved_symbol") is not None
+                    else None
+                )
                 validate_risk_target(rel_filepath, parsed_lines, graph)
                 cached = _snap.cached_graph_state(repo_root)
                 mem_facts = cached[1] if cached is not None else {}
                 mem_hashes = cached[2] if cached is not None else {}
+                indexed_files_count = len(mem_facts) if mem_facts else len(graph._file_facts)
                 prediction = _compute_full(
                     rel_filepath, parsed_lines, graph, repo_root, change_type, mutation_kind
                 )
@@ -375,6 +407,12 @@ def run_get_blast_radius(
                 ]
             target_hash = mem_hashes.get(rel_filepath)
             target_facts = mem_facts.get(rel_filepath)
+            target_syms_disp = [graph.display_name(s) for s in symbols]
+            record_mcp_seen_symbols(
+                repo_root,
+                rel_filepath,
+                target_syms_disp + ([resolved_sym] if resolved_sym else []),
+            )
             if target_hash is None or target_facts is None:
                 warnings.append("pre-edit baseline unavailable for an unindexed target")
             elif not record_pre_edit_snapshot(
@@ -386,7 +424,7 @@ def run_get_blast_radius(
                 modified_lines=parsed_lines,
                 change_type=change_type,
                 mutation_kind=mutation_kind,
-                target_symbols=[graph.display_name(s) for s in symbols],
+                target_symbols=target_syms_disp,
                 predicted_sites=[asdict(s) for s in sites[:_SESSION_SITE_CAP]],
                 total_predicted_sites=len(sites),
                 predicted_tests=tests,
@@ -436,6 +474,24 @@ def run_get_blast_radius(
     if warnings:
         result["warnings"] = warnings
     result["omitted_direct_sites"] = int(result.get("omitted_direct_sites", 0))
+    if view == "plan":
+        plan_obj, plan_trunc, plan_omitted = build_plan_payload(
+            result,
+            repo_root_resolved,
+            indexed_files=indexed_files_count,
+            max_tokens=max_tokens if max_tokens >= 1 else None,
+            affected_objs=prediction_objs,
+        )
+        result["plan"] = plan_obj
+        result["truncated"] = bool(result.get("truncated", False) or plan_trunc)
+        result["omitted_direct_sites"] = max(
+            int(result.get("omitted_direct_sites", 0)), plan_omitted
+        )
+        result["target"] = {
+            "file": rel_filepath,
+            "lines": parsed_lines,
+            "symbol": resolved_sym,
+        }
     if output_profile == "compact":
         return canonicalize_dict(
             project_blast_radius_compact(
@@ -683,6 +739,10 @@ def run_verify_edit_impact(
     from blastradius.compact_format import project_verify_compact
     from blastradius.verify import verify_edit_impact_result
 
+    filepath = filepath or None
+    if isinstance(modified_lines, str) and not modified_lines.strip():
+        modified_lines = None
+    diff_text = diff_text or None
     try:
         repo_root = resolve_repo_root(
             repo_path, mcp_roots=mcp_roots, hint_filepath=filepath
@@ -892,8 +952,9 @@ def create_mcp_server(
 
         @server_obj.tool(name="get_blast_radius", **_reg_kwargs(_READ_ONLY_TOOL))
         async def get_blast_radius_compact(
-            filepath: str,
-            modified_lines: int | list[int] | str,
+            filepath: str = "",
+            modified_lines: int | list[int] | str = "",
+            symbol: str = "",
             change_type: str = "signature",
             mutation_kind: str = "breaking_change",
             max_tokens: int = DEFAULT_MAX_TOKENS,
@@ -903,13 +964,14 @@ def create_mcp_server(
             repo_path: str | None = None,
             ctx: Context | None = None,
         ) -> str:
-            """Impact and safety. Compact view: summary, evidence, patch."""
+            """Pre-edit blast radius (symbol or filepath+lines; view=plan)."""
             roots = await _extract_mcp_roots(ctx) if repo_path is None else []
             return _compact_json(
                 await _offload(
                     run_get_blast_radius,
                     filepath=filepath,
                     modified_lines=modified_lines,
+                    symbol=symbol,
                     change_type=change_type,
                     mutation_kind=mutation_kind,
                     max_tokens=max_tokens,
@@ -925,9 +987,9 @@ def create_mcp_server(
 
         @server_obj.tool(name="verify_edit_impact", **_reg_kwargs(_CALIBRATION_WRITE_TOOL))
         async def verify_edit_impact_compact(
-            filepath: str | None = None,
-            modified_lines: int | list[int] | str | None = None,
-            diff_text: str | None = None,
+            filepath: str = "",
+            modified_lines: int | list[int] | str = "",
+            diff_text: str = "",
             test_output: str = "",
             failed_tests: list[str] | None = None,
             passed_tests: list[str] | None = None,
@@ -936,7 +998,7 @@ def create_mcp_server(
             repo_path: str | None = None,
             ctx: Context | None = None,
         ) -> str:
-            """Verify diff containment, AST change type, typecheck diagnostics, and test impact."""
+            """Verify diff, typecheck, tests."""
             roots = await _extract_mcp_roots(ctx) if repo_path is None else []
             return _compact_json(
                 await _offload(
@@ -965,7 +1027,7 @@ def create_mcp_server(
                 repo_path: str | None = None,
                 ctx: Context | None = None,
             ) -> str:
-                """Symbol signature, props, body, and callers."""
+                """Symbol signature, props, callers."""
                 roots = await _extract_mcp_roots(ctx) if repo_path is None else []
                 return _compact_json(
                     await _offload(
@@ -985,7 +1047,7 @@ def create_mcp_server(
                 repo_path: str | None = None,
                 ctx: Context | None = None,
             ) -> str:
-                """Explore stack frames, callers, and tests."""
+                """Traceback to callers and tests."""
                 roots = await _extract_mcp_roots(ctx) if repo_path is None else []
                 return _compact_json(
                     await _offload(
@@ -1004,7 +1066,7 @@ def create_mcp_server(
                 layer_rules: dict[str, Any] | None = None,
                 ctx: Context | None = None,
             ) -> str:
-                """Explore architecture or calibration."""
+                """Architecture or calibration."""
                 roots = await _extract_mcp_roots(ctx) if repo_path is None else []
                 return _compact_json(
                     await _offload(
@@ -1021,8 +1083,9 @@ def create_mcp_server(
 
     @server_obj.tool(**_reg_kwargs(_READ_ONLY_TOOL))
     async def get_blast_radius(
-        filepath: str,
-        modified_lines: int | list[int] | str,
+        filepath: str = "",
+        modified_lines: int | list[int] | str = "",
+        symbol: str = "",
         change_type: str = "signature",
         mutation_kind: str = "breaking_change",
         max_tokens: int = DEFAULT_MAX_TOKENS,
@@ -1031,12 +1094,13 @@ def create_mcp_server(
         repo_path: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Impact and safety. Compact view: summary, evidence, patch."""
+        """Pre-edit blast radius (symbol or filepath+lines; view=plan)."""
         roots = await _extract_mcp_roots(ctx) if repo_path is None else []
         return await _offload(
             run_get_blast_radius,
             filepath=filepath,
             modified_lines=modified_lines,
+            symbol=symbol,
             change_type=change_type,
             mutation_kind=mutation_kind,
             max_tokens=max_tokens,
@@ -1061,7 +1125,7 @@ def create_mcp_server(
         repo_path: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Verify diff containment, AST change type, typecheck diagnostics, and test impact."""
+        """Verify diff, typecheck, and tests."""
         roots = await _extract_mcp_roots(ctx) if repo_path is None else []
         return await _offload(
             run_verify_edit_impact,
@@ -1088,7 +1152,7 @@ def create_mcp_server(
             repo_path: str | None = None,
             ctx: Context | None = None,
         ) -> dict[str, Any]:
-            """Symbol signature, props, body, and callers."""
+            """Symbol signature, props, and callers."""
             roots = await _extract_mcp_roots(ctx) if repo_path is None else []
             return await _offload(
                 run_get_symbol_context,
@@ -1106,7 +1170,7 @@ def create_mcp_server(
             repo_path: str | None = None,
             ctx: Context | None = None,
         ) -> dict[str, Any]:
-            """Explore stack frames, callers, and tests."""
+            """Traceback to callers and tests."""
             roots = await _extract_mcp_roots(ctx) if repo_path is None else []
             return await _offload(
                 run_trace_error,
@@ -1123,7 +1187,7 @@ def create_mcp_server(
             layer_rules: dict[str, Any] | None = None,
             ctx: Context | None = None,
         ) -> dict[str, Any]:
-            """Return read-only graph architecture or calibration views across the repository."""
+            """Architecture or calibration summary."""
             roots = await _extract_mcp_roots(ctx) if repo_path is None else []
             return await _offload(
                 run_get_architecture_view,
@@ -1138,25 +1202,29 @@ def create_mcp_server(
 
 
 async def get_blast_radius(
-    filepath: str,
-    modified_lines: int | list[int] | str,
+    filepath: str | None = None,
+    modified_lines: int | list[int] | str | None = None,
+    symbol: str | None = None,
     change_type: str = "signature",
     mutation_kind: str = "breaking_change",
     max_tokens: int = DEFAULT_MAX_TOKENS,
     calibrated: bool = False,
+    view: str = "summary",
     repo_path: str | None = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """Return impact, tests, risk score, contracts, blind spots, and edit scope."""
+    """Call BEFORE rg/Edit. Pass symbol or filepath+lines; view=plan gives edit-order brief."""
     roots = await _extract_mcp_roots(ctx) if repo_path is None else []
     return await _offload(
         run_get_blast_radius,
         filepath=filepath,
         modified_lines=modified_lines,
+        symbol=symbol,
         change_type=change_type,
         mutation_kind=mutation_kind,
         max_tokens=max_tokens,
         calibrated=calibrated,
+        view=view,
         repo_path=repo_path,
         mcp_roots=roots,
     )
