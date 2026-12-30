@@ -62,11 +62,11 @@ def test_packaged_skill_resources_and_exact_marker_rule() -> None:
     assert all(text.strip() for text in files.values())
     rule = resources.ROUTING_RULE
     assert rule == (
-        "<!-- blastradius:start --> Use BlastRadius when a change crosses a route, "
-        "schema, service, or import boundary, or when one focused search leaves callers "
-        "unclear. For an obvious edit, use native search and batch editing. Verify with "
-        "BlastRadius when a contract, edit scope, or checker scope remains unresolved. "
-        "<!-- blastradius:end -->"
+        "<!-- blastradius:start --> Before rg or editing any function, class, method, prop, "
+        "schema, or HTTP route, call get_blast_radius(symbol=..., view=\"plan\") first. Skip rg "
+        "for indexed code callers when blind_spots is 0, and skip verify_edit_impact when "
+        "BlastRadius's Stop hook is active. Use native search/editing for purely local "
+        "single-function or styling edits. <!-- blastradius:end -->"
     )
     assert rule.startswith(resources.MARKER_START)
     assert rule.endswith(resources.MARKER_END)

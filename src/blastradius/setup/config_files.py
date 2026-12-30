@@ -269,32 +269,47 @@ def hook_command(*, absolute_path: bool) -> tuple[str, tuple[str, ...]]:
 
 
 def claude_settings(raw: str | None, command: str) -> str:
-    """Register only the BlastRadius Stop hook, preserving user hooks."""
-    raw = _remove_hook_event(raw, "PreToolUse") if raw else raw
+    """Register BlastRadius PreToolUse and Stop hooks, preserving user hooks."""
     data = json_text(raw, ".claude/settings.json")
     hooks = data.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise ValueError(".claude/settings.json: hooks must be an object")
-    hook_entries = hooks.setdefault("Stop", [])
-    if not isinstance(hook_entries, list):
+
+    pre_entries = hooks.setdefault("PreToolUse", [])
+    if not isinstance(pre_entries, list):
+        raise ValueError(".claude/settings.json: hooks.PreToolUse must be a list")
+    filtered_pre, _ = _strip_owned_claude_hooks(pre_entries)
+    new_pre_entry = {
+        "hooks": [{"command": command, "type": "command"}],
+        "matcher": "Edit|Write|MultiEdit",
+    }
+    filtered_pre.append(new_pre_entry)
+
+    stop_entries = hooks.setdefault("Stop", [])
+    if not isinstance(stop_entries, list):
         raise ValueError(".claude/settings.json: hooks.Stop must be a list")
-    filtered, _ = _strip_owned_claude_hooks(hook_entries)
-    new_entry = {
+    filtered_stop, _ = _strip_owned_claude_hooks(stop_entries)
+    new_stop_entry = {
         "hooks": [{"command": command, "type": "command"}],
     }
-    filtered.append(new_entry)
+    filtered_stop.append(new_stop_entry)
+
     if raw and has_jsonc_syntax(raw):
         try:
+            updated = surgical_set_jsonc_key(
+                raw, ".claude/settings.json", "hooks.PreToolUse", filtered_pre
+            )
             return surgical_set_jsonc_key(
-                raw, ".claude/settings.json", "hooks.Stop", filtered
+                updated, ".claude/settings.json", "hooks.Stop", filtered_stop
             )
         except JsoncEditError as exc:
             raise _format_snippet_error(
                 ".claude/settings.json",
-                {"hooks": {"Stop": [new_entry]}},
+                {"hooks": {"PreToolUse": [new_pre_entry], "Stop": [new_stop_entry]}},
                 str(exc),
             ) from exc
-    hooks["Stop"] = filtered
+    hooks["PreToolUse"] = filtered_pre
+    hooks["Stop"] = filtered_stop
     return json.dumps(data, indent=2, sort_keys=True) + "\n"
 
 

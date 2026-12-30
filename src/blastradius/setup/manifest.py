@@ -251,15 +251,18 @@ def owned_fragment_present(repo_root: Path, entry: ManifestEntry) -> bool:
         except ValueError:
             return False
         hooks = data.get("hooks")
-        pre_tool = hooks.get("Stop") if isinstance(hooks, dict) else None
-        if not isinstance(pre_tool, list):
+        if not isinstance(hooks, dict):
             return False
-        return any(
-            isinstance(item, dict)
-            and isinstance(item.get("hooks"), list)
-            and any(is_owned_claude_hook(h) for h in item["hooks"])
-            for item in pre_tool
-        )
+        for ev_name in ("PreToolUse", "Stop"):
+            ev_list = hooks.get(ev_name)
+            if not isinstance(ev_list, list) or not any(
+                isinstance(item, dict)
+                and isinstance(item.get("hooks"), list)
+                and any(is_owned_claude_hook(h) for h in item["hooks"])
+                for item in ev_list
+            ):
+                return False
+        return True
     if entry.operation == "json_key":
         try:
             return _json_has_path(parse_jsonc(text, entry.path), entry.anchor)
