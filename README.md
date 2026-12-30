@@ -414,6 +414,28 @@ Full logs, diffs, and per-run metrics: [`benchmarks/results/live_pilot/v130_code
 * **Pilot Harness Commit:** `bc2a40c`
 * **Pre-Registration Manifest SHA-256:** `9ed29aa936afcdd9cb115d2396c5f54faf75fdb296360029ef79986cedd9ee70`
 
+### `v1.4.0` Benchmarks & Live Onyx Pilot
+
+#### Onyx (`a1c75742`, 8,883 files, Windows NTFS) `v1.3.0` -> `v1.4.0` Engine Turnaround
+
+| Check / Target | `v1.3.0` Baseline | `v1.4.0` Result |
+| --- | --- | --- |
+| Warm clean `HEAD` check | `0.65 s` | `0.85–0.91 s` |
+| `.blastradius/` SQLite cache size | `51.3 MiB` | `54.9–56.1 MiB` |
+| `PersonaSnapshot.from_model` (`145` rg hits) | `0/3` (`25.6 s`) | **`3/3`, `0 FP`** (`6.1–9.9 s`) |
+| `endTrial` (direct + `export *` barrel) | `0/2` (`10.9 s`) | **`2/2`, `0 FP`** (`6.2 s`) |
+| `GET /manage/admin/discord-bot/config` (`151` rg hits, `fetch` + `useSWR`) | `1/2` (`13.7 s`) | **`2/2`, `0 FP`** (`5.0–8.4 s`) |
+| 3-file mixed Python + TS repaired check | `63.0 s` (`84.4 s` profiled) | **`8.2–14.0 s`** (`0` breaks) |
+| Static fullstack benchmark / Watch-Fortress | `0.9568 F1` / `28/28` | **`0.9568 F1`** / **`28/28`** |
+
+#### Honest Live Agent Pilot Summary (10 Pre-Registered Codex `gpt-5.6-luna` Runs on Onyx)
+
+Across `10` locked runs (`6` in `v1.3.0` `T1, T2 × plain, hook, mcp` + `4` in `v1.4.0` `T4, T5 × plain, hook` archived in [`benchmarks/results/live_pilot/v140_codex_hard_T4T5_20261230_0629/pilot_report.md`](benchmarks/results/live_pilot/v140_codex_hard_T4T5_20261230_0629/pilot_report.md)):
+
+- **0 false-positive hook blocks across all 10 live runs:** `0` false alarms on real agent-authored diffs; seeded pre-flight verification caught `100%` of injected `T4` (`3/3`) and `T5` (`2/2`) breaks (`0` FP on `POST`/`DELETE`).
+- **Passive MCP ignored (`mcp_calls: 0`):** Frontier agents fell back to `rg` when MCP tools were passively registered without workflow rules—validating deterministic Stop Hooks and motivating pre-edit workflow enforcement in `v1.5`.
+- **Frontier ceiling & Windows latency caveats:** `gpt-5.6-luna` (`medium`) hit `10/10` Pass@1 even in `plain` on these tasks; `v1.4.0` cut 1–3 file dirty hook overhead to `8.4–17.3 s`, while 8-file mixed Python+JSON+TS/E2E diffs still hit `69.75 s`.
+
 ## Large repositories and cache storage
 
 Unresolved same-name calls retain every candidate at `name-match-only` confidence.
@@ -425,12 +447,12 @@ indexing avoids storing the candidate Cartesian product. Internal `edge_count`
 counts materialized graph edges, excluding shared candidate groups.
 
 Contract import aliases use one edge-indexing pass and dictionary lookups per
-import, preserving last-match ordering. SQLite cache schema v8 stores compressed
-per-file facts (`zlib`/`lzma`) alongside deduplicated resolved snapshot slots
-(`latest` and `clean_head`) in `<repo_root>/.blastradius/cache.sqlite`, using
-bounded incremental vacuuming and zero disk writes when `persist_cache=False`.
-Older or corrupt caches are rebuilt; unchanged warm snapshots do not rewrite
-the cache.
+import, preserving last-match ordering. SQLite cache schema v9 (payload format v10)
+stores compressed per-file facts (`zlib`/`lzma`), 64-bucket `zlib` reverse-edge
+shards, and deduplicated resolved snapshot slots (`latest` and `clean_head`) in
+`<repo_root>/.blastradius/cache.sqlite`, using bounded incremental vacuuming and
+zero disk writes when `persist_cache=False`. Older or corrupt caches are rebuilt;
+unchanged warm snapshots do not rewrite the cache.
 
 Reproduce the generated scale experiment with
 `python benchmarks/run_scale_cache.py --files 8884 --out benchmarks/results/v13_scale_cache.json`.

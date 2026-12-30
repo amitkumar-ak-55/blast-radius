@@ -1,0 +1,107 @@
+diff --git a/backend/onyx/server/manage/discord_bot/api.py b/backend/onyx/server/manage/discord_bot/api.py
+index 2e80914e98..7a4303508d 100644
+--- a/backend/onyx/server/manage/discord_bot/api.py
++++ b/backend/onyx/server/manage/discord_bot/api.py
+@@ -59,7 +59,7 @@ def _check_bot_config_api_access() -> None:
+         )
+ 
+ 
+-@router.get("/config")
++@router.get("/bot-config")
+ def get_bot_config(
+     _: None = Depends(_check_bot_config_api_access),
+     __: User = Depends(require_permission(Permission.MANAGE_BOTS)),
+diff --git a/backend/tests/integration/common_utils/managers/discord_bot.py b/backend/tests/integration/common_utils/managers/discord_bot.py
+index b652b47c0e..2e542a0521 100644
+--- a/backend/tests/integration/common_utils/managers/discord_bot.py
++++ b/backend/tests/integration/common_utils/managers/discord_bot.py
+@@ -29,7 +29,7 @@ class DiscordBotManager:
+     ) -> dict:
+         """Get Discord bot config."""
+         response = client.get(
+-            url=f"{DISCORD_BOT_API_URL}/config",
++            url=f"{DISCORD_BOT_API_URL}/bot-config",
+             headers=user_performing_action.headers,
+             cookies=user_performing_action.cookies,
+         )
+diff --git a/backend/tests/unit/onyx/server/route_contract_manifest.json b/backend/tests/unit/onyx/server/route_contract_manifest.json
+index ccffa9f3be..bfcf4d7738 100644
+--- a/backend/tests/unit/onyx/server/route_contract_manifest.json
++++ b/backend/tests/unit/onyx/server/route_contract_manifest.json
+@@ -229,7 +229,7 @@
+   "GET /manage/admin/credential/capability-reports": "manage:connectors +scope",
+   "GET /manage/admin/credential/{credential_id}/capability-report": "manage:connectors +scope",
+   "GET /manage/admin/credential/{credential_id}/microsoft-rate-budgets": "manage:connectors +scope",
+-  "GET /manage/admin/discord-bot/config": "manage:bots",
++  "GET /manage/admin/discord-bot/bot-config": "manage:bots",
+   "GET /manage/admin/discord-bot/guilds": "manage:bots",
+   "GET /manage/admin/discord-bot/guilds/{config_id}": "manage:bots",
+   "GET /manage/admin/discord-bot/guilds/{config_id}/channels": "manage:bots",
+diff --git a/web/src/app/admin/discord-bot/hooks.ts b/web/src/app/admin/discord-bot/hooks.ts
+index a525e9e395..0a049ec48e 100644
+--- a/web/src/app/admin/discord-bot/hooks.ts
++++ b/web/src/app/admin/discord-bot/hooks.ts
+@@ -32,7 +32,7 @@ async function botConfigFetcher(url: string): Promise<DiscordBotConfig | null> {
+  * Hook for bot config. Returns null when managed externally (Cloud/env var).
+  */
+ export function useDiscordBotConfig() {
+-  const url = `${BASE_URL}/config`;
++  const url = `${BASE_URL}/bot-config`;
+   const swrResponse = useSWR<DiscordBotConfig | null>(url, botConfigFetcher);
+   return {
+     ...swrResponse,
+diff --git a/web/src/app/admin/discord-bot/lib.ts b/web/src/app/admin/discord-bot/lib.ts
+index 06d4fb45e4..5ebefe25de 100644
+--- a/web/src/app/admin/discord-bot/lib.ts
++++ b/web/src/app/admin/discord-bot/lib.ts
+@@ -13,7 +13,7 @@ const BASE_URL = "/api/manage/admin/discord-bot";
+ // === Bot Config (Self-hosted only) ===
+ 
+ export async function fetchBotConfig(): Promise<DiscordBotConfig> {
+-  const response = await fetch(`${BASE_URL}/config`);
++  const response = await fetch(`${BASE_URL}/bot-config`);
+   if (!response.ok) {
+     throw new Error("Failed to fetch bot config");
+   }
+diff --git a/web/tests/e2e/admin/discord-bot/fixtures.ts b/web/tests/e2e/admin/discord-bot/fixtures.ts
+index 9353d85363..f50024e947 100644
+--- a/web/tests/e2e/admin/discord-bot/fixtures.ts
++++ b/web/tests/e2e/admin/discord-bot/fixtures.ts
+@@ -262,11 +262,23 @@ export const test = base.extend<{
+       created_at: new Date().toISOString(),
+     };
+ 
++    await page.route(
++      "**/api/manage/admin/discord-bot/bot-config",
++      async (route) => {
++        const method = route.request().method();
++        if (method === "GET") {
++          await route.fulfill(jsonResponse(configResponse));
++        } else {
++          await route.continue();
++        }
++      }
++    );
++
+     await page.route(
+       "**/api/manage/admin/discord-bot/config",
+       async (route) => {
+         const method = route.request().method();
+-        if (method === "GET" || method === "POST") {
++        if (method === "POST") {
+           await route.fulfill(jsonResponse(configResponse));
+         } else if (method === "DELETE") {
+           await route.fulfill({ status: 204, body: "" });
+diff --git a/web/tests/e2e/admin/discord-bot/guilds-list.spec.ts b/web/tests/e2e/admin/discord-bot/guilds-list.spec.ts
+index 5096f59cd6..0941aee145 100644
+--- a/web/tests/e2e/admin/discord-bot/guilds-list.spec.ts
++++ b/web/tests/e2e/admin/discord-bot/guilds-list.spec.ts
+@@ -212,7 +212,7 @@ test.describe("Guilds List Page", () => {
+     // Set up the wait BEFORE navigation so we can catch the response
+     const configResponsePromise = adminPage.waitForResponse(
+       (response) =>
+-        response.url().includes("/api/manage/admin/discord-bot/config") &&
++        response.url().includes("/api/manage/admin/discord-bot/bot-config") &&
+         response.request().method() === "GET"
+     );
+ 
