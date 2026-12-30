@@ -187,6 +187,11 @@ def collect_import_aliases(
     extra_target_files: set[str] | None = None,
     candidate_files: set[str] | None = None,
     ts_configs: list[Any] | None = None,
+    precomputed_lookup: tuple[
+        dict[str, str],
+        dict[str, dict[str, str]],
+        tuple[set[str], set[str], set[str]],
+    ] | None = None,
 ) -> dict[str, dict[str, tuple[str, str]]]:
     """Collect local symbol -> ``(producer_file, orig_symbol)`` mappings."""
     fact_keys = set(facts_map)
@@ -231,9 +236,12 @@ def collect_import_aliases(
         groups[grp] = suffixes
         return suffixes
 
-    all_files = (extra_target_files or set()) | fact_keys
-    mod_to_file, scoped_maps = build_scoped_mod_to_file(all_files)
-    py_lookup = build_py_module_lookup(mod_to_file, scoped_maps)
+    if precomputed_lookup is not None:
+        mod_to_file, scoped_maps, py_lookup = precomputed_lookup
+    else:
+        all_files = (extra_target_files or set()) | fact_keys
+        mod_to_file, scoped_maps = build_scoped_mod_to_file(all_files)
+        py_lookup = build_py_module_lookup(mod_to_file, scoped_maps)
     reexport_map: Mapping[str, str] = getattr(res, "reexport_aliases", {}) or {}
     cfgs = ts_configs if ts_configs is not None else []
     if hasattr(facts_map, "prefetch"):

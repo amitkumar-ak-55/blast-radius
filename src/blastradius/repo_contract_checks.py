@@ -86,30 +86,92 @@ def _contract_fact_values(facts_map: Mapping[str, FileFacts]) -> list[FileFacts]
     return list(facts_map.values())
 
 
-def _load_git_head_source(repo_root: Path, rel_file: str) -> str | None:
-    """Read HEAD version of rel_file in memory when no pre-edit snapshot exists."""
+_GIT_PREFIX_CACHE: dict[Path, str] = {}
+
+
+def _git_show_prefix(repo_root: Path) -> str:
+    """Return cached ``git rev-parse --show-prefix`` for ``repo_root``."""
+    resolved = repo_root.resolve()
+    cached = _GIT_PREFIX_CACHE.get(resolved)
+    if cached is not None:
+        return cached
     git_bin = shutil.which("git")
     if git_bin is None:
-        return None
+        return ""
     try:
         proc = subprocess.run(
-            [
-                git_bin, "-C", str(repo_root), "show",
-                f"HEAD:{_git_show_path(repo_root, rel_file)}",
-            ],
+            [git_bin, "-C", str(resolved), "rev-parse", "--show-prefix"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
             timeout=10,
         )
+        prefix = (
+            proc.stdout.decode("utf-8", errors="replace").rstrip("\r\n")
+            if proc.returncode == 0
+            else ""
+        )
     except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
+        prefix = ""
+    if len(_GIT_PREFIX_CACHE) > 32:
+        _GIT_PREFIX_CACHE.clear()
+    _GIT_PREFIX_CACHE[resolved] = prefix
+    return prefix
+
+
+def _load_git_head_sources(repo_root: Path, rel_files: list[str] | set[str]) -> dict[str, str]:
+    """Read HEAD versions of ``rel_files`` in one ``git cat-file --batch`` invocation."""
+    ordered = sorted(set(rel_files))
+    if not ordered:
+        return {}
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return {}
+    prefix = _git_show_prefix(repo_root)
+    query = "".join(f"HEAD:{prefix}{rel}\n" for rel in ordered).encode("utf-8")
     try:
-        return proc.stdout.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
-    except UnicodeDecodeError:
-        return None
+        proc = subprocess.run(
+            [git_bin, "-C", str(repo_root), "cat-file", "--batch"],
+            input=query,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if proc.returncode != 0:
+        return {}
+    out: dict[str, str] = {}
+    buf = memoryview(proc.stdout)
+    pos = 0
+    total = len(buf)
+    for rel in ordered:
+        nl = proc.stdout.find(b"\n", pos)
+        if nl < 0:
+            break
+        header = bytes(buf[pos:nl]).decode("utf-8", errors="replace")
+        pos = nl + 1
+        parts = header.rsplit(" ", 2)
+        if len(parts) == 3 and parts[1] == "blob":
+            size = int(parts[2])
+            raw_bytes = bytes(buf[pos : pos + size])
+            pos += size + 1  # skip trailing LF
+            try:
+                out[rel] = raw_bytes.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+            except UnicodeDecodeError:
+                pass
+        elif header.endswith(" missing"):
+            continue
+        else:
+            break
+        if pos > total:
+            break
+    return out
+
+
+def _load_git_head_source(repo_root: Path, rel_file: str) -> str | None:
+    """Read HEAD version of rel_file in memory when no pre-edit snapshot exists."""
+    return _load_git_head_sources(repo_root, [rel_file]).get(rel_file)
 
 
 def _parse_text_facts(rel_file: str, text: str) -> FileFacts | None:
@@ -128,19 +190,7 @@ def _parse_text_facts(rel_file: str, text: str) -> FileFacts | None:
 
 def _git_show_path(repo_root: Path, rel_file: str) -> str:
     """Map a selected subdirectory's relative path to the git tree root."""
-    proc = subprocess.run(
-        [
-            "git", "-C", str(repo_root), "rev-parse",
-            "--show-prefix",
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True, check=False, timeout=10,
-    )
-    prefix = (
-        proc.stdout.decode("utf-8", errors="replace").rstrip("\r\n")
-        if proc.returncode == 0 else ""
-    )
-    return prefix + rel_file
+    return _git_show_prefix(repo_root) + rel_file
 
 
 def _collect_import_aliases(
@@ -149,11 +199,21 @@ def _collect_import_aliases(
     extra_target_files: set[str] | None = None,
     candidate_files: set[str] | None = None,
     ts_configs: list[Any] | None = None,
+    precomputed_lookup: tuple[
+        dict[str, str],
+        dict[str, dict[str, str]],
+        tuple[set[str], set[str], set[str]],
+    ] | None = None,
 ) -> dict[str, dict[str, tuple[str, str]]]:
     from blastradius.contract_aliases import collect_import_aliases
 
     return collect_import_aliases(
-        facts_map, res, extra_target_files, candidate_files, ts_configs=ts_configs
+        facts_map,
+        res,
+        extra_target_files,
+        candidate_files,
+        ts_configs=ts_configs,
+        precomputed_lookup=precomputed_lookup,
     )
 
 
@@ -296,7 +356,7 @@ def _collect_git_status_targets(
             [
                 git_bin, "-c", "core.quotepath=false",
                 "--no-optional-locks", "-C", str(repo_root), "status", "--porcelain", "-z",
-                "--untracked-files=all", "--", ".",
+                "--", ".",
             ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -305,8 +365,10 @@ def _collect_git_status_targets(
         )
         if proc.returncode != 0:
             return False, set()
-        prefix = _git_show_path(repo_root, "")
+        prefix = _git_show_prefix(repo_root)
         entries = iter(proc.stdout.decode("utf-8").split("\0"))
+        expanded_paths: list[tuple[str, str]] = []
+        untracked_dirs: list[str] = []
         for entry in entries:
             if not entry:
                 continue
@@ -314,26 +376,52 @@ def _collect_git_status_targets(
             path_str = entry[3:]
             if prefix and path_str.startswith(prefix):
                 path_str = path_str[len(prefix):]
+            if xy == "??" and path_str.endswith("/"):
+                if path_str != ".blastradius/":
+                    untracked_dirs.append(path_str)
+                continue
             if path_str != ".blastradius" and not path_str.startswith(".blastradius/"):
-                skip_long = False
-                if _is_unmaterializable_win_longpath(repo_root, path_str, xy, None):
-                    if not loaded_cache and persist_cache:
-                        from blastradius.sqlite_cache import load_sqlite_index
-
-                        sql_idx = load_sqlite_index(repo_root)
-                        lazy_hashes = sql_idx[0] if sql_idx is not None else {}
-                        loaded_cache = True
-                    skip_long = _is_unmaterializable_win_longpath(
-                        repo_root, path_str, xy, lazy_hashes
-                    )
-                if not skip_long:
-                    found.add(path_str)
+                expanded_paths.append((xy, path_str))
             if "R" in xy or "C" in xy:
                 extra = next(entries)
                 if prefix and extra.startswith(prefix):
                     extra = extra[len(prefix):]
                 if extra and extra != ".blastradius" and not extra.startswith(".blastradius/"):
                     found.add(extra)
+        if untracked_dirs:
+            ls_proc = subprocess.run(
+                [
+                    git_bin, "-c", "core.quotepath=false",
+                    "-C", str(repo_root), "ls-files", "-z", "--others",
+                    "--exclude-standard", "--", *untracked_dirs,
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            if ls_proc.returncode == 0:
+                for u_path in ls_proc.stdout.decode("utf-8").split("\0"):
+                    if not u_path:
+                        continue
+                    if prefix and u_path.startswith(prefix):
+                        u_path = u_path[len(prefix):]
+                    if u_path != ".blastradius" and not u_path.startswith(".blastradius/"):
+                        expanded_paths.append(("??", u_path))
+        for xy, path_str in expanded_paths:
+            skip_long = False
+            if _is_unmaterializable_win_longpath(repo_root, path_str, xy, None):
+                if not loaded_cache and persist_cache:
+                    from blastradius.sqlite_cache import load_sqlite_index
+
+                    sql_idx = load_sqlite_index(repo_root)
+                    lazy_hashes = sql_idx[0] if sql_idx is not None else {}
+                    loaded_cache = True
+                skip_long = _is_unmaterializable_win_longpath(
+                    repo_root, path_str, xy, lazy_hashes
+                )
+            if not skip_long:
+                found.add(path_str)
         return True, found
     except (OSError, subprocess.SubprocessError, UnicodeError, StopIteration):
         return False, set()
@@ -640,7 +728,8 @@ def _run_contract_checks_body(**kw: Any) -> dict[str, Any]:
         curr_server_eps = mounted_server_endpoints(
             _contract_fact_values(curr_facts), curr_res.resolved_routes
         )
-    gc.collect()
+    if gl_state is None:
+        gc.collect()
     if getattr(curr_res, "has_traced_http_calls", False):
         traced_calls = list(curr_res.traced_http_calls)
     else:
@@ -857,12 +946,22 @@ def _run_contract_checks_body(**kw: Any) -> dict[str, Any]:
             and hasattr(base_facts, "prefetch")
         ):
             base_facts.prefetch(sorted(candidate_files & set(base_facts)))
+        from blastradius.contract_module_aliases import (
+            build_py_module_lookup,
+            build_scoped_mod_to_file,
+        )
+
+        shared_all_files = deleted_files | curr_file_keys
+        shared_mod_to_file, shared_scoped_maps = build_scoped_mod_to_file(shared_all_files)
+        shared_py_lookup = build_py_module_lookup(shared_mod_to_file, shared_scoped_maps)
+        shared_lookup_tuple = (shared_mod_to_file, shared_scoped_maps, shared_py_lookup)
         aliases_by_file = _collect_import_aliases(
             curr_facts,
             curr_res,
             deleted_files,
             candidate_files=candidate_files,
             ts_configs=ts_configs,
+            precomputed_lookup=shared_lookup_tuple,
         )
         py_mod_aliases = collect_py_module_aliases(
             curr_facts, deleted_files, candidate_files=candidate_files
@@ -896,11 +995,24 @@ def _run_contract_checks_body(**kw: Any) -> dict[str, Any]:
                     )
                 )
             ):
-                base_chg_al = _collect_import_aliases(
-                    base_facts,
-                    base_res,
-                    candidate_files=targets,
-                    ts_configs=ts_configs,
+                imp_changed = {
+                    t
+                    for t in targets
+                    if t not in curr_facts
+                    or t not in base_facts
+                    or base_facts[t].imports != curr_facts[t].imports
+                    or base_facts[t].reexports != curr_facts[t].reexports
+                }
+                base_chg_al = (
+                    _collect_import_aliases(
+                        base_facts,
+                        base_res,
+                        candidate_files=imp_changed,
+                        ts_configs=ts_configs,
+                        precomputed_lookup=shared_lookup_tuple if not deleted_files else None,
+                    )
+                    if imp_changed
+                    else {}
                 )
                 base_aliases_by_file = {**aliases_by_file, **base_chg_al}
                 base_chg_mod = collect_py_module_aliases(
@@ -1052,13 +1164,32 @@ def _run_contract_checks_body(**kw: Any) -> dict[str, Any]:
                 ):
                     needed_unchanged_jsx_prods.add(tgt)
 
+        has_jsx_check = bool(
+            all_jsx_producers
+            or needed_unchanged_jsx_prods
+            or any(r.endswith((".tsx", ".jsx")) for r in (set(base_sources) | targets))
+        )
         needed_ts_types: set[str] = (
-            set(all_jsx_producers)
-            | needed_unchanged_jsx_prods
-            | {f for f in base_ts_targets if f in curr_facts}
+            (
+                set(all_jsx_producers)
+                | needed_unchanged_jsx_prods
+                | {f for f in base_ts_targets if f in curr_facts}
+            )
+            if has_jsx_check
+            else set()
         )
         frontier = list(needed_ts_types)
         for _ in range(5):
+            if not frontier:
+                break
+            if hasattr(curr_facts, "prefetch"):
+                curr_facts.prefetch(frontier)
+            if (
+                base_facts is not None
+                and base_facts is not curr_facts
+                and hasattr(base_facts, "prefetch")
+            ):
+                base_facts.prefetch(frontier)
             nxt: list[str] = []
             for tf in frontier:
                 for facts_map in (curr_facts, base_facts):

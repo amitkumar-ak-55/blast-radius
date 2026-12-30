@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import importlib
+import shutil
+import sqlite3
+import subprocess
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future
 from pathlib import Path
-from threading import RLock
+from threading import RLock, Thread
 from typing import Any, cast
 
 from blastradius.cache import (
@@ -48,9 +52,10 @@ __all__ = [
     "_collect_config_hashes", "_collect_current_file_states", "_collect_current_hashes",
     "_hash_indexable_file", "cached_graph_state", "ensure_graph_state",
     "invalidate_cached_graph_state", "last_cache_behavior",
+    "prewarm_cached_graph", "schedule_prewarm",
 ]
 
-_GRAPH_CACHE_MAX_REPOS = 4
+_GRAPH_CACHE_MAX_REPOS = 2
 _CACHE_LOCK = RLock()
 _graph_cache: dict[
     str, tuple[BlastGraph, Mapping[str, FileFacts], dict[str, str], dict[str, str]]
@@ -59,9 +64,18 @@ _stat_cache: dict[str, tuple[int, dict[str, tuple[int, int, str]]]] = {}
 _db_sig_cache: dict[str, tuple[int, int] | None] = {}
 _stale_files_cache: dict[str, list[dict[str, str]]] = {}
 _disk_entries_cache: dict[str, dict[str, Any]] = {}
+_head_commit_cache: dict[str, str | None] = {}
+_PREWARM_FUTURES: dict[str, Future[bool]] = {}
 
 
-_ALL_CACHES = (_graph_cache, _stat_cache, _db_sig_cache, _stale_files_cache, _disk_entries_cache)
+_ALL_CACHES = (
+    _graph_cache,
+    _stat_cache,
+    _db_sig_cache,
+    _stale_files_cache,
+    _disk_entries_cache,
+    _head_commit_cache,
+)
 
 # Cache-behavior record from the most recent ``ensure_graph_state`` call. Populated
 # by ``ensure_graph_state`` so the CLI can report genuine cache reuse instead of
@@ -139,6 +153,145 @@ def cached_graph_state(
     """Return the in-memory snapshot for repo_root, if this process has one."""
     with _CACHE_LOCK:
         return _graph_cache.get(str(repo_root.resolve()))
+
+
+def _git_dirty_targets_for_mem(
+    repo_root: Path, expected_head: str | None
+) -> tuple[bool, set[str], str | None]:
+    """Return ``(ok, dirty_paths, head_sha)`` via git status, or ``(False, set(), None)``."""
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return False, set(), None
+    try:
+        hc = subprocess.run(
+            [git_bin, "-C", str(repo_root), "rev-parse", "HEAD"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        if hc.returncode != 0:
+            return False, set(), None
+        head_sha = hc.stdout.decode("ascii", errors="ignore").strip()
+        if not head_sha or (expected_head is not None and head_sha != expected_head):
+            return False, set(), head_sha or None
+        st = subprocess.run(
+            [
+                git_bin, "-c", "core.quotepath=false",
+                "--no-optional-locks", "-C", str(repo_root),
+                "status", "--porcelain", "-z", "--", ".",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=8,
+        )
+        if st.returncode != 0:
+            return False, set(), head_sha
+        dirty: set[str] = set()
+        untracked_dirs: list[str] = []
+        for entry in st.stdout.decode("utf-8", errors="replace").split("\0"):
+            if not entry or len(entry) < 4:
+                continue
+            xy = entry[:2]
+            rel = entry[3:]
+            if rel == ".blastradius" or rel.startswith(".blastradius/"):
+                continue
+            if rel == ".gitignore" or rel.endswith("/.gitignore"):
+                return False, set(), head_sha
+            if xy == "??" and rel.endswith("/"):
+                untracked_dirs.append(rel)
+            else:
+                dirty.add(rel)
+        if untracked_dirs:
+            ls_p = subprocess.run(
+                [
+                    git_bin, "-c", "core.quotepath=false",
+                    "-C", str(repo_root), "ls-files", "-z", "--others",
+                    "--exclude-standard", "--", *untracked_dirs,
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+                timeout=8,
+            )
+            if ls_p.returncode != 0:
+                return False, set(), head_sha
+            for u_rel in ls_p.stdout.decode("utf-8", errors="replace").split("\0"):
+                if not u_rel or u_rel == ".blastradius" or u_rel.startswith(".blastradius/"):
+                    continue
+                dirty.add(u_rel)
+        return True, dirty, head_sha
+    except (OSError, subprocess.SubprocessError):
+        return False, set(), None
+
+
+def _has_valid_warm_cache(repo_root: Path) -> bool:
+    """Return True iff ``cache.sqlite`` exists with matching schema and a resolved slot."""
+    from contextlib import closing
+    from blastradius.sqlite_errors import _SCHEMA_VERSION
+
+    db_path = contained_cache_path(repo_root, "cache.sqlite")
+    if not db_path.is_file():
+        return False
+    try:
+        with closing(
+            sqlite3.connect(
+                f"{db_path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=1.0,
+            )
+        ) as conn:
+            ver = conn.execute(
+                "SELECT value FROM meta WHERE key = 'schema_version'"
+            ).fetchone()
+            if ver is None or str(ver[0]) != _SCHEMA_VERSION:
+                return False
+            slot = conn.execute(
+                "SELECT 1 FROM snapshot_slots WHERE slot IN ('latest', 'clean_head') LIMIT 1"
+            ).fetchone()
+            return slot is not None
+    except (OSError, sqlite3.Error):
+        return False
+
+
+def prewarm_cached_graph(repo_root: Path) -> bool:
+    """Load an existing valid SQLite snapshot into ``_graph_cache``; never cold-index."""
+    resolved = repo_root.resolve()
+    root_key = str(resolved)
+    if not _has_valid_warm_cache(resolved):
+        return False
+    with _CACHE_LOCK:
+        if root_key in _graph_cache:
+            return True
+    ensure_graph_state(resolved)
+    with _CACHE_LOCK:
+        return root_key in _graph_cache
+
+
+def schedule_prewarm(repo_root: Path) -> None:
+    """Kick off single-flight background pre-warm only when a valid SQLite cache exists."""
+    resolved = repo_root.resolve()
+    root_key = str(resolved)
+    if not _has_valid_warm_cache(resolved):
+        return
+    with _CACHE_LOCK:
+        if root_key in _graph_cache:
+            return
+        existing = _PREWARM_FUTURES.get(root_key)
+        if existing is not None and not existing.done():
+            return
+        fut: Future[bool] = Future()
+        _PREWARM_FUTURES[root_key] = fut
+
+    def _run() -> None:
+        try:
+            ok = prewarm_cached_graph(resolved)
+            fut.set_result(ok)
+        except Exception as exc:
+            fut.set_exception(exc)
+
+    Thread(target=_run, name="blastradius-prewarm", daemon=True).start()
 
 
 _LAZY_EXPORTS: dict[str, str] = {
@@ -225,17 +378,50 @@ def ensure_graph_state(
             prior_resolution = mem_graph.resolution
             prior_ownership = mem_graph._ownership_index
             disk_entries = _disk_entries_cache.get(root_key, {})
+            expected_head = _head_commit_cache.get(root_key)
         prelisted_cfg: list[Path] = []
-        current_hashes, path_map, cur_stats = _collect_current_file_states(
-            repo_root, bytes_out=raw_sources, known_hashes=mem_hashes,
-            config_paths_out=prelisted_cfg,
-        )
-        current_config_hashes = _collect_config_hashes(
-            repo_root, prelisted_configs=prelisted_cfg or None
-        )
-        config_digest = _digest_pairs(current_config_hashes.items())
-        prior_config_matches = mem_config_hashes == current_config_hashes
-        changed, deleted = get_stale_files(mem_hashes, current_hashes)
+        dirty_ok = False
+        dirty_set: set[str] = set()
+        cur_head: str | None = None
+        if len(mem_hashes) > 200:
+            dirty_ok, dirty_set, cur_head = _git_dirty_targets_for_mem(repo_root, expected_head)
+        if dirty_ok and not dirty_set:
+            if expected_head is None:
+                hm = load_sqlite_head_meta(repo_root)
+                if not isinstance(hm, dict) or hm.get("commit") != cur_head:
+                    dirty_ok = False
+            if dirty_ok:
+                current_hashes = mem_hashes
+                current_config_hashes = mem_config_hashes
+                config_digest = _digest_pairs(current_config_hashes.items())
+                prior_config_matches = True
+                changed: set[str] = set()
+                deleted: set[str] = set()
+                cur_stats = _stat_cache.get(root_key, (0, {}))[1]
+        if not (dirty_ok and not dirty_set):
+            current_hashes, path_map, cur_stats = _collect_current_file_states(
+                repo_root, bytes_out=raw_sources, known_hashes=mem_hashes,
+                config_paths_out=prelisted_cfg,
+                dirty_targets=dirty_set if (dirty_ok and dirty_set) else None,
+            )
+            if dirty_ok and dirty_set and not any(
+                t.rsplit("/", 1)[-1] in ("package.json", "pyproject.toml", "Dockerfile")
+                or t.rsplit("/", 1)[-1].startswith(
+                    ("Dockerfile.", "tsconfig", "jsconfig", "vite.config.", "next.config.")
+                )
+                for t in dirty_set
+            ):
+                current_config_hashes = dict(mem_config_hashes)
+            else:
+                current_config_hashes = _collect_config_hashes(
+                    repo_root, prelisted_configs=prelisted_cfg or None
+                )
+            config_digest = _digest_pairs(current_config_hashes.items())
+            prior_config_matches = mem_config_hashes == current_config_hashes
+            changed, deleted = get_stale_files(mem_hashes, current_hashes)
+        if dirty_ok and cur_head is not None:
+            with _CACHE_LOCK:
+                _head_commit_cache[root_key] = cur_head
         if not changed and not deleted and prior_config_matches:
             preserve_head_resolved_snapshot(
                 repo_root, mem_hashes, config_digest, config_hashes=current_config_hashes,
@@ -282,6 +468,7 @@ def ensure_graph_state(
                     save_resolved_snapshot(
                         repo_root, mem_fd, config_digest, resolution, graph._ownership_index,
                         prebuilt_graph=__getattr__("serialize_prebuilt_graph")(graph),
+                        file_facts=mat_facts,
                     )
             _remember_repo_state(
                 root_key, (graph, mem_facts, dict(mem_hashes), current_config_hashes)
@@ -415,6 +602,7 @@ def ensure_graph_state(
                 save_resolved_snapshot(
                     repo_root, facts_digest, config_digest, resolution, graph._ownership_index,
                     prebuilt_graph=__getattr__("serialize_prebuilt_graph")(graph),
+                    file_facts=mat_facts,
                 )
     if cache_write_ok and not sqlite_locked:
         preserve_head_resolved_snapshot(
@@ -425,6 +613,11 @@ def ensure_graph_state(
     _remember_repo_state(
         root_key, (graph, file_facts, synced.effective_hashes, current_config_hashes)
     )
+    if len(synced.effective_hashes) > 200:
+        hm_after = load_sqlite_head_meta(repo_root)
+        if isinstance(hm_after, dict) and isinstance(hm_after.get("commit"), str):
+            with _CACHE_LOCK:
+                _head_commit_cache[root_key] = str(hm_after["commit"])
     if sqlite_locked:
         _cache_mode = "memory_only_fallback"
     elif corrupt:

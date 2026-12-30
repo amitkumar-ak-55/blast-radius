@@ -5,7 +5,7 @@ from __future__ import annotations
 import posixpath
 import re
 from collections import Counter, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -70,6 +70,9 @@ def resolve_nextjs_react(
     repo_root: Path | None = None,
     *,
     source_overrides: dict[str, bytes] | None = None,
+    only_http_trace: bool = False,
+    trace_files: set[str] | None = None,
+    known_config_files: Iterable[str] | None = None,
 ) -> NextJsResolution:
     """Resolve Next.js App Router links, JSX props, API wrappers, mocks, and boundaries."""
     from blastradius.resolver import ResolvedEdge
@@ -81,7 +84,29 @@ def resolve_nextjs_react(
     extra_client_endpoints: list[ContractEndpoint] = []
 
     repo_root_resolved = repo_root.resolve() if repo_root is not None else None
-    config_files = _find_app_configs(repo_root_resolved) if repo_root_resolved else []
+    if repo_root_resolved is not None:
+        if known_config_files is not None:
+            app_cfg_names = {
+                "package.json",
+                "next.config.js",
+                "next.config.mjs",
+                "next.config.cjs",
+                "next.config.ts",
+                "vite.config.js",
+                "vite.config.mjs",
+                "vite.config.cjs",
+                "vite.config.ts",
+            }
+            config_files = [
+                repo_root_resolved / rel
+                for rel in sorted(known_config_files)
+                if rel.rsplit("/", 1)[-1] in app_cfg_names
+                and (repo_root_resolved / rel).is_file()
+            ]
+        else:
+            config_files = _find_app_configs(repo_root_resolved)
+    else:
+        config_files = []
     cfg_dirs = _config_rel_dirs(config_files, repo_root_resolved) if repo_root_resolved else []
     inferred_roots = _infer_proxy_app_roots(file_facts, cfg_dirs)
     all_cfg_dirs = sorted(
@@ -130,187 +155,188 @@ def resolve_nextjs_react(
             for rewrite in load_contained_next_rewrites(repo_root_resolved, cfg):
                 rewrites_by_frontend.setdefault(frontend_root, []).append(rewrite)
 
-    # 1. JSX prop edges -> Component#propName (typed) or Component (untyped)
-    seen_slot_edges: set[tuple[str, str]] = set()
-    for posix_file, facts in sorted(file_facts.items()):
-        mod_prefix = module_path_for_file(posix_file)
-        for prop in facts.jsx_props:
-            target = resolve_symbol(prop.component_name, posix_file)
-            if target is None:
-                continue
-            comp_qn, comp_file, conf = target
-            caller_qn = (
-                f"{mod_prefix}.{prop.enclosing_function}"
-                if prop.enclosing_function
-                else mod_prefix
-            )
-            if (comp_file, comp_qn) in component_props_by_file or comp_qn in component_props:
-                slot_qn = f"{comp_qn}#{prop.prop_name}"
-                jsx_prop_slots[slot_qn] = comp_file
-                edges.append(
-                    ResolvedEdge(
-                        source_file=posix_file,
-                        source_name=caller_qn,
-                        source_line=prop.line,
-                        target_file=comp_file,
-                        target_name=slot_qn,
-                        edge_type="jsx_prop",
-                        confidence=conf,
-                        snippet=prop.snippet,
-                    )
+    violations: list[BoundaryViolation] = []
+    if not only_http_trace:
+        # 1. JSX prop edges -> Component#propName (typed) or Component (untyped)
+        seen_slot_edges: set[tuple[str, str]] = set()
+        for posix_file, facts in sorted(file_facts.items()):
+            mod_prefix = module_path_for_file(posix_file)
+            for prop in facts.jsx_props:
+                target = resolve_symbol(prop.component_name, posix_file)
+                if target is None:
+                    continue
+                comp_qn, comp_file, conf = target
+                caller_qn = (
+                    f"{mod_prefix}.{prop.enclosing_function}"
+                    if prop.enclosing_function
+                    else mod_prefix
                 )
-                if (slot_qn, comp_qn) not in seen_slot_edges:
-                    seen_slot_edges.add((slot_qn, comp_qn))
+                if (comp_file, comp_qn) in component_props_by_file or comp_qn in component_props:
+                    slot_qn = f"{comp_qn}#{prop.prop_name}"
+                    jsx_prop_slots[slot_qn] = comp_file
                     edges.append(
                         ResolvedEdge(
-                            source_file=comp_file,
-                            source_name=slot_qn,
+                            source_file=posix_file,
+                            source_name=caller_qn,
+                            source_line=prop.line,
+                            target_file=comp_file,
+                            target_name=slot_qn,
+                            edge_type="jsx_prop",
+                            confidence=conf,
+                            snippet=prop.snippet,
+                        )
+                    )
+                    if (slot_qn, comp_qn) not in seen_slot_edges:
+                        seen_slot_edges.add((slot_qn, comp_qn))
+                        edges.append(
+                            ResolvedEdge(
+                                source_file=comp_file,
+                                source_name=slot_qn,
+                                source_line=prop.line,
+                                target_file=comp_file,
+                                target_name=comp_qn,
+                                edge_type="jsx_prop_slot",
+                                confidence="direct",
+                            )
+                        )
+                else:
+                    edges.append(
+                        ResolvedEdge(
+                            source_file=posix_file,
+                            source_name=caller_qn,
                             source_line=prop.line,
                             target_file=comp_file,
                             target_name=comp_qn,
-                            edge_type="jsx_prop_slot",
-                            confidence="direct",
+                            edge_type="jsx_prop",
+                            confidence=conf,
+                            snippet=prop.snippet,
                         )
                     )
-            else:
-                edges.append(
-                    ResolvedEdge(
-                        source_file=posix_file,
-                        source_name=caller_qn,
-                        source_line=prop.line,
-                        target_file=comp_file,
-                        target_name=comp_qn,
-                        edge_type="jsx_prop",
-                        confidence=conf,
-                        snippet=prop.snippet,
+
+        # 2. App Router layout/middleware conventions (page -> ancestor layouts + middleware)
+        layouts_by_dir: dict[str, str] = {}
+        middleware_file: str | None = None
+        for posix_file, facts in sorted(file_facts.items()):
+            if facts.app_router_role == "layout":
+                layouts_by_dir[posixpath.dirname(posix_file)] = posix_file
+            elif facts.app_router_role == "middleware" and posix_file in (
+                "middleware.ts",
+                "middleware.js",
+                "src/middleware.ts",
+                "src/middleware.js",
+            ):
+                middleware_file = posix_file
+
+        def _emit_app_router_links(src_file: str, tgt_file: str) -> None:
+            src_mod = module_path_for_file(src_file)
+            tgt_mod = module_path_for_file(tgt_file)
+            src_nodes = [src_mod]
+            src_facts = file_facts.get(src_file)
+            if src_facts is not None:
+                for d in src_facts.definitions:
+                    if d.qualified_name == f"{src_mod}.{d.name}" and d.name == (
+                        src_facts.default_export or "default"
+                    ):
+                        src_nodes.append(d.qualified_name)
+                        break
+
+            tgt_nodes = [tgt_mod]
+            tgt_facts = file_facts.get(tgt_file)
+            if tgt_facts is not None:
+                for d in tgt_facts.definitions:
+                    if d.qualified_name == f"{tgt_mod}.{d.name}":
+                        tgt_nodes.append(d.qualified_name)
+
+            for s_node in src_nodes:
+                for t_node in tgt_nodes:
+                    edges.append(
+                        ResolvedEdge(
+                            source_file=src_file,
+                            source_name=s_node,
+                            source_line=1,
+                            target_file=tgt_file,
+                            target_name=t_node,
+                            edge_type="import",
+                            confidence="via-import",
+                        )
                     )
-                )
 
-    # 2. App Router layout/middleware conventions (page -> ancestor layouts + middleware)
-    layouts_by_dir: dict[str, str] = {}
-    middleware_file: str | None = None
-    for posix_file, facts in sorted(file_facts.items()):
-        if facts.app_router_role == "layout":
-            layouts_by_dir[posixpath.dirname(posix_file)] = posix_file
-        elif facts.app_router_role == "middleware" and posix_file in (
-            "middleware.ts",
-            "middleware.js",
-            "src/middleware.ts",
-            "src/middleware.js",
-        ):
-            middleware_file = posix_file
-
-    def _emit_app_router_links(src_file: str, tgt_file: str) -> None:
-        src_mod = module_path_for_file(src_file)
-        tgt_mod = module_path_for_file(tgt_file)
-        src_nodes = [src_mod]
-        src_facts = file_facts.get(src_file)
-        if src_facts is not None:
-            for d in src_facts.definitions:
-                if d.qualified_name == f"{src_mod}.{d.name}" and d.name == (
-                    src_facts.default_export or "default"
-                ):
-                    src_nodes.append(d.qualified_name)
+        for posix_file, facts in sorted(file_facts.items()):
+            if facts.app_router_role != "page":
+                continue
+            cur_dir = posixpath.dirname(posix_file)
+            while cur_dir:
+                if cur_dir in layouts_by_dir:
+                    _emit_app_router_links(posix_file, layouts_by_dir[cur_dir])
+                if cur_dir in ("app", "src/app"):
                     break
+                parent = posixpath.dirname(cur_dir)
+                if parent == cur_dir:
+                    break
+                cur_dir = parent
+            if middleware_file is not None:
+                _emit_app_router_links(posix_file, middleware_file)
 
-        tgt_nodes = [tgt_mod]
-        tgt_facts = file_facts.get(tgt_file)
-        if tgt_facts is not None:
-            for d in tgt_facts.definitions:
-                if d.qualified_name == f"{tgt_mod}.{d.name}":
-                    tgt_nodes.append(d.qualified_name)
+        # 3. 'use client' -> server-only boundary check over TS import + re-export graph
+        ts_import_graph: dict[str, list[str]] = {}
+        for posix_file, facts in sorted(file_facts.items()):
+            if facts.language != "typescript":
+                continue
+            targets: list[str] = []
+            for imp in (*facts.imports, *facts.reexports):
+                tgt = resolve_ts_file(posix_file, imp.module)
+                if tgt is not None and tgt not in targets:
+                    targets.append(tgt)
+            ts_import_graph[posix_file] = targets
 
-        for s_node in src_nodes:
-            for t_node in tgt_nodes:
-                edges.append(
-                    ResolvedEdge(
-                        source_file=src_file,
-                        source_name=s_node,
-                        source_line=1,
-                        target_file=tgt_file,
-                        target_name=t_node,
-                        edge_type="import",
-                        confidence="via-import",
-                    )
-                )
-
-    for posix_file, facts in sorted(file_facts.items()):
-        if facts.app_router_role != "page":
-            continue
-        cur_dir = posixpath.dirname(posix_file)
-        while cur_dir:
-            if cur_dir in layouts_by_dir:
-                _emit_app_router_links(posix_file, layouts_by_dir[cur_dir])
-            if cur_dir in ("app", "src/app"):
-                break
-            parent = posixpath.dirname(cur_dir)
-            if parent == cur_dir:
-                break
-            cur_dir = parent
-        if middleware_file is not None:
-            _emit_app_router_links(posix_file, middleware_file)
-
-    # 3. 'use client' -> server-only boundary check over TS import + re-export graph
-    ts_import_graph: dict[str, list[str]] = {}
-    for posix_file, facts in sorted(file_facts.items()):
-        if facts.language != "typescript":
-            continue
-        targets: list[str] = []
-        for imp in (*facts.imports, *facts.reexports):
-            tgt = resolve_ts_file(posix_file, imp.module)
-            if tgt is not None and tgt not in targets:
-                targets.append(tgt)
-        ts_import_graph[posix_file] = targets
-
-    violations: list[BoundaryViolation] = []
-    for posix_file, facts in sorted(file_facts.items()):
-        has_inline_action = any(
-            d.kind == "inline_action" for d in facts.server_action_defs
-        )
-        if facts.is_client_component and (facts.has_use_server or has_inline_action):
-            violations.append(
-                BoundaryViolation(
-                    client_file=posix_file,
-                    server_file=posix_file,
-                    import_chain=(posix_file,),
-                    reason=(
-                        "Client component cannot contain top-level or inline "
-                        "'use server' directives"
-                    ),
-                )
+        for posix_file, facts in sorted(file_facts.items()):
+            has_inline_action = any(
+                d.kind == "inline_action" for d in facts.server_action_defs
             )
-    for posix_file, facts in sorted(file_facts.items()):
-        if not facts.is_client_component:
-            continue
-        q: deque[tuple[str, tuple[str, ...]]] = deque([(posix_file, (posix_file,))])
-        visited = {posix_file}
-        while q:
-            cur, chain = q.popleft()
-            for nxt in ts_import_graph.get(cur, []):
-                if nxt in visited:
-                    continue
-                visited.add(nxt)
-                nxt_facts = file_facts.get(nxt)
-                nxt_chain = (*chain, nxt)
-                # A 'use server' module is the legal action boundary: importing
-                # Server Actions from it is allowed, and its own server-only
-                # imports must not be charged to the client.
-                if (
-                    nxt_facts is not None
-                    and nxt_facts.has_use_server
-                    and not nxt_facts.is_client_component
-                ):
-                    continue
-                if nxt_facts is not None and nxt_facts.is_server_module:
-                    violations.append(
-                        BoundaryViolation(
-                            client_file=posix_file,
-                            server_file=nxt,
-                            import_chain=nxt_chain,
-                        )
+            if facts.is_client_component and (facts.has_use_server or has_inline_action):
+                violations.append(
+                    BoundaryViolation(
+                        client_file=posix_file,
+                        server_file=posix_file,
+                        import_chain=(posix_file,),
+                        reason=(
+                            "Client component cannot contain top-level or inline "
+                            "'use server' directives"
+                        ),
                     )
-                else:
-                    q.append((nxt, nxt_chain))
+                )
+        for posix_file, facts in sorted(file_facts.items()):
+            if not facts.is_client_component:
+                continue
+            q: deque[tuple[str, tuple[str, ...]]] = deque([(posix_file, (posix_file,))])
+            visited = {posix_file}
+            while q:
+                cur, chain = q.popleft()
+                for nxt in ts_import_graph.get(cur, []):
+                    if nxt in visited:
+                        continue
+                    visited.add(nxt)
+                    nxt_facts = file_facts.get(nxt)
+                    nxt_chain = (*chain, nxt)
+                    # A 'use server' module is the legal action boundary: importing
+                    # Server Actions from it is allowed, and its own server-only
+                    # imports must not be charged to the client.
+                    if (
+                        nxt_facts is not None
+                        and nxt_facts.has_use_server
+                        and not nxt_facts.is_client_component
+                    ):
+                        continue
+                    if nxt_facts is not None and nxt_facts.is_server_module:
+                        violations.append(
+                            BoundaryViolation(
+                                client_file=posix_file,
+                                server_file=nxt,
+                                import_chain=nxt_chain,
+                            )
+                        )
+                    else:
+                        q.append((nxt, nxt_chain))
 
     # 4. API client wrappers (axios.create) + static next.config rewrites
     clients_by_file_var: dict[tuple[str, str], str] = {}
@@ -364,6 +390,8 @@ def resolve_nextjs_react(
                 }
 
     for posix_file, facts in sorted(file_facts.items()):
+        if trace_files is not None and posix_file not in trace_files:
+            continue
         mod_prefix = module_path_for_file(posix_file)
         for call in facts.http_client_calls:
             base_url = clients_by_file_var.get((posix_file, call.receiver_var))
@@ -406,6 +434,7 @@ def resolve_nextjs_react(
             resolve_ts_file,
             repo_root=repo_root_resolved,
             source_overrides=source_overrides,
+            trace_files=trace_files,
         )
     )
     traced_fetch_counts: Counter[tuple[str, int, str]] = Counter()
@@ -429,6 +458,8 @@ def resolve_nextjs_react(
     # Also rewrite plain fetch() client endpoints when next.config rewrites match.
     # Rewrites are scoped to the frontend app that defines them.
     for _posix_file, facts in sorted(file_facts.items()):
+        if trace_files is not None and _posix_file not in trace_files:
+            continue
         frontend_root = frontend_root_of_file.get(_posix_file)
         fetch_scoped_rewrites: list[NextRewrite] = list(
             rewrites_by_frontend.get(frontend_root, ())
@@ -450,60 +481,61 @@ def resolve_nextjs_react(
                         ep.path, ep.method, ep.symbol, ep.file, ep.line, fetch_scoped_rewrites
                     )
 
-    # 5. jest.mock / vi.mock targets -> call edges tagged is_mock=True
-    for posix_file, facts in sorted(file_facts.items()):
-        mod_prefix = module_path_for_file(posix_file)
-        for mock in facts.mock_refs:
-            tgt_file = resolve_ts_file(posix_file, mock.target_module)
-            if tgt_file is None:
-                continue
-            caller_qn = (
-                f"{mod_prefix}.{mock.enclosing_function}"
-                if mock.enclosing_function
-                else mod_prefix
-            )
-            tgt_mod = module_path_for_file(tgt_file)
-            edges.append(
-                ResolvedEdge(
-                    source_file=posix_file,
-                    source_name=caller_qn,
-                    source_line=mock.line,
-                    target_file=tgt_file,
-                    target_name=tgt_mod,
-                    edge_type="call",
-                    confidence="via-import",
-                    snippet=mock.snippet,
-                    is_mock=True,
+    if not only_http_trace:
+        # 5. jest.mock / vi.mock targets -> call edges tagged is_mock=True
+        for posix_file, facts in sorted(file_facts.items()):
+            mod_prefix = module_path_for_file(posix_file)
+            for mock in facts.mock_refs:
+                tgt_file = resolve_ts_file(posix_file, mock.target_module)
+                if tgt_file is None:
+                    continue
+                caller_qn = (
+                    f"{mod_prefix}.{mock.enclosing_function}"
+                    if mock.enclosing_function
+                    else mod_prefix
                 )
-            )
-            tgt_facts = file_facts.get(tgt_file)
-            if tgt_facts is not None:
-                exp_set = set(tgt_facts.exported_names)
-                for defn in tgt_facts.definitions:
-                    if defn.qualified_name == f"{tgt_mod}.{defn.name}" and (
-                        not exp_set
-                        or defn.name in exp_set
-                        or defn.name == tgt_facts.default_export
-                    ):
-                        edges.append(
-                            ResolvedEdge(
-                                source_file=posix_file,
-                                source_name=caller_qn,
-                                source_line=mock.line,
-                                target_file=tgt_file,
-                                target_name=defn.qualified_name,
-                                edge_type="call",
-                                confidence="via-import",
-                                snippet=mock.snippet,
-                                is_mock=True,
+                tgt_mod = module_path_for_file(tgt_file)
+                edges.append(
+                    ResolvedEdge(
+                        source_file=posix_file,
+                        source_name=caller_qn,
+                        source_line=mock.line,
+                        target_file=tgt_file,
+                        target_name=tgt_mod,
+                        edge_type="call",
+                        confidence="via-import",
+                        snippet=mock.snippet,
+                        is_mock=True,
+                    )
+                )
+                tgt_facts = file_facts.get(tgt_file)
+                if tgt_facts is not None:
+                    exp_set = set(tgt_facts.exported_names)
+                    for defn in tgt_facts.definitions:
+                        if defn.qualified_name == f"{tgt_mod}.{defn.name}" and (
+                            not exp_set
+                            or defn.name in exp_set
+                            or defn.name == tgt_facts.default_export
+                        ):
+                            edges.append(
+                                ResolvedEdge(
+                                    source_file=posix_file,
+                                    source_name=caller_qn,
+                                    source_line=mock.line,
+                                    target_file=tgt_file,
+                                    target_name=defn.qualified_name,
+                                    edge_type="call",
+                                    confidence="via-import",
+                                    snippet=mock.snippet,
+                                    is_mock=True,
+                                )
                             )
-                        )
 
-    violations.sort(key=lambda v: (v.client_file, v.server_file))
-    sa_res = resolve_server_actions(file_facts, resolve_symbol, resolve_ts_file)
-    edges.extend(sa_res.edges)
-    extra_client_endpoints.extend(sa_res.extra_client_endpoints)
-    extra_client_endpoints.extend(sa_res.server_endpoints)
+        violations.sort(key=lambda v: (v.client_file, v.server_file))
+        sa_res = resolve_server_actions(file_facts, resolve_symbol, resolve_ts_file)
+        edges.extend(sa_res.edges)
+        extra_client_endpoints.extend(sa_res.extra_client_endpoints)
+        extra_client_endpoints.extend(sa_res.server_endpoints)
     return NextJsResolution(
         edges=tuple(edges),
         jsx_prop_slots=jsx_prop_slots,

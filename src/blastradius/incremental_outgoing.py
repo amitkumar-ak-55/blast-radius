@@ -117,17 +117,21 @@ def reconcile_ts_outgoing_only(
     )
     ts_configs = _load_ts_path_config(repo_root, known_files=known_all)
     impact = _http_impact(curr_facts, changed, prior_res, repo_root, known_files=known_all)
-    needed = expand_import_targets(
-        impact, curr_facts, all_keys, {}, ts_configs, max_depth=2
-    )
+    _test_exts = (".spec.ts", ".spec.tsx", ".test.ts", ".test.tsx")
+    non_test_impact = {f for f in impact if "/tests/" not in f and not f.endswith(_test_exts)}
+    needed = set(impact)
+    if non_test_impact:
+        needed |= expand_import_targets(
+            non_test_impact, curr_facts, all_keys, {}, ts_configs, max_depth=1
+        )
+    test_impact = impact - non_test_impact
+    if test_impact:
+        needed |= expand_import_targets(
+            test_impact, curr_facts, all_keys, {}, ts_configs, max_depth=1
+        )
     if hasattr(curr_facts, "prefetch"):
         curr_facts.prefetch(sorted(needed))
     scoped_facts = {p: curr_facts[p] for p in sorted(needed) if p in curr_facts}
-    module_index, qualified_index, _ = _build_indexes(scoped_facts)
-    import_map, new_reexp, _ = _build_import_map(
-        scoped_facts, module_index, qualified_index, repo_root=repo_root, ts_configs=ts_configs,
-    )
-    reexp = {**prior_res.reexport_aliases, **new_reexp}
     cand_targets = updated_candidate_targets(
         prior_res.candidate_targets, changed, set(), curr_facts
     )
@@ -137,10 +141,7 @@ def reconcile_ts_outgoing_only(
         return _copy_raw_edges_loader(prior_res, res_upd)
 
     def _sym_res(expr: str, f: str) -> tuple[str, str, str] | None:
-        return _resolve_symbol_ref(
-            expr, import_map.get(f, {}), qualified_index, reexp,
-            module_index, module_path_for_file(f), source_file=f, file_facts=scoped_facts,
-        )
+        return None
 
     ts_mod_cache: dict[tuple[str, str], str | None] = {}
 
@@ -156,12 +157,15 @@ def reconcile_ts_outgoing_only(
 
     nj = resolve_nextjs_react(
         file_facts=changed_ts,
-        import_map=import_map,
+        import_map={},
         resolve_symbol=_sym_res,
         resolve_ts_file=_cached_ts_file,
         repo_root=repo_root,
+        only_http_trace=True,
+        trace_files=impact,
+        known_config_files=known_config_files,
     )
-    updated = replace(prior_res, candidate_targets=cand_targets, reexport_aliases=reexp)
+    updated = replace(prior_res, candidate_targets=cand_targets)
     return _copy_raw_edges_loader(prior_res, _merge_http(updated, nj, impact))
 
 
@@ -201,6 +205,7 @@ def reconcile_fastapi_only(
     repo_root: Path,
     *,
     known_config_files: Iterable[str] | None = None,
+    allow_pydantic_env_unchanged: bool = False,
 ) -> ResolutionResult:
     """Re-resolve FastAPI routes on flagged Python files while reusing cached TS/HTTP traces."""
     from blastradius.contract_scope_index import _build_rev_indexes
@@ -222,8 +227,10 @@ def reconcile_fastapi_only(
         and rel in curr_facts
         and not curr_facts[rel].mount_helpers
         and not curr_facts[rel].factory_returns
-        and not curr_facts[rel].pydantic_models
-        and not curr_facts[rel].env_refs
+        and (
+            allow_pydantic_env_unchanged
+            or (not curr_facts[rel].pydantic_models and not curr_facts[rel].env_refs)
+        )
         for rel in changed
     )
     if can_scope:

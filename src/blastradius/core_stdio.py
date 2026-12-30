@@ -56,8 +56,17 @@ def _load_server() -> Any:
         with _server_lock:
             if _server_module is None:
                 from blastradius import server
+                from blastradius.snapshot_service import schedule_prewarm
 
                 _server_module = server
+                try:
+                    repo_root = server.resolve_repo_root()
+                    schedule_prewarm(repo_root)
+                except (OSError, ValueError) as exc:
+                    print(
+                        f"[blastradius] warning: prewarm skipped: {exc}",
+                        file=sys.stderr,
+                    )
     return _server_module
 
 
@@ -108,12 +117,14 @@ def run() -> None:
             method = request.get("method")
             request_id = request.get("id")
             if method == "initialize":
+                from blastradius import __version__
+
                 result = {
                     "protocolVersion": request.get("params", {}).get(
                         "protocolVersion", "2024-11-05"
                     ),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "BlastRadius", "version": "1.3.0"},
+                    "serverInfo": {"name": "BlastRadius", "version": __version__},
                 }
             elif method == "tools/list":
                 result = {"tools": _tools()}

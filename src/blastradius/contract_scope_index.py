@@ -36,6 +36,9 @@ def _build_rev_indexes(res: Any) -> tuple[dict[str, set[str]], dict[str, set[str
         return direct_rev, group_rev
     raw_prebuilt = getattr(res, "_prebuilt_graph", None)
     if isinstance(raw_prebuilt, dict):
+        cached_prebuilt_rev = raw_prebuilt.get("_rev_indexes")
+        if isinstance(cached_prebuilt_rev, tuple):
+            return cached_prebuilt_rev
         file_index = raw_prebuilt.get("dependency_file_index")
         if isinstance(file_index, dict):
             from blastradius.lazy_graph_view import expand_file_dependency_index
@@ -46,7 +49,7 @@ def _build_rev_indexes(res: Any) -> tuple[dict[str, set[str]], dict[str, set[str
                 raw_prebuilt.get("node_rows", []),
             )
             if decoded is not None:
-                return (
+                res_rev = (
                     {
                         str(k): {str(v) for v in values}
                         for k, values in decoded["direct"].items()
@@ -56,6 +59,8 @@ def _build_rev_indexes(res: Any) -> tuple[dict[str, set[str]], dict[str, set[str
                         for k, values in decoded["candidate"].items()
                     },
                 )
+                raw_prebuilt["_rev_indexes"] = res_rev
+                return res_rev
     bundle = _ensure_res_meta(res)
     if bundle is not None:
         cached_rev = bundle.get("_rev_indexes")

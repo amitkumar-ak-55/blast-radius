@@ -279,6 +279,9 @@ def resolve_server_actions(
             if existing is None or (is_canonical and not existing_canonical):
                 action_by_symbol[defn.symbol] = defn
 
+    if not actions_by_file:
+        return ServerActionResolution(edges=(), extra_client_endpoints=(), server_endpoints=())
+
     edges: list[ResolvedEdge] = []
     client_endpoints: list[ContractEndpoint] = []
     used_actions: dict[tuple[str, str], ServerActionDef] = {}

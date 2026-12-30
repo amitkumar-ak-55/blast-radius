@@ -301,6 +301,7 @@ def save_sqlite_delta(
     expected_facts_digest: str | None = None,
     copy_slots_from: list[tuple[str, str]] | None = None,
     edge_shards: list[tuple[int, str, str, bytes]] | None = None,
+    target_index_rows: list[tuple[str, bytes]] | None = None,
 ) -> bool:
     """Persist changed/deleted file facts and deduplicated resolved snapshot atomically."""
     try:
@@ -351,6 +352,7 @@ def save_sqlite_delta(
                     expected_facts_digest=expected_facts_digest,
                     copy_slots_from=copy_slots_from,
                     edge_shards=edge_shards,
+                    target_index_rows=target_index_rows,
                 )
             if not committed:
                 return False

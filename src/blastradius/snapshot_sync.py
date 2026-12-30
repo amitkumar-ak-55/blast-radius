@@ -358,6 +358,7 @@ def try_build_from_prebuilt_or_inc(
                 save_resolved_fn(
                     repo_root, facts_digest, config_digest, res, graph._ownership_index,
                     prebuilt_graph=pb,
+                    file_facts=file_facts,
                 )
             return graph, False
         from blastradius.config_invalidation import try_scoped_config_or_proxy_refresh

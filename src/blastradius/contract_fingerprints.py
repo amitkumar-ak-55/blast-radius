@@ -135,8 +135,6 @@ def _ts_wiring_unchanged(cf: FileFacts, bf: FileFacts) -> bool:
         and _strip_line_val(cf.http_client_defs) == _strip_line_val(bf.http_client_defs)
         and _strip_line_val(cf.next_rewrites) == _strip_line_val(bf.next_rewrites)
         and _strip_line_val(cf.server_action_defs) == _strip_line_val(bf.server_action_defs)
-        and [(r.action_expr, r.trigger_kind, r.enclosing_function) for r in cf.server_action_refs]
-        == [(r.action_expr, r.trigger_kind, r.enclosing_function) for r in bf.server_action_refs]
     )
 
 
