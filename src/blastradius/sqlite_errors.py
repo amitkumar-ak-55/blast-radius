@@ -14,8 +14,8 @@ from typing import TypeVar
 
 _T = TypeVar("_T")
 
-_SCHEMA_VERSION = "8"
-_PAYLOAD_FORMAT_VERSION = "8"
+_SCHEMA_VERSION = "9"
+_PAYLOAD_FORMAT_VERSION = "10"
 _KNOWN_LEGACY_FILES = (
     "facts.bin",
     "resolved.bin",
@@ -143,7 +143,13 @@ def init_sqlite_schema(conn: sqlite3.Connection, *, journal_mode: str = "WAL") -
             incompat = "no such table" in str(exc).lower()
         if incompat:
             was_incompatible = True
-            for tbl in ("file_facts", "resolved_snapshots", "snapshot_slots", "snapshot_blobs"):
+            for tbl in (
+                "file_facts",
+                "resolved_snapshots",
+                "snapshot_slots",
+                "snapshot_blobs",
+                "clean_edge_shards",
+            ):
                 conn.execute(f"DROP TABLE IF EXISTS {tbl}")
             conn.execute("DELETE FROM meta")
     conn.execute(
@@ -160,6 +166,11 @@ def init_sqlite_schema(conn: sqlite3.Connection, *, journal_mode: str = "WAL") -
         "CREATE TABLE IF NOT EXISTS snapshot_slots ("
         "slot TEXT PRIMARY KEY, facts_digest TEXT NOT NULL, "
         "config_digest TEXT NOT NULL, blob_key TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS clean_edge_shards ("
+        "bucket INTEGER PRIMARY KEY, facts_digest TEXT NOT NULL, "
+        "config_digest TEXT NOT NULL, payload_zlib BLOB NOT NULL)"
     )
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",

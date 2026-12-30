@@ -52,6 +52,8 @@ def expand_import_targets(
     all_mod_index: dict[str, str],
     ts_configs: list[Any] | None = None,
     py_scoped_roots: list[tuple[str, str]] | None = None,
+    *,
+    max_depth: int | None = None,
 ) -> set[str]:
     """Transitively collect imported files (plus package ``__init__.py``) from ``seeds``."""
     needed = {s for s in seeds if s in current_hashes}
@@ -65,7 +67,11 @@ def expand_import_targets(
         *(f"/index{e}" for e in (*TS_EXTENSIONS, ".mjs", ".cjs")),
     )
     ts_mod_cache: dict[tuple[str, str], str | None] = {}
+    depth = 0
     while frontier:
+        if max_depth is not None and depth >= max_depth:
+            break
+        depth += 1
         if hasattr(file_facts, "prefetch"):
             file_facts.prefetch(frontier)
         nxt: list[str] = []
@@ -328,6 +334,19 @@ class OverlayFactsMap(Mapping[str, FileFacts]):
             self._base.prefetch(
                 k for k in keys if k not in self._deleted and k not in self._overrides
             )
+
+    def close(self) -> None:
+        """Close any underlying lazy fact resources."""
+        if hasattr(self._base, "close"):
+            self._base.close()
+
+    def scoped_ro(self) -> Any:
+        """Forward scoped RO connection context to underlying ``LazyFileFactsMap``."""
+        from contextlib import nullcontext
+
+        if hasattr(self._base, "scoped_ro"):
+            return self._base.scoped_ro()
+        return nullcontext(self)
 
     def files_with_contracts(self) -> set[str]:
         base_c = (

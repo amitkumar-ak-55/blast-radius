@@ -193,6 +193,49 @@ def _hash_one_rel(
         return None
 
 
+def _try_git_status_rel_paths(
+    repo_root: Path,
+    repo_root_resolved: Path,
+    known_hashes: Mapping[str, str],
+    dirty_targets: set[str],
+) -> (
+    tuple[dict[str, str], dict[str, Path], dict[str, tuple[int, int, str]], list[tuple[str, Path]]]
+    | None
+):
+    """Fast-path file states using verified git status targets without full 8k-file hashing."""
+    if len(known_hashes) <= 200:
+        return None
+    if any(t == ".gitignore" or t.endswith("/.gitignore") for t in dirty_targets):
+        return None
+    hashes = dict(known_hashes)
+    paths: dict[str, Path] = {rel: repo_root / rel for rel in known_hashes}
+    stats: dict[str, tuple[int, int, str]] = {}
+    to_hash: list[tuple[str, Path]] = []
+    for rel in sorted(dirty_targets):
+        if not rel or any(seg in ("", ".", "..") for seg in rel.split("/")):
+            continue
+        if any(should_skip_dir(seg) for seg in rel.split("/")[:-1]):
+            continue
+        fp = repo_root / rel
+        if not fp.exists() and not _is_reparse_or_link_path(fp):
+            hashes.pop(rel, None)
+            paths.pop(rel, None)
+            continue
+        if not rel.lower().endswith(SUPPORTED_EXTENSIONS):
+            continue
+        hashes.pop(rel, None)
+        paths.pop(rel, None)
+        to_hash.append((rel, fp))
+    return hashes, paths, stats, to_hash
+
+
+def _is_reparse_or_link_path(fpath: Path) -> bool:
+    try:
+        return _is_reparse_or_link(os.lstat(fpath))
+    except OSError:
+        return False
+
+
 def collect_current_file_states(
     repo_root: Path,
     *,
@@ -200,19 +243,40 @@ def collect_current_file_states(
     known_hashes: Mapping[str, str] | None = None,
     config_paths_out: list[Path] | None = None,
     prelisted_rel_paths: list[tuple[str, Path]] | None = None,
+    dirty_targets: set[str] | None = None,
 ) -> tuple[dict[str, str], dict[str, Path], dict[str, tuple[int, int, str]]]:
     """Collect exact SHA-256 content hashes and paths in parallel."""
     hashes: dict[str, str] = {}
     paths: dict[str, Path] = {}
     stats: dict[str, tuple[int, int, str]] = {}
     repo_root_resolved = repo_root.resolve()
-    rel_paths = (
-        prelisted_rel_paths
-        if prelisted_rel_paths is not None
-        else _iter_git_paths_fast(repo_root, repo_root_resolved, config_paths_out)
-    )
-    if rel_paths is None:
-        rel_paths = [(posix_rel(fp, repo_root), fp) for fp in iter_source_files(repo_root)]
+    if (
+        dirty_targets is not None
+        and known_hashes is not None
+        and prelisted_rel_paths is None
+    ):
+        fast = _try_git_status_rel_paths(
+            repo_root, repo_root_resolved, known_hashes, dirty_targets
+        )
+        if fast is not None:
+            hashes, paths, stats, rel_paths = fast
+            if not rel_paths:
+                return hashes, paths, stats
+        else:
+            rel_paths = _iter_git_paths_fast(repo_root, repo_root_resolved, config_paths_out) or [
+                (posix_rel(fp, repo_root), fp) for fp in iter_source_files(repo_root)
+            ]
+    else:
+        maybe_rel_paths = (
+            prelisted_rel_paths
+            if prelisted_rel_paths is not None
+            else _iter_git_paths_fast(repo_root, repo_root_resolved, config_paths_out)
+        )
+        rel_paths = (
+            maybe_rel_paths
+            if maybe_rel_paths is not None
+            else [(posix_rel(fp, repo_root), fp) for fp in iter_source_files(repo_root)]
+        )
     want_bytes = bytes_out is not None
     def _hash_chunk(
         chunk: list[tuple[str, Path]],

@@ -74,6 +74,7 @@ def resolve_incremental(
     old_flags: dict[str, int],
     *,
     prior_config_matches: bool,
+    known_config_files: set[str] | None = None,
 ) -> tuple[ResolutionResult, OwnershipIndex, dict[str, Any] | None] | None:
     """Resolve only the dirty scope without materializing untouched FileFacts."""
     changed_set = changed | deleted
@@ -87,9 +88,9 @@ def resolve_incremental(
         or prior_res.db_edge_range is None
     ):
         return None
-    all_py = all(f.endswith(".py") for f in changed_set)
-    all_ts = all(f.endswith(ALL_TS_EXTENSIONS) for f in changed_set)
-    if not (all_py or all_ts):
+    has_py = any(f.endswith(".py") for f in changed_set)
+    has_ts = any(f.endswith(ALL_TS_EXTENSIONS) for f in changed_set)
+    if not all(f.endswith(".py") or f.endswith(ALL_TS_EXTENSIONS) for f in changed_set):
         return None
     non_struct_disq = DISQUALIFYING_FLAGS & ~FLAG_STRUCTURED
     for f in changed_set:
@@ -130,8 +131,8 @@ def resolve_incremental(
     need_fastapi, need_nextjs, need_db = resolve_domain_flags(
         changed_set,
         deleted,
-        all_py,
-        all_ts,
+        has_py,
+        has_ts,
         prior_res,
         old_flags,
         file_facts,
@@ -139,11 +140,16 @@ def resolve_incremental(
     )
     from blastradius.incremental_helpers import collect_py_scoped_roots
 
+    known_all = (
+        (set(current_hashes) | known_config_files)
+        if known_config_files is not None
+        else None
+    )
     py_scoped_roots, has_src_pkg, all_mod_index = collect_py_scoped_roots(
-        repo_root, file_facts, current_hashes
+        repo_root, file_facts, current_hashes, known_files=known_all
     )
 
-    ts_configs = _load_ts_path_config(repo_root)
+    ts_configs = _load_ts_path_config(repo_root, known_files=known_all)
     if isinstance(file_facts, (LazyFileFactsMap, OverlayFactsMap)):
         # Closure distributes over seed union. Visit shared package trees only once.
         seeds = set(recompute_files)
@@ -188,7 +194,7 @@ def resolve_incremental(
     candidate_targets = updated_candidate_targets(
         prior_res.candidate_targets, changed_set, deleted, file_facts
     )
-    contexts = build_contexts(repo_root, scoped_facts)
+    contexts = build_contexts(repo_root, scoped_facts, known_files=known_all)
     with TRACE.stage("import_binding"):
         import_map, new_reexports, warnings = _build_import_map(
             scoped_facts, module_index, qualified_index,

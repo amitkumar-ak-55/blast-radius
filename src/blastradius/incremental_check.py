@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,7 @@ class GraphlessCheckState:
     base_sources: dict[str, str]
     stale: list[dict[str, str]]
     targets: set[str]
+    known_config_files: frozenset[str] = frozenset()
 
 
 def prepare_graphless_check_state(
@@ -63,6 +65,7 @@ def prepare_graphless_check_state(
     load_head_source: Any,
     *,
     persist_cache: bool = True,
+    status_verified: bool = False,
 ) -> GraphlessCheckState | None:
     """Build a graphless incremental check state from SQLite cache, or return None."""
     import shutil
@@ -104,15 +107,34 @@ def prepare_graphless_check_state(
 
     prelisted_cfg: list[Path] = []
     raw_sources: dict[str, bytes] = {}
+    dirty_targets = set(targets) if status_verified else None
     with TRACE.stage("source_hashing"):
         current_hashes, path_map, _ = collect_current_file_states(
-            repo_root, bytes_out=raw_sources, known_hashes=base_hashes,
+            repo_root,
+            bytes_out=raw_sources,
+            known_hashes=base_hashes,
             config_paths_out=prelisted_cfg,
+            dirty_targets=dirty_targets,
         )
     with TRACE.stage("configuration_hashing"):
-        current_config_hashes = collect_config_hashes(
-            repo_root, prelisted_configs=prelisted_cfg or None
-        )
+        cached_cfg_hashes = head_meta.get("config_hashes")
+        if (
+            dirty_targets is not None
+            and isinstance(cached_cfg_hashes, dict)
+            and len(base_hashes) > 200
+            and not any(
+                t.rsplit("/", 1)[-1] in ("package.json", "pyproject.toml", "Dockerfile")
+                or t.rsplit("/", 1)[-1].startswith(
+                    ("Dockerfile.", "tsconfig", "jsconfig", "vite.config.", "next.config.")
+                )
+                for t in dirty_targets
+            )
+        ):
+            current_config_hashes = {str(k): str(v) for k, v in cached_cfg_hashes.items()}
+        else:
+            current_config_hashes = collect_config_hashes(
+                repo_root, prelisted_configs=prelisted_cfg or None
+            )
     config_digest = digest_pairs(current_config_hashes.items())
     prior_config_matches = head_meta.get("config_digest") == config_digest
     changed, deleted = get_stale_files(base_hashes, current_hashes)
@@ -123,6 +145,39 @@ def prepare_graphless_check_state(
         prior_hashes, disk_warnings, db_path,
         contract_files=disk_contracts, file_flags=disk_flags, repo_root=repo_root,
     )
+    with ExitStack() as _ro_stack:
+        _ro_stack.enter_context(sqlite_facts.scoped_ro())
+        return _prepare_graphless_with_facts(
+            repo_root, targets, load_head_source,
+            sqlite_facts=sqlite_facts, head_meta=head_meta, base_hashes=base_hashes,
+            sqlite_diff=sqlite_diff, disk_stale=disk_stale, disk_flags=disk_flags,
+            current_hashes=current_hashes, path_map=path_map, raw_sources=raw_sources,
+            current_config_hashes=current_config_hashes, config_digest=config_digest,
+            prior_config_matches=prior_config_matches, changed=changed, deleted=deleted,
+        )
+
+
+def _prepare_graphless_with_facts(
+    repo_root: Path,
+    targets: set[str],
+    load_head_source: Any,
+    *,
+    sqlite_facts: LazyFileFactsMap,
+    head_meta: dict[str, Any],
+    base_hashes: dict[str, str],
+    sqlite_diff: set[str],
+    disk_stale: dict[str, str],
+    disk_flags: dict[str, int],
+    current_hashes: dict[str, str],
+    path_map: dict[str, Path],
+    raw_sources: dict[str, bytes],
+    current_config_hashes: dict[str, str],
+    config_digest: str,
+    prior_config_matches: bool,
+    changed: set[str],
+    deleted: set[str],
+) -> GraphlessCheckState | None:
+    facts_digest = digest_pairs(base_hashes.items())
     base_overrides: dict[str, FileFacts] = {}
     base_deleted: set[str] = set()
     head_flags = dict(disk_flags)
@@ -172,7 +227,7 @@ def prepare_graphless_check_state(
 
     facts_digest = digest_pairs(base_hashes.items())
     has_fastapi_const_risk = any(fl & FLAG_FASTAPI for fl in head_flags.values()) and any(
-        curr_facts[f].assignments or base_facts[f].assignments
+        curr_facts[f].assignments != base_facts[f].assignments
         for f in changed
         if f in curr_facts and f in base_facts
     )
@@ -245,7 +300,46 @@ def prepare_graphless_check_state(
         and all(ts_outgoing_surface_only(curr_facts[f], base_facts[f]) for f in changed)
     )
 
-    fast_no_inc = skip_eligible or fastapi_only or sig_only_py or ts_only_props or ts_outgoing
+    mixed_http_only = (
+        prior_config_matches
+        and not deleted
+        and len(changed) <= 50
+        and any(f.endswith(".py") for f in changed)
+        and any(f.endswith(ts_exts) for f in changed)
+        and all(f.endswith(".py") or f.endswith(ts_exts) for f in changed)
+        and all(f in base_facts and not is_special_file(f) for f in changed)
+        and not any(
+            (head_flags.get(f, 0) | compute_facts_flags(f, curr_facts[f]))
+            & (FLAG_SYS_PATH | FLAG_REEXPORT)
+            for f in changed
+        )
+        and not has_fastapi_const_risk
+        and all(
+            (
+                py_consumer_bindings_compatible(curr_facts[f], base_facts[f])
+                and curr_facts[f].pydantic_models == base_facts[f].pydantic_models
+                and not (
+                    ((head_flags.get(f, 0) | compute_facts_flags(f, curr_facts[f])) & FLAG_ENV)
+                    and curr_facts[f].env_refs != base_facts[f].env_refs
+                )
+            )
+            if f.endswith(".py")
+            else (
+                ts_graph_surface_unchanged(curr_facts[f], base_facts[f])
+                or ts_outgoing_surface_only(curr_facts[f], base_facts[f])
+            )
+            for f in changed
+        )
+    )
+
+    fast_no_inc = (
+        skip_eligible
+        or fastapi_only
+        or sig_only_py
+        or ts_only_props
+        or ts_outgoing
+        or mixed_http_only
+    )
     with TRACE.stage("resolved_snapshot_restoration"):
         try:
             loaded_base = load_resolved_snapshot(
@@ -280,13 +374,50 @@ def prepare_graphless_check_state(
         else:
             curr_res = update_outgoing_state_for_changed(curr_facts, base_res, changed, repo_root)
     elif fastapi_only and not has_newly_resolved_import(base_res, changed, curr_facts, base_facts):
-        curr_res = reconcile_fastapi_only(curr_facts, base_res, head_flags, changed, repo_root)
+        curr_res = reconcile_fastapi_only(
+            curr_facts,
+            base_res,
+            head_flags,
+            changed,
+            repo_root,
+            known_config_files=current_config_hashes,
+        )
     elif sig_only_py and not has_newly_resolved_import(base_res, changed, curr_facts, base_facts):
         curr_res = base_res
     elif ts_only_props:
         curr_res = base_res
     elif ts_outgoing and not has_newly_resolved_import(base_res, changed, curr_facts, base_facts):
-        curr_res = reconcile_ts_outgoing_only(curr_facts, base_res, changed, repo_root)
+        curr_res = reconcile_ts_outgoing_only(
+            curr_facts,
+            base_res,
+            changed,
+            repo_root,
+            known_config_files=current_config_hashes,
+        )
+    elif mixed_http_only and not has_newly_resolved_import(
+        base_res, changed, curr_facts, base_facts
+    ):
+        py_changed = {f for f in changed if f.endswith(".py")}
+        ts_changed = {f for f in changed if f.endswith(ts_exts)}
+        step_res = base_res
+        if any(not fastapi_surface_unchanged(curr_facts[f], base_facts[f]) for f in py_changed):
+            step_res = reconcile_fastapi_only(
+                curr_facts,
+                step_res,
+                head_flags,
+                py_changed,
+                repo_root,
+                known_config_files=current_config_hashes,
+            )
+        if ts_changed:
+            step_res = reconcile_ts_outgoing_only(
+                curr_facts,
+                step_res,
+                ts_changed,
+                repo_root,
+                known_config_files=current_config_hashes,
+            )
+        curr_res = step_res
     else:
         if fast_no_inc:
             loaded_full = load_resolved_snapshot(
@@ -302,6 +433,7 @@ def prepare_graphless_check_state(
                 repo_root, curr_facts, base_res, base_ownership, None,
                 changed, deleted, current_hashes, head_flags,
                 prior_config_matches=prior_config_matches,
+                known_config_files=set(current_config_hashes),
             )
         if inc is None:
             sqlite_facts.close()
@@ -317,4 +449,5 @@ def prepare_graphless_check_state(
         curr_facts=curr_facts, curr_res=curr_res, curr_ownership=curr_ownership,
         base_facts=base_facts, base_res=base_res, base_ownership=base_ownership,
         base_sources=base_sources, stale=stale, targets=targets | changed | deleted,
+        known_config_files=frozenset(current_config_hashes),
     )

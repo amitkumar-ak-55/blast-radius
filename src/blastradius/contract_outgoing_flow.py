@@ -147,10 +147,17 @@ def _visit_expr_calls(
                 if b is not None:
                     if b[0] == "mod":
                         out.append((node, enclosing, "sym", b[1], chain[-1]))
+                    elif b[0] == "sym":
+                        out.append((node, enclosing, "sym", b[1], f"{b[2]}.{chain[-1]}"))
                     elif b[0] == "ambig":
                         out.append((node, enclosing, "ambig", "", b[1]))
                     elif b[0] == "del":
                         out.append((node, enclosing, "del", "", "deleted_binding"))
+                elif len(chain) >= 3:
+                    mod_prefix = ".".join(chain[:-2])
+                    mb = env.get(mod_prefix)
+                    if mb is not None and mb[0] == "mod":
+                        out.append((node, enclosing, "sym", mb[1], f"{chain[-2]}.{chain[-1]}"))
         else:
             _visit_expr_calls(fn, env, enclosing, out)
         for a in node.args:
@@ -224,7 +231,10 @@ def _walk_stmt_list(
                 _visit_expr_calls(dec, env, enclosing, out)
             for b in (*s.bases, *(kw.value for kw in s.keywords)):
                 _visit_expr_calls(b, env, enclosing, out)
-            env[s.name] = ("local", "", "")
+            if not enclosing and local_defs and s.name in local_defs:
+                env[s.name] = ("sym", local_defs[s.name], s.name)
+            else:
+                env[s.name] = ("local", "", "")
             next_enc = f"{enclosing}.{s.name}" if enclosing else s.name
             _walk_stmt_list(s.body, dict(env), next_enc, out, local_defs)
         elif isinstance(s, ast.Assign):

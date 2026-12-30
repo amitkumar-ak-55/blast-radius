@@ -107,7 +107,6 @@ def _trace_ts_target(
 ) -> tuple[str, str]:
     """Follow TS barrel re-exports (named & star) to the defining file when present."""
     cur_file, cur_sym = start_file, orig
-    seen: set[tuple[str, str]] = {(cur_file, cur_sym)}
     mod_cache = ts_mod_cache if ts_mod_cache is not None else {}
 
     def _res_ts(sf: str, mod: str) -> str | None:
@@ -117,46 +116,42 @@ def _trace_ts_target(
             mod_cache[ck] = _resolve_ts_module_file(sf, mod, facts_map, ts_configs)
         return mod_cache[ck]
 
-    for _ in range(6):
-        cf = facts_map.get(cur_file)
-        if cf is None:
-            break
-        if cur_sym == "default":
-            if cf.default_export is not None:
-                return cur_file, cf.default_export
-            # Check `export { Foo as default } from "./Foo"`
-        elif any(d.name == cur_sym for d in cf.definitions):
-            break
-        moved = False
-        for rx in cf.reexports:
-            tgt = _res_ts(cur_file, rx.module)
-            if tgt is None:
+    # Multi-hop BFS across named & star barrel re-exports so multi-branch `export *`
+    # chains find the actual defining module without stopping on unrelated branches.
+    def _bfs_star(start: str, sym: str) -> tuple[str, str] | None:
+        from collections import deque
+
+        q: deque[tuple[str, str, int]] = deque([(start, sym, 0)])
+        vis: set[tuple[str, str]] = {(start, sym)}
+        while q:
+            cf_path, s_name, depth = q.popleft()
+            if depth >= 6:
                 continue
-            for nm, al in rx.names:
-                if nm != "*" and (al or nm) == cur_sym and (tgt, nm) not in seen:
-                    seen.add((tgt, nm))
-                    cur_file, cur_sym = tgt, nm
-                    moved = True
-                    break
-            if moved:
-                break
-        if moved:
-            continue
-        # Follow `export * from "./X"` when X defines or re-exports cur_sym.
-        for rx in cf.reexports:
-            if not any(nm == "*" and al is None for nm, al in rx.names):
+            cf_obj = facts_map.get(cf_path)
+            if cf_obj is None:
                 continue
-            tgt = _res_ts(cur_file, rx.module)
-            if tgt is None or tgt not in facts_map or (tgt, cur_sym) in seen:
-                continue
-            tfacts = facts_map[tgt]
-            if any(d.name == cur_sym for d in tfacts.definitions) or tfacts.reexports:
-                seen.add((tgt, cur_sym))
-                cur_file = tgt
-                moved = True
-                break
-        if not moved:
-            break
+            if s_name == "default" and cf_obj.default_export is not None:
+                return cf_path, cf_obj.default_export
+            if s_name != "default" and any(d.name == s_name for d in cf_obj.definitions):
+                return cf_path, s_name
+            for rx in cf_obj.reexports:
+                tgt = _res_ts(cf_path, rx.module)
+                if tgt is None or tgt not in facts_map:
+                    continue
+                for nm, al in rx.names:
+                    if nm == "*" and al is None:
+                        if (tgt, s_name) not in vis:
+                            vis.add((tgt, s_name))
+                            q.append((tgt, s_name, depth + 1))
+                    elif nm != "*" and (al or nm) == s_name:
+                        if (tgt, nm) not in vis:
+                            vis.add((tgt, nm))
+                            q.append((tgt, nm, depth + 1))
+        return None
+
+    resolved = _bfs_star(cur_file, cur_sym)
+    if resolved is not None:
+        cur_file, cur_sym = resolved
     if cur_file in facts_map and cur_sym == "default":
         cur_sym = facts_map[cur_file].default_export or "default"
     return cur_file, cur_sym

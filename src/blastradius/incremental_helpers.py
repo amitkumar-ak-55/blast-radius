@@ -238,6 +238,8 @@ def collect_py_scoped_roots(
     repo_root: Path,
     file_facts: Mapping[str, FileFacts],
     current_hashes: Mapping[str, str],
+    *,
+    known_files: Any = None,
 ) -> tuple[list[tuple[str, str]], bool, dict[str, str]]:
     """Collect Python root evidences (pyproject, Dockerfile, sys.path) and module index."""
     from blastradius.python_root_evidence import (
@@ -257,7 +259,10 @@ def collect_py_scoped_roots(
 
     root_resolved = repo_root.resolve()
     cfg_files = _iter_contained_files(
-        root_resolved, frozenset({"pyproject.toml", "Dockerfile"}), prefixes=("Dockerfile.",)
+        root_resolved,
+        frozenset({"pyproject.toml", "Dockerfile"}),
+        prefixes=("Dockerfile.",),
+        known_files=known_files,
     )
     py_evs, _, _ = _discover_pyproject_roots(
         root_resolved, files=[p for p in cfg_files if p.name == "pyproject.toml"]

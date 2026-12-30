@@ -98,6 +98,41 @@ class _PySig:
     required_kwonly: frozenset[str]
 
 
+def _py_method_kind(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    """Return ``'instance'``, ``'classmethod'``, ``'staticmethod'``, or None if ineligible."""
+    if not node.decorator_list:
+        return "instance"
+    if len(node.decorator_list) == 1 and isinstance(node.decorator_list[0], ast.Name):
+        dec = node.decorator_list[0].id
+        if dec in ("classmethod", "staticmethod"):
+            return dec
+    return None
+
+
+def _build_py_sig(
+    node: ast.FunctionDef | ast.AsyncFunctionDef, *, strip_first: bool = False
+) -> tuple[_PySig | None, str | None]:
+    args = node.args
+    if args.vararg is not None or args.kwarg is not None:
+        return None, "variadic_signature"
+    posonly = tuple(a.arg for a in args.posonlyargs)
+    pos_or_kw = tuple(a.arg for a in args.args)
+    if strip_first:
+        if posonly:
+            posonly = posonly[1:]
+        elif pos_or_kw:
+            pos_or_kw = pos_or_kw[1:]
+        else:
+            return None, "missing_implicit_receiver"
+    kwonly = tuple(a.arg for a in args.kwonlyargs)
+    total_pos = len(posonly) + len(pos_or_kw)
+    req_pos = max(0, total_pos - len(args.defaults))
+    req_kw = frozenset(
+        kw.arg for kw, d in zip(args.kwonlyargs, args.kw_defaults, strict=True) if d is None
+    )
+    return _PySig(posonly, pos_or_kw, kwonly, req_pos, req_kw), None
+
+
 def _extract_py_sigs(source: str) -> tuple[dict[str, _PySig], dict[str, str]]:
     sigs: dict[str, _PySig] = {}
     inelig: dict[str, str] = {}
@@ -105,32 +140,109 @@ def _extract_py_sigs(source: str) -> tuple[dict[str, _PySig], dict[str, str]]:
         tree = ast.parse(source)
     except SyntaxError:
         return sigs, inelig
-    seen: set[str] = set()
+    seen_funcs: set[str] = set()
+    seen_classes: set[str] = set()
     for node in tree.body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        name = node.name
-        if name in seen:
-            inelig[name] = "multiple_definitions"
-            sigs.pop(name, None)
-            continue
-        seen.add(name)
-        if node.decorator_list:
-            inelig[name] = "decorated_function"
-            continue
-        args = node.args
-        if args.vararg is not None or args.kwarg is not None:
-            inelig[name] = "variadic_signature"
-            continue
-        posonly = tuple(a.arg for a in args.posonlyargs)
-        pos_or_kw = tuple(a.arg for a in args.args)
-        kwonly = tuple(a.arg for a in args.kwonlyargs)
-        req_pos = len(posonly) + len(pos_or_kw) - len(args.defaults)
-        req_kw = frozenset(
-            kw.arg for kw, d in zip(args.kwonlyargs, args.kw_defaults, strict=True) if d is None
-        )
-        sigs[name] = _PySig(posonly, pos_or_kw, kwonly, req_pos, req_kw)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            name = node.name
+            if name in seen_funcs:
+                inelig[name] = "multiple_definitions"
+                sigs.pop(name, None)
+                continue
+            seen_funcs.add(name)
+            if node.decorator_list:
+                inelig[name] = "decorated_function"
+                continue
+            sig, err = _build_py_sig(node, strip_first=False)
+            if err is not None or sig is None:
+                inelig[name] = err or "variadic_signature"
+                continue
+            sigs[name] = sig
+        elif isinstance(node, ast.ClassDef):
+            cls_name = node.name
+            if cls_name in seen_classes:
+                for k in [k for k in sigs if k.startswith(f"{cls_name}.")]:
+                    inelig[k] = "multiple_definitions"
+                    sigs.pop(k, None)
+                continue
+            seen_classes.add(cls_name)
+            seen_methods: set[str] = set()
+            for stmt in node.body:
+                if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                qname = f"{cls_name}.{stmt.name}"
+                if stmt.name in seen_methods:
+                    inelig[qname] = "multiple_definitions"
+                    sigs.pop(qname, None)
+                    continue
+                seen_methods.add(stmt.name)
+                mkind = _py_method_kind(stmt)
+                if mkind is None:
+                    inelig[qname] = "decorated_function"
+                    continue
+                sig, err = _build_py_sig(stmt, strip_first=(mkind != "staticmethod"))
+                if err is not None or sig is None:
+                    inelig[qname] = err or "variadic_signature"
+                    continue
+                sigs[qname] = sig
     return sigs, inelig
+
+
+def _extract_py_class_hierarchy(
+    source: str,
+) -> dict[str, tuple[tuple[str, ...], set[str]]]:
+    """Return ``{ClassName: (base_chains, defined_method_names)}`` for top-level classes."""
+    from blastradius.contract_outgoing_extra import dotted_attr_chain
+
+    out: dict[str, tuple[tuple[str, ...], set[str]]] = {}
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return out
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        bases: list[str] = []
+        for b in node.bases:
+            if isinstance(b, ast.Name):
+                bases.append(b.id)
+            elif isinstance(b, ast.Attribute):
+                ch = dotted_attr_chain(b)
+                if ch is not None:
+                    bases.append(".".join(ch))
+        methods = {
+            st.name
+            for st in node.body
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        out[node.name] = (tuple(bases), methods)
+    return out
+
+
+def _resolve_prod_inherited_method(
+    cls_name: str,
+    method_name: str,
+    prod_hier: Mapping[str, tuple[tuple[str, ...], set[str]]],
+    known_names: set[str],
+) -> str | None:
+    """Resolve ``cls_name.method_name`` inside ``producer_file``, respecting overrides."""
+    direct = f"{cls_name}.{method_name}"
+    if direct in known_names:
+        return direct
+    cur = cls_name
+    seen: set[str] = set()
+    while cur in prod_hier and cur not in seen:
+        seen.add(cur)
+        bases, methods = prod_hier[cur]
+        if method_name in methods:
+            cand = f"{cur}.{method_name}"
+            return cand if cand in known_names else None
+        if len(bases) != 1:
+            return None
+        cur = bases[0]
+        if f"{cur}.{method_name}" in known_names:
+            return f"{cur}.{method_name}"
+    return None
 
 
 def _binds_cleanly(sig: _PySig, pos_count: int, kw_names: tuple[str, ...]) -> tuple[bool, str]:
@@ -306,6 +418,7 @@ def check_python_signature_contracts(
     from blastradius.contract_outgoing_extra import (
         iter_python_calls_with_scope,
         match_call_target,
+        match_class_receiver_call,
         module_unsafe_binding,
     )
     from blastradius.contract_outgoing_flow import inspect_py_producer_surface
@@ -314,6 +427,10 @@ def check_python_signature_contracts(
     new_sigs, new_inelig, new_non_sig, new_dyn = inspect_py_producer_surface(
         new_src, producer_file
     )
+    old_hier = _extract_py_class_hierarchy(old_src)
+    new_hier = _extract_py_class_hierarchy(new_src)
+    known_old_names = set(old_sigs) | set(old_inelig)
+    known_all_names = set(old_sigs) | set(new_sigs) | set(old_inelig) | set(new_inelig)
     findings: list[ContractFinding] = []
     for cfile, csrc in sorted(consumer_sources.items()):
         matching = {
@@ -329,6 +446,7 @@ def check_python_signature_contracts(
             tree = ast.parse(csrc)
         except SyntaxError:
             continue
+        cons_hier = _extract_py_class_hierarchy(csrc)
         check_roots = set(matching) | {
             p.split(".", 1)[0] for p, tgt in mod_map.items() if tgt == producer_file
         }
@@ -344,6 +462,7 @@ def check_python_signature_contracts(
             except SyntaxError:
                 old_tree = None
             if old_tree is not None:
+                o_cons_hier = _extract_py_class_hierarchy(old_csrc)
                 o_matching = {
                     loc: orig
                     for loc, (tgt, orig) in (
@@ -363,12 +482,28 @@ def check_python_signature_contracts(
                 for onode, oscope, olocal in o_calls:
                     ohit = match_call_target(onode, olocal, o_matching, o_mod_map, producer_file)
                     if ohit is None:
+                        ohit = match_class_receiver_call(
+                            onode, oscope, o_matching, o_mod_map, producer_file, o_cons_hier
+                        )
+                    if ohit is None:
                         continue
                     oloc, oorig = ohit
+                    if "." in oorig:
+                        ocls, _, ometh = oorig.partition(".")
+                        resolved_oorig = _resolve_prod_inherited_method(
+                            ocls, ometh, old_hier, known_old_names
+                        )
+                        if resolved_oorig is None:
+                            continue
+                        oorig = resolved_oorig
                     has_ou = any(isinstance(a, ast.Starred) for a in onode.args) or any(
                         k.arg is None for k in onode.keywords
                     )
-                    if o_unsafe.get(oloc) is None and not has_ou and oorig in old_sigs:
+                    if (
+                        (oloc == "" or o_unsafe.get(oloc) is None)
+                        and not has_ou
+                        and oorig in old_sigs
+                    ):
                         okws = tuple(k.arg for k in onode.keywords if k.arg is not None)
                         ok_old, _ = _binds_cleanly(old_sigs[oorig], len(onode.args), okws)
                         if not ok_old:
@@ -377,14 +512,30 @@ def check_python_signature_contracts(
         for node, scope, local_sc in calls:
             hit = match_call_target(node, local_sc, matching, mod_map, producer_file)
             if hit is None:
+                hit = match_class_receiver_call(
+                    node, scope, matching, mod_map, producer_file, cons_hier
+                )
+            if hit is None:
                 continue
             loc, orig = hit
+            if "." in orig:
+                cls_nm, _, meth_nm = orig.partition(".")
+                resolved_orig = _resolve_prod_inherited_method(
+                    cls_nm, meth_nm, new_hier if new_hier else old_hier, known_all_names
+                )
+                if resolved_orig is None:
+                    resolved_orig = _resolve_prod_inherited_method(
+                        cls_nm, meth_nm, old_hier, known_all_names
+                    )
+                if resolved_orig is None:
+                    continue
+                orig = resolved_orig
             ln = getattr(node, "lineno", 0)
             ev = {"function": orig, "producer_file": producer_file}
             has_unp = any(isinstance(a, ast.Starred) for a in node.args) or any(
                 k.arg is None for k in node.keywords
             )
-            if unsafe.get(loc) is not None:
+            if loc and unsafe.get(loc) is not None:
                 rsn = unsafe[loc] or "unsafe_binding"
                 findings.append(
                     ContractFinding("python_signature", "indeterminate", cfile, ln, rsn, ev)

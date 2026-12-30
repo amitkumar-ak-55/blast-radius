@@ -380,7 +380,7 @@ def run_repo_contract_checks(
         assess_removed_python_dependencies as _assess_removed_deps,
     )
     from blastradius.http_wrapper_trace import trace_http_wrapper_calls
-    from blastradius.indexer import ContractEndpoint, index_repo
+    from blastradius.indexer import index_repo
     from blastradius.resolver import (
         _load_ts_path_config,
         _resolve_ts_module_file,
@@ -423,7 +423,11 @@ def run_repo_contract_checks(
         from blastradius.incremental_check import prepare_graphless_check_state
 
         gl_state = prepare_graphless_check_state(
-            repo_root, targets, _load_git_head_source, persist_cache=persist_cache
+            repo_root,
+            targets,
+            _load_git_head_source,
+            persist_cache=persist_cache,
+            status_verified=pre_git_checked and not pre_git_discovery_failed,
         )
 
     if gl_state is not None:
@@ -453,6 +457,93 @@ def run_repo_contract_checks(
         unknown_scope = len(stale)
         unreadable_findings = []
         discovery_failed = baseline_dir is not None and not baseline_dir.is_dir()
+    from contextlib import ExitStack
+
+    with ExitStack() as _ro_stack:
+        if hasattr(curr_facts, "scoped_ro"):
+            _ro_stack.enter_context(curr_facts.scoped_ro())
+        if gl_state is not None and hasattr(gl_state.base_facts, "scoped_ro"):
+            _ro_stack.enter_context(gl_state.base_facts.scoped_ro())
+        return _run_contract_checks_body(
+            repo_root=repo_root,
+            persist_cache=persist_cache,
+            gl_state=gl_state,
+            curr_facts=curr_facts,
+            curr_res=curr_res,
+            ownership=ownership,
+            base_facts=base_facts,
+            base_res=base_res if gl_state is not None else None,
+            base_ownership=base_ownership if gl_state is not None else None,
+            base_sources=base_sources,
+            targets=targets,
+            base_root=base_root,
+            unknown_scope=unknown_scope,
+            unreadable_findings=unreadable_findings,
+            discovery_failed=discovery_failed,
+            pre_git_checked=pre_git_checked,
+            pre_git_discovery_failed=pre_git_discovery_failed,
+            TRACE=TRACE,
+            baseline_sources=baseline_sources,
+            baseline_dir=baseline_dir,
+            read_contained_config_bytes=read_contained_config_bytes,
+            ContractFinding=ContractFinding,
+            check_http_contract_diffs=check_http_contract_diffs,
+            check_jsx_prop_contracts=check_jsx_prop_contracts,
+            check_python_signature_contracts=check_python_signature_contracts,
+            assess_removed_deps=_assess_removed_deps,
+            trace_http_wrapper_calls=trace_http_wrapper_calls,
+            index_repo=index_repo,
+            load_ts_path_config=_load_ts_path_config,
+            resolve_ts_module_file=_resolve_ts_module_file,
+            resolve_references=resolve_references,
+            build_ownership_index=build_ownership_index,
+            load_head_resolved_snapshot=load_head_resolved_snapshot,
+            collect_config_hashes=_collect_config_hashes,
+            digest_pairs=_digest_pairs,
+            cached_graph_state=cached_graph_state,
+        )
+
+
+def _run_contract_checks_body(**kw: Any) -> dict[str, Any]:
+    from blastradius.contract_checks import ContractFinding, summarize_contract_findings
+    from blastradius.indexer import ContractEndpoint
+    from blastradius.ts_sig_contract_checks import check_ts_function_signature_contracts
+
+    repo_root = kw["repo_root"]
+    persist_cache = kw["persist_cache"]
+    gl_state = kw["gl_state"]
+    curr_facts = kw["curr_facts"]
+    curr_res = kw["curr_res"]
+    ownership = kw["ownership"]
+    base_facts = kw["base_facts"]
+    base_res = kw["base_res"]
+    base_ownership = kw["base_ownership"]
+    base_sources = kw["base_sources"]
+    targets = kw["targets"]
+    base_root = kw["base_root"]
+    unknown_scope = kw["unknown_scope"]
+    unreadable_findings = kw["unreadable_findings"]
+    discovery_failed = kw["discovery_failed"]
+    pre_git_checked = kw["pre_git_checked"]
+    pre_git_discovery_failed = kw["pre_git_discovery_failed"]
+    TRACE = kw["TRACE"]
+    baseline_sources = kw["baseline_sources"]
+    baseline_dir = kw["baseline_dir"]
+    read_contained_config_bytes = kw["read_contained_config_bytes"]
+    check_http_contract_diffs = kw["check_http_contract_diffs"]
+    check_jsx_prop_contracts = kw["check_jsx_prop_contracts"]
+    check_python_signature_contracts = kw["check_python_signature_contracts"]
+    _assess_removed_deps = kw["assess_removed_deps"]
+    trace_http_wrapper_calls = kw["trace_http_wrapper_calls"]
+    index_repo = kw["index_repo"]
+    _load_ts_path_config = kw["load_ts_path_config"]
+    _resolve_ts_module_file = kw["resolve_ts_module_file"]
+    resolve_references = kw["resolve_references"]
+    build_ownership_index = kw["build_ownership_index"]
+    load_head_resolved_snapshot = kw["load_head_resolved_snapshot"]
+    _collect_config_hashes = kw["collect_config_hashes"]
+    _digest_pairs = kw["digest_pairs"]
+    cached_graph_state = kw["cached_graph_state"]
     if baseline_dir is not None and baseline_dir.is_dir():
         base_root = baseline_dir
         base_facts = index_repo(baseline_dir)
@@ -537,7 +628,14 @@ def run_repo_contract_checks(
     from blastradius.contract_outgoing import check_python_outgoing_contracts
     from blastradius.contract_outgoing_extra import collect_client_endpoints
 
-    ts_configs = _load_ts_path_config(repo_root)
+    ts_configs = _load_ts_path_config(
+        repo_root,
+        known_files=(
+            (set(curr_facts) | set(gl_state.known_config_files))
+            if gl_state is not None and gl_state.known_config_files
+            else None
+        ),
+    )
     with TRACE.stage("filefacts_hydration_and_http_surface"):
         curr_server_eps = mounted_server_endpoints(
             _contract_fact_values(curr_facts), curr_res.resolved_routes
@@ -737,6 +835,11 @@ def run_repo_contract_checks(
     ts_ns_components: dict[str, dict[str, tuple[str, str]]] = {}
     extra_jsx_producers: set[str] = set()
     needed_unchanged_jsx_prods: set[str] = set()
+    extra_ts_fn_producers: set[str] = set()
+    needed_unchanged_ts_fn_prods: set[str] = set()
+    changed_ts_fn: set[str] = set()
+    all_ts_fn_producers: set[str] = set()
+    _ts_fn_exts = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
     changed_py: set[str] = set()
     changed_jsx: set[str] = set()
     if base_sources or (targets & set(curr_facts)):
@@ -746,6 +849,14 @@ def run_repo_contract_checks(
             candidate_files = collect_contract_candidate_files(
                 targets, base_sources, curr_res, base_res, curr_file_keys, curr_facts=curr_facts
             )
+        if hasattr(curr_facts, "prefetch"):
+            curr_facts.prefetch(sorted(candidate_files & curr_file_keys))
+        if (
+            base_facts is not None
+            and base_facts is not curr_facts
+            and hasattr(base_facts, "prefetch")
+        ):
+            base_facts.prefetch(sorted(candidate_files & set(base_facts)))
         aliases_by_file = _collect_import_aliases(
             curr_facts,
             curr_res,
@@ -775,7 +886,16 @@ def run_repo_contract_checks(
             else {}
         )
         if base_facts is not None and base_res is not None:
-            if base_res is curr_res and not deleted_files:
+            if (
+                not deleted_files
+                and (
+                    base_res is curr_res
+                    or (
+                        curr_res.core_edge_end == base_res.core_edge_end
+                        and curr_res.reexport_aliases == base_res.reexport_aliases
+                    )
+                )
+            ):
                 base_chg_al = _collect_import_aliases(
                     base_facts,
                     base_res,
@@ -807,12 +927,21 @@ def run_repo_contract_checks(
         base_ts_targets = {f for f in base_sources if f.endswith((".ts", ".tsx", ".d.ts"))}
         changed_py = {r for r in (set(base_sources) | targets) if r.endswith(".py")}
         changed_jsx = {r for r in (set(base_sources) | targets) if r.endswith((".tsx", ".jsx"))}
+        changed_ts_fn = {
+            r
+            for r in (set(base_sources) | targets)
+            if r.endswith(_ts_fn_exts) and not r.endswith(".d.ts")
+        }
         if base_ts_targets:
             reach_ts = set(base_ts_targets)
-            for _ in range(3):
+            for _ in range(5):
                 added_ts: set[str] = set()
                 for prod in sorted(candidate_files & curr_file_keys):
-                    if not prod.endswith((".ts", ".tsx", ".jsx")) or prod in reach_ts:
+                    if (
+                        not prod.endswith(_ts_fn_exts)
+                        or prod.endswith(".d.ts")
+                        or prod in reach_ts
+                    ):
                         continue
                     cfacts = curr_facts[prod]
                     if any(
@@ -826,16 +955,19 @@ def run_repo_contract_checks(
                         for imp in (*cfacts.imports, *cfacts.reexports)
                     ):
                         added_ts.add(prod)
+                        if prod not in changed_ts_fn:
+                            extra_ts_fn_producers.add(prod)
                         if prod.endswith((".tsx", ".jsx")) and prod not in changed_jsx:
                             extra_jsx_producers.add(prod)
                 if not added_ts:
                     break
                 reach_ts.update(added_ts)
         all_jsx_producers = changed_jsx | extra_jsx_producers
+        all_ts_fn_producers = changed_ts_fn | extra_ts_fn_producers
 
         needed_py: set[str] = set(changed_py)
         needed_unchanged_py_prods: set[str] = set()
-        needed_ts_consumers: set[str] = set(all_jsx_producers)
+        needed_ts_consumers: set[str] = set(all_jsx_producers) | set(all_ts_fn_producers)
         for cfile, mp in aliases_by_file.items():
             if cfile not in curr_facts:
                 continue
@@ -845,21 +977,48 @@ def run_repo_contract_checks(
                 tgt in all_jsx_producers for _, (tgt, _) in mp.items()
             ):
                 needed_ts_consumers.add(cfile)
+            if (
+                cfile.endswith(_ts_fn_exts)
+                and not cfile.endswith(".d.ts")
+                and any(tgt in all_ts_fn_producers for _, (tgt, _) in mp.items())
+            ):
+                needed_ts_consumers.add(cfile)
         for cfile, mmp in py_mod_aliases.items():
             if cfile in curr_facts and cfile.endswith(".py") and any(
                 tgt in changed_py for tgt in mmp.values()
             ):
                 needed_py.add(cfile)
         for cfile, nsmp in ts_ns_aliases.items():
-            if cfile in curr_facts and cfile.endswith((".tsx", ".jsx")) and any(
-                tgt in all_jsx_producers for tgt in nsmp.values()
-            ):
-                needed_ts_consumers.add(cfile)
+            if cfile in curr_facts and cfile.endswith(_ts_fn_exts) and not cfile.endswith(".d.ts"):
+                if any(tgt in all_jsx_producers for tgt in nsmp.values()) and cfile.endswith(
+                    (".tsx", ".jsx")
+                ):
+                    needed_ts_consumers.add(cfile)
+                if any(tgt in all_ts_fn_producers for tgt in nsmp.values()):
+                    needed_ts_consumers.add(cfile)
         for cfile, nscmp in ts_ns_components.items():
             if cfile in curr_facts and cfile.endswith((".tsx", ".jsx")) and any(
                 tgt in all_jsx_producers for tgt, _ in nscmp.values()
             ):
                 needed_ts_consumers.add(cfile)
+        for cfile in changed_ts_fn & curr_file_keys:
+            for mp_src in (aliases_by_file.get(cfile, {}), base_aliases_by_file.get(cfile, {})):
+                for _, (tgt, _) in mp_src.items():
+                    if (
+                        tgt.endswith(_ts_fn_exts)
+                        and not tgt.endswith(".d.ts")
+                        and tgt not in all_ts_fn_producers
+                        and tgt in curr_facts
+                    ):
+                        needed_unchanged_ts_fn_prods.add(tgt)
+            for tgt in ts_ns_aliases.get(cfile, {}).values():
+                if (
+                    tgt.endswith(_ts_fn_exts)
+                    and not tgt.endswith(".d.ts")
+                    and tgt not in all_ts_fn_producers
+                    and tgt in curr_facts
+                ):
+                    needed_unchanged_ts_fn_prods.add(tgt)
         for cfile in changed_py & curr_file_keys:
             for mp_src in (aliases_by_file.get(cfile, {}), base_aliases_by_file.get(cfile, {})):
                 for _, (tgt, _) in mp_src.items():
@@ -921,6 +1080,7 @@ def run_repo_contract_checks(
             | needed_ts_consumers
             | needed_ts_types
             | needed_unchanged_jsx_prods
+            | needed_unchanged_ts_fn_prods
         ):
             # Only read files that the current index validated. A tracked file
             # replaced by an escaping symlink disappears from curr_facts; reading
@@ -944,12 +1104,17 @@ def run_repo_contract_checks(
                 or rel in needed_unchanged_jsx_prods
             ):
                 ts_all_sources[rel] = source_text
-            if rel in needed_ts_consumers or rel in needed_unchanged_jsx_prods:
+            if (
+                rel in needed_ts_consumers
+                or rel in needed_unchanged_jsx_prods
+                or rel in needed_unchanged_ts_fn_prods
+            ):
                 ts_consumers[rel] = source_text
 
     old_type_sources = {**ts_all_sources, **base_sources}
     out_surface_cache: dict[str, tuple[str, Any]] = {}
     checked_jsx: set[str] = set()
+    checked_ts_fn: set[str] = set()
     all_check_rels = sorted(set(base_sources) | (targets & set(curr_facts)))
     for rel in all_check_rels:
         old_txt = base_sources.get(rel, "")
@@ -990,25 +1155,79 @@ def run_repo_contract_checks(
                         producer_surface_cache=out_surface_cache,
                     )
                 )
-        elif rel.endswith((".tsx", ".jsx")) and rel in base_sources:
+        elif rel.endswith(_ts_fn_exts) and not rel.endswith(".d.ts"):
             new_txt = ts_consumers.get(rel, "")
+            if rel.endswith((".tsx", ".jsx")) and rel in base_sources:
+                if rel not in curr_facts or rel in ts_consumers:
+                    checked_jsx.add(rel)
+                    findings.extend(
+                        check_jsx_prop_contracts(
+                            rel,
+                            old_txt,
+                            new_txt,
+                            ts_consumers,
+                            aliases_by_file,
+                            old_type_sources=old_type_sources,
+                            new_type_sources=ts_all_sources,
+                            old_consumer_sources=base_sources,
+                            module_namespaces=ts_ns_aliases,
+                            module_namespace_components=ts_ns_components,
+                            ts_configs=ts_configs,
+                        )
+                    )
             if rel not in curr_facts or rel in ts_consumers:
-                checked_jsx.add(rel)
+                checked_ts_fn.add(rel)
                 findings.extend(
-                    check_jsx_prop_contracts(
+                    check_ts_function_signature_contracts(
                         rel,
                         old_txt,
                         new_txt,
                         ts_consumers,
                         aliases_by_file,
-                        old_type_sources=old_type_sources,
-                        new_type_sources=ts_all_sources,
                         old_consumer_sources=base_sources,
+                        old_imported_module_aliases=base_aliases_by_file,
                         module_namespaces=ts_ns_aliases,
-                        module_namespace_components=ts_ns_components,
-                        ts_configs=ts_configs,
+                        producer_exists=(rel in curr_facts),
                     )
                 )
+
+    for prod in sorted(extra_ts_fn_producers):
+        if prod in checked_ts_fn or prod not in ts_consumers:
+            continue
+        checked_ts_fn.add(prod)
+        findings.extend(
+            check_ts_function_signature_contracts(
+                prod,
+                ts_consumers[prod],
+                ts_consumers[prod],
+                ts_consumers,
+                aliases_by_file,
+                old_consumer_sources=base_sources,
+                old_imported_module_aliases=base_aliases_by_file,
+                module_namespaces=ts_ns_aliases,
+                producer_exists=True,
+            )
+        )
+
+    changed_ts_consumer_map = {
+        k: ts_consumers[k] for k in sorted(changed_ts_fn) if k in ts_consumers
+    }
+    for uprod in sorted(needed_unchanged_ts_fn_prods):
+        if uprod in checked_ts_fn or uprod not in ts_consumers or not changed_ts_consumer_map:
+            continue
+        findings.extend(
+            check_ts_function_signature_contracts(
+                uprod,
+                ts_consumers[uprod],
+                ts_consumers[uprod],
+                changed_ts_consumer_map,
+                aliases_by_file,
+                old_consumer_sources=base_sources,
+                old_imported_module_aliases=base_aliases_by_file,
+                module_namespaces=ts_ns_aliases,
+                producer_exists=True,
+            )
+        )
 
     for prod in sorted(extra_jsx_producers):
         if prod in checked_jsx or prod not in ts_consumers:
