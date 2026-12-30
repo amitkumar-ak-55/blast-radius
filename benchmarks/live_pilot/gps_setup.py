@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 
 from blastradius.setup.resources import (  # type: ignore[import-untyped]
+    MARKER_END,
+    MARKER_START,
     ROUTING_RULE,
     load_skill_text,
 )
@@ -26,8 +28,9 @@ def setup_codex_gps_workspace(run_dir: Path) -> str:
     skill_path = run_dir / ".agents" / "skills" / "blastradius" / "SKILL.md"
     skill_path.parent.mkdir(parents=True, exist_ok=True)
     skill_path.write_text(load_skill_text(), encoding="utf-8")
+    clean_rule = ROUTING_RULE.replace(MARKER_START, "").replace(MARKER_END, "").strip()
     return (
-        f"{ROUTING_RULE} "
+        f"{clean_rule} "
         "Workflow: (1) Before running rg/grep or reading files for any shared symbol, schema, "
         "or HTTP route, call get_blast_radius(symbol=..., view='plan'). "
         "(2) Follow plan.edit_order and trust plan.scan_summary: when blind_spots is 0, skip rg "
