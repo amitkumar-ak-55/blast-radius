@@ -24,6 +24,7 @@ from .oracle import grade_run
 from .openrouter_guard import verify_free_openrouter_model
 from .runners import execute_single_run
 from .stop_hook import evaluate_stop_hook
+from .tasks_v14 import apply_v14_cheat_patch, apply_v14_golden_patch
 from .workspace_pool import (
     cleanup_all,
     create_run_workspace,
@@ -82,6 +83,9 @@ def _apply_golden_patch(repo: Path, task_id: str) -> None:
                 raw = raw[:off] + rep + raw[off:]
             p.write_bytes(raw)
         return
+    if task_id in ("T4", "T5"):
+        apply_v14_golden_patch(repo, task_id)
+        return
     if task_id == "T3":
         prod = repo / "web/src/components/PageSelector.tsx"
         prod.write_text(
@@ -112,6 +116,8 @@ def _apply_cheat_patch(repo: Path, task_id: str) -> None:
             ),
             encoding="utf-8",
         )
+    elif task_id in ("T4", "T5"):
+        apply_v14_cheat_patch(repo, task_id)
     elif task_id == "T3":
         prod = repo / "web/src/components/PageSelector.tsx"
         prod.write_text(
@@ -124,17 +130,21 @@ def _apply_cheat_patch(repo: Path, task_id: str) -> None:
         )
 
 
-def run_dry_run(*, pilot_root: Path, venv_dir: Path, cleanup: bool) -> dict[str, Any]:
+def run_dry_run(
+    *, pilot_root: Path, venv_dir: Path, cleanup: bool, local_wheel: Path | None = None
+) -> dict[str, Any]:
     """Run zero-token end-to-end verification of venv, base cache, oracles, and Stop hook."""
     try:
-        return _run_dry_run_impl(pilot_root=pilot_root, venv_dir=venv_dir)
+        return _run_dry_run_impl(pilot_root=pilot_root, venv_dir=venv_dir, local_wheel=local_wheel)
     finally:
         if cleanup:
             cleanup_all(pilot_root)
 
 
-def _run_dry_run_impl(*, pilot_root: Path, venv_dir: Path) -> dict[str, Any]:
-    wheel_info = ensure_pilot_venv(venv_dir)
+def _run_dry_run_impl(
+    *, pilot_root: Path, venv_dir: Path, local_wheel: Path | None = None
+) -> dict[str, Any]:
+    wheel_info = ensure_pilot_venv(venv_dir, local_wheel=local_wheel)
     pilot_python = Path(wheel_info["venv_python"])
     base_clean = ensure_base_clean(pilot_root)
     warm_info = ensure_base_warm(pilot_root, pilot_python, base_clean)
@@ -210,19 +220,14 @@ def _run_dry_run_impl(*, pilot_root: Path, venv_dir: Path) -> dict[str, Any]:
     finally:
         safe_rmtree(hook_dir)
         (state_dir / "dry_hook_t1_hook.json").unlink(missing_ok=True)
-
     runs_dir = pilot_root / "runs"
     leftover_runs = list(runs_dir.iterdir()) if runs_dir.exists() else []
     if leftover_runs:
         raise RuntimeError(f"Leftover temp run dirs: {leftover_runs}")
-
     return {
-        "wheel": wheel_info,
-        "warm_cache": warm_info,
-        "oracles": oracle_rows,
+        "wheel": wheel_info, "warm_cache": warm_info, "oracles": oracle_rows,
         "stop_hook": {
-            "block_latency_s": block_s,
-            "block_tokens_est": rec_b.get("message_tokens_est"),
+            "block_latency_s": block_s, "block_tokens_est": rec_b.get("message_tokens_est"),
             "confirmed_break": rec_b.get("confirmed_break"),
             "clean_silent_exit": rc_c == 0 and out_c == "",
         },
@@ -240,14 +245,11 @@ def _render_report(manifest: dict[str, Any], results: list[dict[str, Any]]) -> s
         ":---: | :---: | :---: | :---: | :---: |"
     )
     lines = [
-        "# BlastRadius Live Pilot Scorecard",
-        "",
+        "# BlastRadius Live Pilot Scorecard", "",
         f"- **Onyx SHA:** `{manifest['onyx_sha']}`",
         f"- **BlastRadius Wheel:** `{manifest['blastradius_version']}`",
-        f"- **Manifest SHA-256:** `{manifest['manifest_sha256']}`",
-        "",
-        header,
-        sep,
+        f"- **Manifest SHA-256:** `{manifest['manifest_sha256']}`", "",
+        header, sep,
     ]
     for r in results:
         ac = ",".join(r["anti_cheat_violations"]) if r["anti_cheat_violations"] else "0"
@@ -262,17 +264,16 @@ def _render_report(manifest: dict[str, Any], results: list[dict[str, Any]]) -> s
 
 
 def _parse_csv(value: str | None) -> list[str] | None:
-    if not value:
-        return None
-    return [item.strip() for item in value.split(",") if item.strip()]
+    return [item.strip() for item in value.split(",") if item.strip()] if value else None
 
 
 def main(argv: list[str] | None = None) -> int:
     """Run the sequential pilot or --dry-run self-test."""
     parser = argparse.ArgumentParser(description="BlastRadius Live Pilot Harness")
-    parser.add_argument("--schedule", choices=("A", "B", "full"), default="A")
-    parser.add_argument("--tasks", default=None, help="Comma-separated task IDs (T1,T2,T3)")
+    parser.add_argument("--schedule", choices=("A", "B", "C", "full"), default="A")
+    parser.add_argument("--tasks", default=None, help="Comma-separated task IDs (T1..T5)")
     parser.add_argument("--arms", default=None, help="Comma-separated arms (plain,hook,mcp)")
+    parser.add_argument("--local-wheel", default=None, help="Path to built local wheel.")
     parser.add_argument("--agent", choices=("claude", "codex", "gemini"), default="claude")
     parser.add_argument("--provider", choices=("default", "openrouter"), default="default")
     parser.add_argument("--model", default=None)
@@ -289,11 +290,13 @@ def main(argv: list[str] | None = None) -> int:
 
     pilot_root = default_pilot_root()
     venv_dir = Path(args.pilot_venv)
+    local_wheel = Path(args.local_wheel) if args.local_wheel else None
 
     if args.dry_run:
         summary = run_dry_run(
             pilot_root=pilot_root, venv_dir=venv_dir,
             cleanup=bool(args.cleanup_all and not args.keep_base_cache),
+            local_wheel=local_wheel,
         )
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0
@@ -310,7 +313,7 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = (
         Path(args.out_dir) if args.out_dir else (Path("benchmarks/results/live_pilot") / stamp)
     )
-    wheel_info = ensure_pilot_venv(venv_dir)
+    wheel_info = ensure_pilot_venv(venv_dir, local_wheel=local_wheel)
     pilot_python = Path(wheel_info["venv_python"])
     base_clean = ensure_base_clean(pilot_root)
     ensure_base_warm(pilot_root, pilot_python, base_clean)

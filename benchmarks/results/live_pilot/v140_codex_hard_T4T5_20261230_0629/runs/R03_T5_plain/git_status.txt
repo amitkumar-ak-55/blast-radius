@@ -1,0 +1,7 @@
+ M backend/onyx/server/manage/discord_bot/api.py
+ M backend/tests/integration/common_utils/managers/discord_bot.py
+ M backend/tests/unit/onyx/server/route_contract_manifest.json
+ M web/src/app/admin/discord-bot/hooks.ts
+ M web/src/app/admin/discord-bot/lib.ts
+ M web/tests/e2e/admin/discord-bot/fixtures.ts
+ M web/tests/e2e/admin/discord-bot/guilds-list.spec.ts

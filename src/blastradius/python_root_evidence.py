@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import ast
 import importlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import ModuleType
@@ -305,12 +305,31 @@ def _iter_contained_files(
     repo_root: Path,
     exact_names: frozenset[str],
     prefixes: tuple[str, ...] = (),
+    *,
+    known_files: Collection[str] | None = None,
 ) -> list[Path]:
     """Walk ``repo_root`` safely (no symlinks) for contained config files."""
     import os
 
     root_resolved = repo_root.resolve()
     found: list[Path] = []
+    if known_files is not None:
+        for rel in sorted(known_files):
+            parts = rel.split("/")
+            if any(seg in _SKIP_DIRS or seg.endswith(".egg-info") for seg in parts[:-1]):
+                continue
+            fname = parts[-1]
+            if fname not in exact_names and not (prefixes and fname.startswith(prefixes)):
+                continue
+            fpath = root_resolved / rel
+            try:
+                if fpath.is_symlink() and not fpath.resolve().is_relative_to(root_resolved):
+                    continue
+                if fpath.is_file():
+                    found.append(fpath)
+            except OSError:
+                continue
+        return found
     for cur_dir, dirs, files in os.walk(root_resolved, followlinks=False):
         cur_p = Path(cur_dir)
         kept_dirs: list[str] = []

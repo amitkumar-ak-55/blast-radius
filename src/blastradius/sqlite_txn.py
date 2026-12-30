@@ -26,6 +26,7 @@ def execute_sqlite_delta_tx(
     facts_digest: str | None,
     expected_facts_digest: str | None,
     copy_slots_from: list[tuple[str, str]] | None,
+    edge_shards: list[tuple[int, str, str, bytes]] | None = None,
 ) -> bool:
     """Run ``save_sqlite_delta`` changes inside one ``BEGIN IMMEDIATE`` transaction."""
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -51,6 +52,7 @@ def execute_sqlite_delta_tx(
             conn.execute("DELETE FROM file_facts")
             conn.execute("DELETE FROM snapshot_slots")
             conn.execute("DELETE FROM snapshot_blobs")
+            conn.execute("DELETE FROM clean_edge_shards")
             conn.execute("DELETE FROM meta WHERE key = 'facts_digest'")
             cleanup_known_legacy_files(cache_dir)
         elif expected_facts_digest is not None:
@@ -111,6 +113,13 @@ def execute_sqlite_delta_tx(
                     "INSERT OR REPLACE INTO snapshot_blobs (blob_key, payload_zlib) VALUES (?, ?)",
                     (blob_key, payload_zlib),
                 )
+        if edge_shards:
+            conn.execute("DELETE FROM clean_edge_shards")
+            conn.executemany(
+                "INSERT OR REPLACE INTO clean_edge_shards "
+                "(bucket, facts_digest, config_digest, payload_zlib) VALUES (?, ?, ?, ?)",
+                edge_shards,
+            )
         if head_meta is not None:
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('head_meta', ?)",

@@ -48,8 +48,9 @@ __all__ = [
     "CacheCorruptionError", "FLAG_CONTRACTS", "FLAG_DB", "FLAG_ENV", "FLAG_FASTAPI",
     "FLAG_NEXTJS", "FLAG_REEXPORT", "FLAG_STRUCTURED", "FLAG_SYS_PATH", "FLAG_TS_HTTP",
     "LazyFileFactsMap", "_decode_facts_blob", "check_sqlite_slot_exists",
-    "compute_facts_flags", "load_sqlite_head_meta", "load_sqlite_index",
-    "load_sqlite_index_status", "load_sqlite_resolved", "save_sqlite_delta",
+    "compute_facts_flags", "load_sqlite_edge_shards", "load_sqlite_head_meta",
+    "load_sqlite_index", "load_sqlite_index_status", "load_sqlite_resolved",
+    "save_sqlite_delta",
 ]
 
 _SQLITE_FILE_NAME = "cache.sqlite"
@@ -207,6 +208,55 @@ def load_sqlite_head_meta(
         return None
 
 
+def load_sqlite_edge_shards(
+    repo_root: Path,
+    facts_digest: str,
+    config_digest: str,
+    buckets: set[int],
+    *,
+    allow_sidecars: bool = True,
+) -> list[list[Any]] | None:
+    """Load sharded scoped edge tuples for the requested source-file buckets."""
+    if not buckets:
+        return []
+
+    def _read() -> list[list[Any]] | None:
+        db_path = contained_cache_path(repo_root, _SQLITE_FILE_NAME)
+        if not db_path.is_file():
+            return None
+        if not allow_sidecars and not can_open_sqlite_without_sidecars(db_path):
+            return None
+        ordered_buckets = sorted(buckets)
+        ph = ",".join("?" for _ in ordered_buckets)
+        with _open_ro(db_path, allow_sidecars=allow_sidecars) as conn:
+            if not _check_versions(conn):
+                return None
+            # Verify shards exist for this generation even if the requested buckets are empty.
+            has_any = conn.execute(
+                "SELECT 1 FROM clean_edge_shards "
+                "WHERE facts_digest = ? AND config_digest = ? LIMIT 1",
+                (facts_digest, config_digest),
+            ).fetchone()
+            if has_any is None:
+                return None
+            rows = conn.execute(
+                f"SELECT payload_zlib FROM clean_edge_shards "
+                f"WHERE facts_digest = ? AND config_digest = ? AND bucket IN ({ph})",
+                [facts_digest, config_digest, *ordered_buckets],
+            ).fetchall()
+            out: list[list[Any]] = []
+            for (blob,) in rows:
+                items = json.loads(zlib.decompress(bytes(blob)).decode("utf-8"))
+                if isinstance(items, list):
+                    out.extend(items)
+            return out
+
+    try:
+        return _retry_ro(_read)
+    except (OSError, sqlite3.Error, *_CORRUPT_EXCS):
+        return None
+
+
 def check_sqlite_slot_exists(
     repo_root: Path, slot: str, facts_digest: str, config_digest: str,
     *, allow_sidecars: bool = True, expected_sha256: str = "",
@@ -250,6 +300,7 @@ def save_sqlite_delta(
     facts_digest: str | None = None,
     expected_facts_digest: str | None = None,
     copy_slots_from: list[tuple[str, str]] | None = None,
+    edge_shards: list[tuple[int, str, str, bytes]] | None = None,
 ) -> bool:
     """Persist changed/deleted file facts and deduplicated resolved snapshot atomically."""
     try:
@@ -299,6 +350,7 @@ def save_sqlite_delta(
                     facts_digest=facts_digest,
                     expected_facts_digest=expected_facts_digest,
                     copy_slots_from=copy_slots_from,
+                    edge_shards=edge_shards,
                 )
             if not committed:
                 return False

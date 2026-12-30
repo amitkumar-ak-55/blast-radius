@@ -32,7 +32,7 @@ def default_pilot_root() -> Path:
 
 def default_pilot_venv() -> Path:
     """Return default isolated pilot venv path."""
-    return default_pilot_root() / "venv_v130"
+    return default_pilot_root() / "venv_v140"
 
 
 def pilot_python_path(venv_dir: Path) -> Path:
@@ -121,8 +121,14 @@ def _verify_pilot_wheel(venv_python: Path, venv_dir: Path) -> dict[str, Any]:
     return info
 
 
-def ensure_pilot_venv(venv_dir: Path) -> dict[str, Any]:
-    """Create isolated pilot venv if missing, install PyPI wheel, and verify."""
+def ensure_pilot_venv(
+    venv_dir: Path,
+    *,
+    local_wheel: Path | None = None,
+) -> dict[str, Any]:
+    """Create isolated pilot venv if missing, install PyPI or local wheel, and verify."""
+    import hashlib
+
     venv_python = pilot_python_path(venv_dir)
     if not venv_python.exists():
         venv_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -132,20 +138,22 @@ def ensure_pilot_venv(venv_dir: Path) -> dict[str, Any]:
             env=_utf8_env(),
             timeout=120,
         )
+        target_pkg = (
+            str(local_wheel.resolve())
+            if local_wheel is not None
+            else f"{BLASTRADIUS_DIST_NAME}=={BLASTRADIUS_VERSION}"
+        )
         subprocess.run(
-            [
-                str(venv_python),
-                "-m",
-                "pip",
-                "install",
-                "--no-cache-dir",
-                f"{BLASTRADIUS_DIST_NAME}=={BLASTRADIUS_VERSION}",
-            ],
+            [str(venv_python), "-m", "pip", "install", "--no-cache-dir", target_pkg],
             check=True,
             env=_utf8_env(),
             timeout=300,
         )
-    return _verify_pilot_wheel(venv_python, venv_dir)
+    info = _verify_pilot_wheel(venv_python, venv_dir)
+    if local_wheel is not None and local_wheel.is_file():
+        info["wheel_sha256"] = hashlib.sha256(local_wheel.read_bytes()).hexdigest()
+        info["local_wheel"] = str(local_wheel.resolve())
+    return info
 
 
 def ensure_base_clean(pilot_root: Path, onyx_sha: str = ONYX_SHA) -> Path:

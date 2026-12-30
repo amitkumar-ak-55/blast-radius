@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .manifest import TASKS, OracleSite
+from .tasks_v14 import check_t4, check_t5
 
 _PAT_OLD_API_RE = re.compile(r"/api/user/pats(?!/|-v2|[^a-zA-Z0-9_-])|/api/user/pats/")
 
@@ -299,7 +300,7 @@ def grade_run(
     modified_files: list[str] | None = None,
 ) -> dict[str, Any]:
     """Grade a workspace independently without using BlastRadius."""
-    graders = {"T1": _check_t1, "T2": _check_t2, "T3": _check_t3}
+    graders = {"T1": _check_t1, "T2": _check_t2, "T3": _check_t3, "T4": check_t4, "T5": check_t5}
     if task_id not in graders:
         raise ValueError(f"Unknown task_id: {task_id!r}")
     detail = graders[task_id](repo)

@@ -8,6 +8,7 @@ every other Python file inherits the most specific (longest) ancestor scope.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
@@ -78,6 +79,8 @@ def _scoped_evidences(
 def build_contexts(
     repo_root: Path,
     file_facts: dict[str, FileFacts],
+    *,
+    known_files: Collection[str] | None = None,
 ) -> dict[str, PythonExecutionContext]:
     """Build a ``PythonExecutionContext`` for every Python file in ``file_facts``.
 
@@ -85,11 +88,14 @@ def build_contexts(
     scoped to their enclosing directory.  ``[tool.pytest.ini_options].pythonpath``
     applies strictly to test files and never leaks into production resolution.
     Nested ``pyproject.toml`` / ``Dockerfile`` roots apply strictly within their
-    enclosing ``scope_dir``.
+    closing ``scope_dir``.
     """
     root_resolved = repo_root.resolve()
     cfg_files = _iter_contained_files(
-        root_resolved, frozenset({"pyproject.toml", "Dockerfile"}), prefixes=("Dockerfile.",)
+        root_resolved,
+        frozenset({"pyproject.toml", "Dockerfile"}),
+        prefixes=("Dockerfile.",),
+        known_files=known_files,
     )
     py_files = [p for p in cfg_files if p.name == "pyproject.toml"]
     dk_files = [p for p in cfg_files if p.name != "pyproject.toml"]

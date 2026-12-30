@@ -265,6 +265,92 @@ def match_call_target(
         prefix = ".".join(chain[:-1])
         if mod_aliases.get(prefix) == producer_file:
             return (chain[0], chain[-1])
+        if len(chain) == 2 and chain[0] in sym_matching:
+            return (chain[0], f"{sym_matching[chain[0]]}.{chain[1]}")
+        if len(chain) >= 3:
+            mod_prefix = ".".join(chain[:-2])
+            if mod_aliases.get(mod_prefix) == producer_file:
+                return (chain[0], f"{chain[-2]}.{chain[-1]}")
+    return None
+
+
+def match_class_receiver_call(
+    call_node: ast.Call,
+    enclosing_scope: str,
+    sym_matching: Mapping[str, str],
+    mod_aliases: Mapping[str, str],
+    producer_file: str,
+    consumer_hierarchy: Mapping[str, tuple[tuple[str, ...], set[str]]],
+) -> tuple[str, str] | None:
+    """Resolve ``cls.m()``, ``self.m()``, ``super().m()``, or ``Sub.m()`` safely."""
+    if not isinstance(call_node.func, ast.Attribute):
+        return None
+    meth = call_node.func.attr
+    val = call_node.func.value
+    # 1. Consumer subclass ``Sub.method(...)`` inheriting from imported producer class
+    if isinstance(val, ast.Name) and val.id in consumer_hierarchy:
+        cur = val.id
+        seen: set[str] = set()
+        while cur in consumer_hierarchy and cur not in seen:
+            seen.add(cur)
+            bases, methods = consumer_hierarchy[cur]
+            if meth in methods:
+                return None
+            if len(bases) != 1:
+                return None
+            base_expr = bases[0]
+            if "." not in base_expr and base_expr in sym_matching:
+                return (base_expr, f"{sym_matching[base_expr]}.{meth}")
+            if "." in base_expr:
+                mp, _, cls_part = base_expr.rpartition(".")
+                if mod_aliases.get(mp) == producer_file:
+                    return (mp.split(".", 1)[0], f"{cls_part}.{meth}")
+            cur = base_expr
+        return None
+
+    if not enclosing_scope or "." not in enclosing_scope:
+        return None
+    enc_cls = enclosing_scope.split(".", 1)[0]
+    if enc_cls not in consumer_hierarchy:
+        return None
+
+    # 2. ``super().method(...)`` or ``super(Sub, cls).method(...)`` inside a subclass
+    if (
+        isinstance(val, ast.Call)
+        and isinstance(val.func, ast.Name)
+        and val.func.id == "super"
+    ):
+        bases, _ = consumer_hierarchy[enc_cls]
+        if len(bases) != 1:
+            return None
+        base_expr = bases[0]
+        if "." not in base_expr and base_expr in sym_matching:
+            return (base_expr, f"{sym_matching[base_expr]}.{meth}")
+        if "." in base_expr:
+            mp, _, cls_part = base_expr.rpartition(".")
+            if mod_aliases.get(mp) == producer_file:
+                return (mp.split(".", 1)[0], f"{cls_part}.{meth}")
+        return None
+
+    # 3. ``cls.method(...)`` / ``self.method(...)`` in a non-overriding subclass
+    if isinstance(val, ast.Name) and val.id in ("cls", "self"):
+        cur = enc_cls
+        seen_c: set[str] = set()
+        while cur in consumer_hierarchy and cur not in seen_c:
+            seen_c.add(cur)
+            bases, methods = consumer_hierarchy[cur]
+            if meth in methods:
+                return None
+            if len(bases) != 1:
+                return None
+            base_expr = bases[0]
+            if "." not in base_expr and base_expr in sym_matching:
+                return (base_expr, f"{sym_matching[base_expr]}.{meth}")
+            if "." in base_expr:
+                mp, _, cls_part = base_expr.rpartition(".")
+                if mod_aliases.get(mp) == producer_file:
+                    return (mp.split(".", 1)[0], f"{cls_part}.{meth}")
+            cur = base_expr
     return None
 
 

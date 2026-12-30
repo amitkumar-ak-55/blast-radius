@@ -970,8 +970,8 @@ def test_warm_dirty_check_parity_without_double_full_resolution(
         warm = run_repo_contract_checks(repo)
 
     assert warm == cold
-    # One full resolve updates the edited graph; HEAD loads from its clean cache slot.
-    assert counts["full"] == 1
+    # v1.4 resolves mixed Py+TS edits incrementally with zero full-repo rebuilds.
+    assert counts["full"] == 0
     assert counts["scoped"] == 0
 
 

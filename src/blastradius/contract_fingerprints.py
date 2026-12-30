@@ -126,6 +126,7 @@ def _ts_wiring_unchanged(cf: FileFacts, bf: FileFacts) -> bool:
         == [(i.module, tuple(i.names), i.is_from) for i in bf.imports]
         and [(r.module, tuple(r.names), r.is_from) for r in cf.reexports]
         == [(r.module, tuple(r.names), r.is_from) for r in bf.reexports]
+        and list(cf.exported_names) == list(bf.exported_names)
         and cf.default_export == bf.default_export
         and cf.is_client_component == bf.is_client_component
         and cf.is_server_module == bf.is_server_module

@@ -256,6 +256,7 @@ def load_resolved_snapshot(
                 from blastradius.snapshot_node_ids import restore_node_ids
 
                 restore_node_ids(prebuilt)
+                prebuilt["dependency_node_file_table"] = nft
             counts = sq_data.get("expected_edge_counts")
             edges_sha256 = str(sq_data.get("edges_sha256", ""))
             pre_edges = None
@@ -329,6 +330,11 @@ def load_resolved_snapshot(
                     # eagerly restored; contract scope must not decode them a
                     # second time just to find affected source files.
                     object.__setattr__(res_own[0], "_prebuilt_graph", prebuilt)
+                object.__setattr__(
+                    res_own[0],
+                    "_clean_edge_shards_meta",
+                    (repo_root, facts_digest, config_digest, allow_sidecars),
+                )
                 if return_prebuilt and skip_edges and isinstance(prebuilt, dict) and edges_sha256:
                     res_obj = res_own[0]
                     object.__setattr__(res_obj, "_hydrated_slot", slot_ref)
@@ -479,6 +485,7 @@ def save_resolved_snapshot(
         cand_targets = payload.pop("candidate_targets", {})
         unres_imports = payload.pop("unresolved_imports", {})
         reexp_imps = payload.pop("reexport_importers", {})
+        edge_shards: list[tuple[int, str, str, bytes]] | None = None
         if prebuilt_graph is not None:
             from blastradius.snapshot_node_ids import pack_node_ids
 
@@ -511,6 +518,50 @@ def save_resolved_snapshot(
             pb_copy["canonical_edge_counts"] = counts
             payload["prebuilt_graph"] = pb_copy
             payload["expected_edge_counts"] = counts
+
+            # Build 64 source-bucketed zlib shards for O(dirty) scoped edge lookups.
+            shard_rows: dict[int, list[list[Any]]] = {}
+            ep_nodes: list[list[Any]] = edge_payload.get(
+                "node_rows", prebuilt_graph.get("node_rows", [])
+            )
+            ep_ft: list[str] = edge_payload.get("file_table", [])
+            for erow in edge_payload.get("edge_rows", ()):
+                order = int(erow[9])
+                if order < 0 or str(erow[2]) == "api_contract":
+                    continue
+                s_idx, d_idx = int(erow[0]), int(erow[1])
+                sf = str(ep_nodes[s_idx][1]) if erow[5] == "" else str(ep_ft[int(erow[5])])
+                tf = str(ep_nodes[d_idx][1]) if erow[6] == "" else str(ep_ft[int(erow[6])])
+                bkt = zlib.crc32(sf.encode("utf-8")) & 63
+                shard_rows.setdefault(bkt, []).append([order, sf, tf, str(ep_nodes[d_idx][0]), ""])
+            for group, items in edge_payload.get("candidate_sources", {}).items():
+                g_str = str(group)
+                for item in items:
+                    sf = str(ep_ft[int(item[4])]) if isinstance(item[4], int) else str(item[4])
+                    bkt = zlib.crc32(sf.encode("utf-8")) & 63
+                    shard_rows.setdefault(bkt, []).append([int(item[7]), sf, "", "", g_str])
+            for order_raw, packed in edge_payload.get("extra_res_edges", ()):
+                if isinstance(packed, list) and len(packed) >= 5:
+                    sf = str(packed[0])
+                    cg = str(packed[11]) if len(packed) > 11 else ""
+                    bkt = zlib.crc32(sf.encode("utf-8")) & 63
+                    shard_rows.setdefault(bkt, []).append(
+                        [int(order_raw), sf, str(packed[3]), str(packed[4]), cg]
+                    )
+            edge_shards = [
+                (
+                    bkt,
+                    facts_digest,
+                    config_digest,
+                    zlib.compress(
+                        json.dumps(
+                            items, separators=(",", ":"), ensure_ascii=False
+                        ).encode("utf-8"),
+                        level=4,
+                    ),
+                )
+                for bkt, items in sorted(shard_rows.items())
+            ]
         else:
             edge_payload = _intern_edges_payload(edges_list)
             edge_payload["candidate_targets"] = cand_targets
@@ -533,6 +584,7 @@ def save_resolved_snapshot(
                     ("latest_edges", f"{facts_digest}:edges", config_digest, edges_blob),
                 ],
                 expected_facts_digest=facts_digest,
+                edge_shards=edge_shards,
             )
     except (OSError, TypeError, ValueError) as exc:
         print(f"[blastradius] warning: cannot write resolved cache: {exc}", file=sys.stderr)

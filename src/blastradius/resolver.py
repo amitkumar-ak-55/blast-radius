@@ -7,7 +7,7 @@ import json
 import os
 import sys
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -353,7 +353,11 @@ _TS_SKIP_DIRS: frozenset[str] = frozenset({
     ".next",
     ".blastradius",
 })
-def iter_ts_config_files(repo_root: Path) -> list[Path]:
+def iter_ts_config_files(
+    repo_root: Path,
+    *,
+    known_files: Iterable[str] | None = None,
+) -> list[Path]:
     """Return repo-contained tsconfig/jsconfig files in deterministic order.
 
     Includes root-level ``tsconfig.json``/``jsconfig.json`` as well as leaf
@@ -362,6 +366,28 @@ def iter_ts_config_files(repo_root: Path) -> list[Path]:
     """
     root_resolved = repo_root.resolve()
     found: list[Path] = []
+    if known_files is not None:
+        for rel in sorted(known_files):
+            parts = rel.split("/")
+            if any(d in _TS_SKIP_DIRS or d.endswith(".egg-info") for d in parts[:-1]):
+                continue
+            cfg_name = parts[-1]
+            is_ts_config = (
+                cfg_name == "tsconfig.json"
+                or (cfg_name.startswith("tsconfig.") and cfg_name.endswith(".json"))
+                or cfg_name == "jsconfig.json"
+                or (cfg_name.startswith("jsconfig.") and cfg_name.endswith(".json"))
+            )
+            if not is_ts_config:
+                continue
+            cfg_path = root_resolved / rel
+            try:
+                resolved_cfg = cfg_path.resolve()
+            except OSError:
+                continue
+            if resolved_cfg.is_relative_to(root_resolved) and cfg_path.is_file():
+                found.append(cfg_path)
+        return found
     for cur_dir, dirs, files in os.walk(root_resolved, followlinks=False):
         dirs[:] = [
             d
@@ -390,13 +416,15 @@ def iter_ts_config_files(repo_root: Path) -> list[Path]:
 
 def _load_ts_path_config(
     repo_root: Path | None,
+    *,
+    known_files: Iterable[str] | None = None,
 ) -> list[tuple[str, str, dict[str, list[str]]]]:
     """Load (cfg_dir, base_url, paths) from root and subpackage tsconfig/jsconfig files."""
     if repo_root is None:
         return []
     root_resolved = repo_root.resolve()
     configs: list[tuple[str, str, dict[str, list[str]]]] = []
-    for cfg_path in iter_ts_config_files(repo_root):
+    for cfg_path in iter_ts_config_files(repo_root, known_files=known_files):
         try:
             resolved_cfg = cfg_path.resolve()
             if not resolved_cfg.is_relative_to(root_resolved):

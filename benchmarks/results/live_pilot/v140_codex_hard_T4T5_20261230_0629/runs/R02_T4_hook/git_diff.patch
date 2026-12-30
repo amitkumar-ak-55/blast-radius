@@ -1,0 +1,56 @@
+diff --git a/backend/ee/onyx/server/user_group/models.py b/backend/ee/onyx/server/user_group/models.py
+index c8a751f7b0..7e560ab95f 100644
+--- a/backend/ee/onyx/server/user_group/models.py
++++ b/backend/ee/onyx/server/user_group/models.py
+@@ -141,7 +141,7 @@ class UserGroup(BaseModel):
+                 for ds in user_group_model.document_sets
+             ],
+             personas=[
+-                PersonaSnapshot.from_model(persona)
++                PersonaSnapshot.from_model(persona, include_audit_context=False)
+                 for persona in user_group_model.personas
+                 if not persona.deleted
+             ],
+diff --git a/backend/onyx/db/persona.py b/backend/onyx/db/persona.py
+index 90d9c06004..c4ec73635d 100644
+--- a/backend/onyx/db/persona.py
++++ b/backend/onyx/db/persona.py
+@@ -1134,7 +1134,10 @@ def get_persona_snapshots_for_user(
+     )
+ 
+     results = db_session.scalars(stmt).all()
+-    snapshots = [PersonaSnapshot.from_model(persona) for persona in results]
++    snapshots = [
++        PersonaSnapshot.from_model(persona, include_audit_context=False)
++        for persona in results
++    ]
+     user_group_ids = get_user_group_ids_for_user(db_session, user.id)
+     stamp_persona_permissions(snapshots, results, user, db_session, user_group_ids)
+     return snapshots
+@@ -1330,7 +1333,10 @@ def get_persona_snapshots_paginated(
+     )
+ 
+     results = db_session.scalars(stmt).all()
+-    snapshots = [PersonaSnapshot.from_model(persona) for persona in results]
++    snapshots = [
++        PersonaSnapshot.from_model(persona, include_audit_context=False)
++        for persona in results
++    ]
+     user_group_ids = get_user_group_ids_for_user(db_session, user.id)
+     stamp_persona_permissions(snapshots, results, user, db_session, user_group_ids)
+     return snapshots
+diff --git a/backend/onyx/server/features/persona/models.py b/backend/onyx/server/features/persona/models.py
+index 1a1fb2b997..a1999d6020 100644
+--- a/backend/onyx/server/features/persona/models.py
++++ b/backend/onyx/server/features/persona/models.py
+@@ -351,7 +351,9 @@ class PersonaSnapshot(BaseModel):
+     datetime_aware: bool = True
+ 
+     @classmethod
+-    def from_model(cls, persona: Persona) -> "PersonaSnapshot":
++    def from_model(
++        cls, persona: Persona, *, include_audit_context: bool
++    ) -> "PersonaSnapshot":
+         return PersonaSnapshot(
+             id=persona.id,
+             name=persona.name,

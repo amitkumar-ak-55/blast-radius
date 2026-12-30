@@ -6,6 +6,7 @@ import hashlib
 import lzma
 import sqlite3
 import sys
+import threading
 import zlib
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -124,12 +125,67 @@ class LazyFileFactsMap(Mapping[str, FileFacts]):
         self._repo_root: Path | None = repo_root
         self._corrupt_detected: bool = False
         self._gen_stale: bool = False
+        self._ro_lock = threading.Lock()
+        self._ro_conns: dict[int, sqlite3.Connection] = {}
+        self._scoped_depth: int = 0
 
     def _decode(self, blob: bytes) -> FileFacts:
         return decode_facts_blob(blob)
 
+    @contextmanager
+    def scoped_ro(self) -> Iterator[LazyFileFactsMap]:
+        """Reuse per-thread RO SQLite connections for the duration of a batch operation."""
+        with self._ro_lock:
+            self._scoped_depth += 1
+        try:
+            yield self
+        finally:
+            close_now = False
+            with self._ro_lock:
+                self._scoped_depth = max(0, self._scoped_depth - 1)
+                close_now = self._scoped_depth == 0
+            if close_now:
+                self.close()
+
+    def _get_ro_conn(self) -> sqlite3.Connection:
+        assert self._db_path is not None
+        tid = threading.get_ident()
+        with self._ro_lock:
+            conn = self._ro_conns.get(tid)
+            if conn is not None:
+                return conn
+            conn = sqlite3.connect(
+                f"{self._db_path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=2.0,
+                check_same_thread=False,
+            )
+            self._ro_conns[tid] = conn
+            return conn
+
+    def _drop_ro_conn(self) -> None:
+        tid = threading.get_ident()
+        with self._ro_lock:
+            conn = self._ro_conns.pop(tid, None)
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
     def close(self) -> None:
-        """No-op: connections are opened and closed per operation."""
+        """Close any cached read-only SQLite connections held by this map."""
+        with self._ro_lock:
+            conns = list(self._ro_conns.values())
+            self._ro_conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def __del__(self) -> None:
+        self.close()
 
     def __len__(self) -> int:
         return len(self._hashes)
@@ -166,10 +222,20 @@ class LazyFileFactsMap(Mapping[str, FileFacts]):
 
         def _q() -> Any:
             assert self._db_path is not None
-            with open_sqlite_ro(self._db_path) as conn:
-                return conn.execute(
+            with self._ro_lock:
+                scoped = self._scoped_depth > 0
+            if not scoped:
+                with open_sqlite_ro(self._db_path) as conn:
+                    return conn.execute(
+                        "SELECT facts_zlib, sha256 FROM file_facts WHERE posix_path = ?", (key,)
+                    ).fetchone()
+            try:
+                return self._get_ro_conn().execute(
                     "SELECT facts_zlib, sha256 FROM file_facts WHERE posix_path = ?", (key,)
                 ).fetchone()
+            except sqlite3.Error:
+                self._drop_ro_conn()
+                raise
 
         try:
             row = run_sqlite_read_with_retry(_q)
@@ -240,7 +306,21 @@ class LazyFileFactsMap(Mapping[str, FileFacts]):
         def _q_batch() -> list[tuple[str, str, bytes]]:
             assert self._db_path is not None
             out: list[tuple[str, str, bytes]] = []
-            with open_sqlite_ro(self._db_path) as conn:
+            with self._ro_lock:
+                scoped = self._scoped_depth > 0
+            if not scoped:
+                with open_sqlite_ro(self._db_path) as conn:
+                    for i in range(0, len(missing), 400):
+                        chunk = missing[i : i + 400]
+                        ph = ",".join("?" for _ in chunk)
+                        sql = (
+                            "SELECT posix_path, sha256, facts_zlib "
+                            f"FROM file_facts WHERE posix_path IN ({ph})"
+                        )
+                        out.extend(conn.execute(sql, chunk).fetchall())
+                return out
+            try:
+                conn = self._get_ro_conn()
                 for i in range(0, len(missing), 400):
                     chunk = missing[i : i + 400]
                     ph = ",".join("?" for _ in chunk)
@@ -249,7 +329,10 @@ class LazyFileFactsMap(Mapping[str, FileFacts]):
                         f"FROM file_facts WHERE posix_path IN ({ph})"
                     )
                     out.extend(conn.execute(sql, chunk).fetchall())
-            return out
+                return out
+            except sqlite3.Error:
+                self._drop_ro_conn()
+                raise
 
         try:
             rows = run_sqlite_read_with_retry(_q_batch)

@@ -415,11 +415,151 @@ def _collect_file_defs(
                     vname = _text(nn, src)
                     if vn.type == "string":
                         consts[vname] = _strip_quotes(_text(vn, src))
+                    elif vn.type in ("template_string", "binary_expression", "identifier"):
+                        ep, _ = _eval_expr_parts(vn, src, consts, set(), allow_template_slots=True)
+                        lowered = _lower_template_parts(ep) if ep is not None else None
+                        if lowered is not None:
+                            consts[vname] = lowered[0]
                     elif vn.type in _FN_TYPES:
                         _rec_fn(vname, vn)
                     elif vn.type == "object":
                         _rec_obj(vname, vn)
     return consts, transports, adapters, default_exp, bound_adapter_calls
+
+
+_SWR_NAMES: frozenset[str] = frozenset({"useSWR", "useSWRImmutable", "useSWRMutation"})
+
+
+def _swr_hook_kind(
+    fn_n: tree_sitter.Node,
+    src: bytes,
+    shadowed: frozenset[str],
+    swr_imports: Mapping[str, str],
+) -> str | None:
+    """Return canonical SWR hook name if call invokes useSWR/useSWRImmutable/useSWRMutation."""
+    if fn_n.type == "identifier":
+        nm = _text(fn_n, src)
+        if nm in shadowed:
+            return None
+        if nm in swr_imports:
+            return swr_imports[nm]
+        if nm in _SWR_NAMES:
+            return nm
+        return None
+    if fn_n.type == "member_expression":
+        obj = fn_n.child_by_field_name("object")
+        prop = fn_n.child_by_field_name("property")
+        if obj is not None and prop is not None and obj.type == "identifier":
+            obj_nm, prop_nm = _text(obj, src), _text(prop, src)
+            if obj_nm not in shadowed and obj_nm in swr_imports and prop_nm in _SWR_NAMES:
+                return prop_nm
+    return None
+
+
+def _extract_swr_key_exprs(arg0: tree_sitter.Node, src: bytes) -> list[tree_sitter.Node]:
+    """Extract URL candidate expression node(s) from useSWR first key argument."""
+    if arg0.type == "array" and arg0.named_children:
+        return _extract_swr_key_exprs(arg0.named_children[0], src)
+    if arg0.type == "ternary_expression":
+        out: list[tree_sitter.Node] = []
+        for field in ("consequence", "alternative"):
+            br = arg0.child_by_field_name(field)
+            if br is None or br.type in ("null", "undefined", "false"):
+                continue
+            if br.type == "identifier" and _text(br, src) in ("undefined", "null"):
+                continue
+            out.extend(_extract_swr_key_exprs(br, src))
+        return out
+    if arg0.type == "arrow_function":
+        params_n = arg0.child_by_field_name("parameters")
+        has_params = params_n is not None and bool(params_n.named_children)
+        if not has_params and arg0.child_by_field_name("parameter") is None:
+            body = arg0.child_by_field_name("body")
+            if body is not None:
+                if body.type == "statement_block":
+                    for st in body.named_children:
+                        if st.type == "return_statement" and st.named_children:
+                            return _extract_swr_key_exprs(st.named_children[0], src)
+                else:
+                    return _extract_swr_key_exprs(body, src)
+        return []
+    return [arg0]
+
+
+def _trace_swr_call(
+    swr_kind: str,
+    nargs: list[tree_sitter.Node],
+    src: bytes,
+    consts: dict[str, str],
+    rel_file: str,
+    ln: int,
+    sym_qn: str,
+) -> list[TracedHttpCall]:
+    """Trace ``useSWR*`` key argument(s) into resolved HTTP calls."""
+    if not nargs:
+        return []
+    # Check explicit method if options object was passed as 2nd or 3rd arg.
+    explicit_method: str | None = None
+    for opt_arg in nargs[1:3]:
+        if opt_arg.type == "object":
+            prop = lookup(opt_arg, "method", {}, {})
+            if prop.state == "literal":
+                explicit_method = _HTTP_METHODS.get(prop.value.lower())
+    if swr_kind == "useSWRMutation":
+        if explicit_method is None:
+            return []
+        method = explicit_method
+    else:
+        method = explicit_method or "GET"
+
+    calls: list[TracedHttpCall] = []
+    for expr in _extract_swr_key_exprs(nargs[0], src):
+        ep, _ = _eval_expr_parts(expr, src, consts, set(), allow_template_slots=True)
+        lowered = _lower_template_parts(ep) if ep is not None else None
+        if lowered is None:
+            continue
+        calls.append(
+            TracedHttpCall(rel_file, ln, method, lowered[0], "resolved", "", swr_kind, sym_qn)
+        )
+    return calls
+
+
+def _eval_block_local_consts(
+    block_node: tree_sitter.Node,
+    src: bytes,
+    base_consts: Mapping[str, str],
+) -> tuple[dict[str, str], set[str]]:
+    """Evaluate bounded intra-block ``const`` string/template declarations in source order."""
+    local_c = dict(base_consts)
+    declared: set[str] = set()
+    for ch in block_node.named_children:
+        if ch.type not in ("lexical_declaration", "variable_declaration"):
+            continue
+        is_const = any(t.type == "const" for t in ch.children)
+        for dec in ch.named_children:
+            if dec.type != "variable_declarator":
+                continue
+            nn = dec.child_by_field_name("name")
+            vn = dec.child_by_field_name("value")
+            if nn is None or nn.type != "identifier":
+                continue
+            vname = _text(nn, src)
+            declared.add(vname)
+            if not is_const or vn is None:
+                local_c.pop(vname, None)
+                continue
+            if vn.type == "string":
+                local_c[vname] = _strip_quotes(_text(vn, src))
+            elif vn.type in ("template_string", "binary_expression", "identifier"):
+                ep, _ = _eval_expr_parts(vn, src, local_c, set(), allow_template_slots=True)
+                lowered = _lower_template_parts(ep) if ep is not None else None
+                if lowered is not None:
+                    local_c[vname] = lowered[0]
+                else:
+                    local_c.pop(vname, None)
+            else:
+                local_c.pop(vname, None)
+    return local_c, declared
 
 
 def _symbol_for_line(
@@ -519,6 +659,27 @@ def trace_http_wrapper_calls(
             consts_by_file[rel_file], transports_by_file[rel_file] = c, t
             adapters_by_file[rel_file], default_exports[rel_file] = a, de
             bound_adapter_calls.update(bac)
+
+    # Enrich module consts with 1-hop imported string/template constants (e.g. BASE_URL)
+    # and re-evaluate top-level const templates that reference imported constants.
+    if callable(resolve_ts_file):
+        for _ in range(2):
+            for rel_file, (tree, src) in sorted(trees.items()):
+                ff = file_facts.get(rel_file)
+                if ff is None:
+                    continue
+                cur_c = consts_by_file[rel_file]
+                for imp in ff.imports:
+                    tgt = resolve_ts_file(rel_file, imp.module)
+                    if not isinstance(tgt, str) or tgt not in consts_by_file:
+                        continue
+                    tgt_c = consts_by_file[tgt]
+                    for orig, alias in imp.names:
+                        loc = alias or orig
+                        if orig in tgt_c and loc not in cur_c:
+                            cur_c[loc] = tgt_c[orig]
+                upd_c, _ = _eval_block_local_consts(tree.root_node, src, cur_c)
+                cur_c.update(upd_c)
 
     def _follow_barrel(
         tgt_file: str, sym: str, seen: set[tuple[str, str]] | None = None
@@ -639,28 +800,41 @@ def trace_http_wrapper_calls(
     results: list[TracedHttpCall] = []
     for rel_file, (tree, src) in sorted(trees.items()):
         consts, mod_prefix = consts_by_file[rel_file], module_path_for_file(rel_file)
-        stack: list[tuple[tree_sitter.Node, frozenset[str]]] = [(tree.root_node, frozenset())]
+        swr_imports: dict[str, str] = {}
+        if (ff_cur := file_facts.get(rel_file)) is not None:
+            for imp in ff_cur.imports:
+                if imp.module in ("swr", "swr/immutable", "swr/mutation"):
+                    for orig, alias in imp.names:
+                        loc = alias or orig
+                        if imp.module == "swr/immutable" and orig == "default":
+                            swr_imports[loc] = "useSWRImmutable"
+                        elif imp.module == "swr/mutation" and orig == "default":
+                            swr_imports[loc] = "useSWRMutation"
+                        elif orig == "default":
+                            swr_imports[loc] = "useSWR"
+                        elif orig in _SWR_NAMES:
+                            swr_imports[loc] = orig
+        stack: list[tuple[tree_sitter.Node, frozenset[str], dict[str, str]]] = [
+            (tree.root_node, frozenset(), dict(consts))
+        ]
         while stack:
-            node, shadowed = stack.pop()
+            node, shadowed, cur_consts = stack.pop()
             if node.type in (*_FN_TYPES, "method_definition"):
                 p_n = (
                     node.child_by_field_name("parameters")
                     or node.child_by_field_name("parameter")
                 )
-                fn_sh = shadowed | _binding_names(p_n, src)
+                p_names = _binding_names(p_n, src)
+                fn_sh = shadowed | p_names
+                fn_consts = {k: v for k, v in cur_consts.items() if k not in p_names}
                 if (bd := node.child_by_field_name("body")) is not None:
-                    stack.append((bd, fn_sh))
+                    stack.append((bd, fn_sh, fn_consts))
                 continue
             if node.type == "statement_block":
-                blk_sh = set(shadowed)
+                blk_consts, declared = _eval_block_local_consts(node, src, cur_consts)
+                frozen_blk = shadowed | declared
                 for ch in reversed(node.children):
-                    if ch.type in ("lexical_declaration", "variable_declaration"):
-                        for d in ch.named_children:
-                            if d.type == "variable_declarator":
-                                blk_sh.update(_binding_names(d.child_by_field_name("name"), src))
-                frozen_blk = frozenset(blk_sh)
-                for ch in reversed(node.children):
-                    stack.append((ch, frozen_blk))
+                    stack.append((ch, frozen_blk, blk_consts))
                 continue
             if node.type == "call_expression":
                 fn_n = node.child_by_field_name("function")
@@ -677,10 +851,17 @@ def trace_http_wrapper_calls(
                         else:
                             sym_qn = _symbol_for_line(rel_file, ln, mod_prefix, file_facts)
                             traced_fetch = _trace_direct_fetch(
-                                nargs, src, consts, rel_file, ln, sym_qn
+                                nargs, src, cur_consts, rel_file, ln, sym_qn
                             )
                             if traced_fetch is not None:
                                 results.append(traced_fetch)
+                    elif (
+                        swr_kind := _swr_hook_kind(fn_n, src, shadowed, swr_imports)
+                    ) is not None and nargs:
+                        sym_qn = _symbol_for_line(rel_file, ln, mod_prefix, file_facts)
+                        results.extend(
+                            _trace_swr_call(swr_kind, nargs, src, cur_consts, rel_file, ln, sym_qn)
+                        )
                     elif (
                         fn_n.type == "identifier"
                         and fn_txt not in shadowed
@@ -699,7 +880,7 @@ def trace_http_wrapper_calls(
                                 0, (), tr,
                             )
                             traced = _resolve_call(
-                                synth_am, args_n, src, consts, rel_file, ln,
+                                synth_am, args_n, src, cur_consts, rel_file, ln,
                                 sym_qn, fn_txt, transports_by_file, _resolve_import,
                             )
                             if traced is not None:
@@ -720,19 +901,26 @@ def trace_http_wrapper_calls(
                                 if amap is not None and mname in amap:
                                     sym_qn = _symbol_for_line(rel_file, ln, mod_prefix, file_facts)
                                     traced = _resolve_call(
-                                        amap[mname], args_n, src, consts, rel_file, ln,
+                                        amap[mname], args_n, src, cur_consts, rel_file, ln,
                                         sym_qn, rvar, transports_by_file, _resolve_import,
                                     )
                                     if traced is not None:
                                         results.append(traced)
             for ch in reversed(node.children):
-                stack.append((ch, shadowed))
+                stack.append((ch, shadowed, cur_consts))
     if called_transport_fetches:
         results = [
             r for r in results
             if not (r.receiver == "fetch" and (r.file, r.line) in called_transport_fetches)
         ]
-    return results
+    deduped: list[TracedHttpCall] = []
+    seen_calls: set[tuple[str, int, str, str, str]] = set()
+    for r in results:
+        key = (r.file, r.line, r.method, r.path, r.status)
+        if key not in seen_calls:
+            seen_calls.add(key)
+            deduped.append(r)
+    return deduped
 
 
 def build_wrapper_candidate_inventory(

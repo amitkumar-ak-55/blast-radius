@@ -199,7 +199,7 @@ def collect_contract_candidate_files(
     # during multi-hop barrel traversal to avoid generic name-match-only fanout.
     if any(f.endswith((".ts", ".tsx", ".d.ts", ".jsx", ".js")) for f in relevant):
         hop_nodes = {f for f in candidates if f.endswith((".ts", ".tsx", ".jsx", ".js"))}
-        for _ in range(2):
+        for _ in range(5):
             if not hop_nodes:
                 break
             next_nodes: set[str] = set()
@@ -220,6 +220,28 @@ def iter_scoped_edge_tuples(
     """Return ordered ``(order, source_file, target_file, target_name, candidate_group)``."""
     edges = getattr(res, "edges", ())
     if not edges:
+        shards_meta = getattr(res, "_clean_edge_shards_meta", None)
+        if (
+            candidate_files is not None
+            and isinstance(shards_meta, tuple)
+            and len(shards_meta) == 4
+        ):
+            import zlib
+            from blastradius.sqlite_cache import load_sqlite_edge_shards
+
+            repo_root, f_digest, c_digest, asc = shards_meta
+            buckets = {zlib.crc32(sf.encode("utf-8")) & 63 for sf in candidate_files}
+            shard_items = load_sqlite_edge_shards(
+                repo_root, f_digest, c_digest, buckets, allow_sidecars=asc
+            )
+            if shard_items is not None:
+                srows: list[tuple[int, str, str, str, str]] = [
+                    (int(it[0]), str(it[1]), str(it[2]), str(it[3]), str(it[4]))
+                    for it in shard_items
+                    if str(it[1]) in candidate_files
+                ]
+                srows.sort(key=lambda r: r[0])
+                return srows
         raw_loader = getattr(res, "_lazy_raw_edges_loader", None)
         if callable(raw_loader):
             bundle = raw_loader()

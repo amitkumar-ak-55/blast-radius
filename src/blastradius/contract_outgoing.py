@@ -176,11 +176,19 @@ def check_python_outgoing_contracts(
     old_local_defs: dict[str, str] = {}
     if same_file_check:
         sf_sigs, _ = _extract_py_sigs(new_src)
-        new_local_defs = {fn: edited_file for fn in sf_sigs if fn not in new_sym_map}
+        new_local_defs = {
+            fn.split(".", 1)[0]: edited_file
+            for fn in sf_sigs
+            if fn.split(".", 1)[0] not in new_sym_map
+        }
         all_prods[edited_file] = new_src
         if old_src:
             osf_sigs, _ = _extract_py_sigs(old_src)
-            old_local_defs = {fn: edited_file for fn in osf_sigs if fn not in old_sym_map}
+            old_local_defs = {
+                fn.split(".", 1)[0]: edited_file
+                for fn in osf_sigs
+                if fn.split(".", 1)[0] not in old_sym_map
+            }
 
     prod_surfaces: dict[str, Any] = {}
     for pf, psrc in all_prods.items():
@@ -245,9 +253,10 @@ def check_python_outgoing_contracts(
             continue
         is_same = prod_file == edited_file
         if not is_same:
+            orig_root = orig.split(".", 1)[0]
             root_nm = next(
-                (loc for loc, (t, o) in new_sym_map.items() if t == prod_file and o == orig),
-                orig,
+                (loc for loc, (t, o) in new_sym_map.items() if t == prod_file and o == orig_root),
+                orig_root,
             )
             # Only check import-level unsafe bindings here;
             # sequential assignment rebinds are handled directly by collect_py_outgoing_calls.
@@ -287,7 +296,7 @@ def check_python_outgoing_contracts(
                 )
             )
         elif orig not in prod_sigs:
-            if is_dyn or orig in non_sig:
+            if is_dyn or orig in non_sig or "." in orig:
                 continue
             if old_tree is not None and old_all_fps[fp_all] > 0:
                 old_all_fps[fp_all] -= 1
