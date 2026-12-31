@@ -12,9 +12,9 @@ BlastRadius `v1.5.0` adds daemon-free pre-edit GPS for multi-file and shared-sym
   - 8-file mixed-diff (`R04_T5_hook`) `blastradius check`: **`82.79 s` -> `5.32-5.61 s`** (`0` false positives)
   - Clean `HEAD` `blastradius check`: **`0.48 s`**, settled `cache.sqlite`: **`60.31 MiB`**
 - **Live Codex A/B Pilot on `onyx-dot-app/onyx` (`gpt-5.6-luna`, `8,883` files, 10 runs across Slice A `medium` and Slice B `low`):**
-  - `gps` achieved **`MCP Before Edit = True` on 5/5 `gps` runs** (`Pass@1 = 1` on `5/5`, `0` collateral, `0` false hook blocks).
-  - Slice A (`medium`, `T2/T4/T5`): `T5` cut `Grep/Read` `8 -> 4` and total tokens `500,849 -> 432,763` (`-13.6%`); `T4` `plain` timed out at `756.84 s` (`0/3`) while `gps` passed `3/3` in `132.19 s` (`331,690` tokens); `T2` both passed `16/16` (`plain`: `314,570` tokens / `204.98 s`, `gps`: `442,286` tokens / `207.95 s`).
-  - Slice B (`low`, `T4/T5`): `T5` cut `Grep/Read` `5 -> 4` and total tokens `450,988 -> 363,678` (`-19.4%`); `T4` cut `Grep/Read` `6 -> 4` (`220,321` vs `244,355` tokens), both `Pass@1 = 1`.
+  - `gps` achieved `Pass@1 = 1` on `5/5` runs (`0` collateral, `0` false hook blocks) and attempted `get_blast_radius` before first edit on `5/5` runs, **though post-hoc forensic audit showed all 5 `v1.5.0` MCP calls were rejected by Codex under `approval_policy="never"` (`payload_chars: 0`)** due to missing `readOnlyHint` annotations (fixed in `v1.5.2`, verified live with `mcp_completed_calls=1`, `mcp_payload_chars=1850`).
+  - Slice A (`medium`, `T2/T4/T5`): `T5` (`plain`: `500,849` tokens / `8` `Grep/Read`, `gps`: `432,763` tokens / `4` `Grep/Read`); `T4` (`plain` timed out at `756.84 s` `0/3`, `gps`: `331,690` tokens / `132.19 s` `3/3`); `T2` (`plain`: `314,570` tokens / `204.98 s`, `gps`: `442,286` tokens / `207.95 s`, both `16/16`).
+  - Slice B (`low`, `T4/T5`): `T5` (`plain`: `450,988` tokens / `5` `Grep/Read`, `gps`: `363,678` tokens / `4` `Grep/Read`); `T4` (`plain`: `220,321` tokens / `6` `Grep/Read`, `gps`: `244,355` tokens / `4` `Grep/Read`), all `Pass@1 = 1`. *(Because MCP payloads were not delivered in `v1.5.0`, these deltas reflect the GPS developer instructions and `SKILL.md` workflow rather than MCP payload delivery.)*
 
 ## Version 1.3.0
 

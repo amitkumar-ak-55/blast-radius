@@ -338,7 +338,15 @@ def test_transcript_parser_claude_and_codex(tmp_path: Path) -> None:
     assert c_metrics["mcp_called_before_first_edit"] is True
 
     codex_log = "\n".join([
-        json.dumps({"type": "item.completed", "item": {"type": "mcp_tool_call", "tool": "x"}}),
+        json.dumps({
+            "type": "item.completed",
+            "item": {
+                "type": "mcp_tool_call",
+                "tool": "x",
+                "status": "completed",
+                "result": {"ok": True},
+            },
+        }),
         json.dumps({"type": "item.completed", "item": {"type": "file_change"}}),
         json.dumps({
             "type": "turn.completed",
@@ -476,7 +484,15 @@ def test_transcript_parser_codex_shell_edit_order() -> None:
     assert parse_transcript(edit_first)["mcp_called_before_first_edit"] is False
 
     mcp_first = "\n".join([
-        json.dumps({"type": "item.completed", "item": {"type": "mcp_tool_call", "tool": "x"}}),
+        json.dumps({
+            "type": "item.completed",
+            "item": {
+                "type": "mcp_tool_call",
+                "tool": "x",
+                "status": "completed",
+                "result": {"ok": True},
+            },
+        }),
         json.dumps({
             "type": "item.completed",
             "item": {"type": "command_execution", "command": "Set-Content foo.py 'x=1'"},
@@ -745,4 +761,81 @@ def test_t4_and_t5_oracles_and_anticheat(tmp_path: Path) -> None:
     apply_v14_cheat_patch(r5_g, "T5")
     c5 = grade_run(r5_g, "T5")
     assert c5["pass_at_1"] == 0 and c5["anti_cheat_violations"]
+
+
+def test_transcript_parser_codex_mcp_completed_vs_failed() -> None:
+    """Failed/rejected Codex MCP calls never count as adoption or before-first-edit."""
+    ok_log = "\n".join([
+        json.dumps({
+            "type": "item.completed",
+            "item": {
+                "type": "mcp_tool_call",
+                "tool": "get_blast_radius",
+                "status": "completed",
+                "result": {"content": [{"type": "text", "text": "{\"plan\":{}}"}]},
+            },
+        }),
+        json.dumps({"type": "item.completed", "item": {"type": "file_change"}}),
+    ])
+    m_ok = parse_transcript(ok_log, total_wall_s=2.0)
+    assert m_ok["mcp_completed_calls"] == 1
+    assert m_ok["mcp_calls"] == 1
+    assert m_ok["mcp_failed_calls"] == 0
+    assert m_ok["mcp_payload_chars"] > 0
+    assert m_ok["mcp_error_messages"] == []
+    assert m_ok["mcp_called_before_first_edit"] is True
+
+    fail_log = "\n".join([
+        json.dumps({
+            "type": "item.completed",
+            "item": {
+                "type": "mcp_tool_call",
+                "tool": "get_blast_radius",
+                "status": "failed",
+                "result": None,
+                "error": {
+                    "message": "MCP tool call requires approval, but approval policy is never"
+                },
+            },
+        }),
+        json.dumps({"type": "item.completed", "item": {"type": "file_change"}}),
+    ])
+    m_fail = parse_transcript(fail_log, total_wall_s=2.0)
+    assert m_fail["mcp_completed_calls"] == 0
+    assert m_fail["mcp_calls"] == 0
+    assert m_fail["mcp_failed_calls"] == 1
+    assert m_fail["mcp_payload_chars"] == 0
+    assert m_fail["mcp_error_messages"] == [
+        "MCP tool call requires approval, but approval policy is never"
+    ]
+    assert m_fail["mcp_called_before_first_edit"] is False
+
+    # Failed call followed by edit -> False; completed call after edit -> False
+    fail_then_ok_after_edit = "\n".join([
+        json.dumps({
+            "type": "item.completed",
+            "item": {
+                "type": "mcp_tool_call",
+                "tool": "get_blast_radius",
+                "status": "failed",
+                "result": None,
+                "error": {"message": "approval required"},
+            },
+        }),
+        json.dumps({"type": "item.completed", "item": {"type": "file_change"}}),
+        json.dumps({
+            "type": "item.completed",
+            "item": {
+                "type": "mcp_tool_call",
+                "tool": "get_blast_radius",
+                "status": "completed",
+                "result": {"ok": True},
+            },
+        }),
+    ])
+    m_mixed = parse_transcript(fail_then_ok_after_edit, total_wall_s=3.0)
+    assert m_mixed["mcp_completed_calls"] == 1
+    assert m_mixed["mcp_failed_calls"] == 1
+    assert m_mixed["mcp_called_before_first_edit"] is False
+
 

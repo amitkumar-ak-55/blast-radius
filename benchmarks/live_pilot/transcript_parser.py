@@ -67,6 +67,24 @@ def _is_shell_edit(cmd: str) -> bool:
     )
 
 
+def _extract_error_snippet(err: Any) -> str:
+    msg = err.get("message", "") if isinstance(err, dict) else str(err)
+    return " ".join(str(msg).split())[:120]
+
+
+def _codex_mcp_outcome(item: dict[str, Any]) -> tuple[bool, int, str | None]:
+    """Return ``(completed, payload_chars, error_snippet)`` for a Codex mcp_tool_call."""
+    status = str(item.get("status", "")).lower()
+    err = item.get("error")
+    res = item.get("result")
+    if status == "failed" or err is not None:
+        return False, 0, _extract_error_snippet(err or "failed")
+    payload_chars = len(json.dumps(res, separators=(",", ":"))) if res is not None else 0
+    if (status == "completed" or not status) and res is not None and payload_chars > 0:
+        return True, payload_chars, None
+    return False, 0, None
+
+
 def parse_transcript(
     transcript_text: str,
     *,
@@ -80,7 +98,10 @@ def parse_transcript(
     cache_write_tokens = 0
     turns = 0
     grep_read_calls = 0
-    mcp_calls = 0
+    mcp_completed_calls = 0
+    mcp_failed_calls = 0
+    mcp_payload_chars = 0
+    mcp_error_messages: list[str] = []
     first_edit_idx: int | None = None
     first_mcp_idx: int | None = None
     tool_seq = 0
@@ -108,7 +129,7 @@ def parse_transcript(
         elif ev_type == "tool_use":
             tname = str(event.get("tool_name", ""))
             if _is_mcp_tool(tname):
-                mcp_calls += 1
+                mcp_completed_calls += 1
                 if first_mcp_idx is None:
                     first_mcp_idx = tool_seq
             elif _is_grep_read(tname):
@@ -138,7 +159,7 @@ def parse_transcript(
                     if isinstance(block, dict) and block.get("type") == "tool_use":
                         tool_name = str(block.get("name", ""))
                         if _is_mcp_tool(tool_name):
-                            mcp_calls += 1
+                            mcp_completed_calls += 1
                             if first_mcp_idx is None:
                                 first_mcp_idx = tool_seq
                         elif _is_grep_read(tool_name):
@@ -180,10 +201,16 @@ def parse_transcript(
             if isinstance(item, dict) and ev_type == "item.completed":
                 itype = str(item.get("type", ""))
                 if itype == "mcp_tool_call":
-                    tool_name = str(item.get("tool", item.get("name", "")))
-                    mcp_calls += 1
-                    if first_mcp_idx is None:
-                        first_mcp_idx = tool_seq
+                    ok, pchars, err_msg = _codex_mcp_outcome(item)
+                    if ok:
+                        mcp_completed_calls += 1
+                        mcp_payload_chars += pchars
+                        if first_mcp_idx is None:
+                            first_mcp_idx = tool_seq
+                    else:
+                        mcp_failed_calls += 1
+                        if err_msg and err_msg not in mcp_error_messages:
+                            mcp_error_messages.append(err_msg)
                     tool_seq += 1
                 elif itype == "command_execution":
                     cmd = str(item.get("command", ""))
@@ -231,7 +258,11 @@ def parse_transcript(
         "total_tokens": total_tokens,
         "turns": turns,
         "grep_read_calls": grep_read_calls,
-        "mcp_calls": mcp_calls,
+        "mcp_calls": mcp_completed_calls,
+        "mcp_completed_calls": mcp_completed_calls,
+        "mcp_failed_calls": mcp_failed_calls,
+        "mcp_payload_chars": mcp_payload_chars,
+        "mcp_error_messages": mcp_error_messages,
         "mcp_called_before_first_edit": mcp_before_edit,
         "hook_invocations": hook_invocations,
         "hook_blocks": hook_blocks,

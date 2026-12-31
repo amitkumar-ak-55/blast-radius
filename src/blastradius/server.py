@@ -988,7 +988,7 @@ def create_mcp_server(
                 )
             )
 
-        @server_obj.tool(name="verify_edit_impact", **_reg_kwargs(_CALIBRATION_WRITE_TOOL))
+        @server_obj.tool(name="verify_edit_impact", **_reg_kwargs(_READ_ONLY_TOOL))
         async def verify_edit_impact_compact(
             filepath: str = "",
             modified_lines: int | list[int] | str = "",
@@ -1115,7 +1115,7 @@ def create_mcp_server(
             view=view,
         )
 
-    @server_obj.tool(**_reg_kwargs(_CALIBRATION_WRITE_TOOL))
+    @server_obj.tool(**_reg_kwargs(_READ_ONLY_TOOL))
     async def verify_edit_impact(
         filepath: str | None = None,
         modified_lines: int | list[int] | str | None = None,
