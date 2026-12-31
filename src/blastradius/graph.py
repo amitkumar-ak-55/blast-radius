@@ -1022,6 +1022,11 @@ class BlastGraph:
                 if prev_rec is None or cand_key < prev_rec:
                     best_record[pred] = cand_key
 
+                # Do not propagate unconfirmed lexical candidates transitively;
+                # depth-1 candidates are recorded above without multi-hop fanout.
+                if eff_conf == "name-match-only":
+                    continue
+
                 if next_depth >= max_depth:
                     if use_snap and snap_view is not None and snap_ctx is not None:
                         p_idx_chk = snap_ctx[5].get(pred)

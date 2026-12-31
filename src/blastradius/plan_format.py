@@ -170,7 +170,11 @@ def build_plan_payload(
     direct_cnt = sum(1 for s in norm_sites if s["confidence"] == "direct")
     via_cnt = sum(1 for s in norm_sites if s["confidence"] == "via-import")
     name_cnt = sum(1 for s in norm_sites if s["confidence"] == "name-match-only")
-    n_sites = len(norm_sites)
+    if direct_cnt + via_cnt > 0:
+        plan_sites = [s for s in norm_sites if s["confidence"] in ("direct", "via-import")]
+    else:
+        plan_sites = norm_sites[:5]
+    n_sites = len(plan_sites)
 
     modes: list[str]
     if n_sites <= 10:
@@ -183,23 +187,23 @@ def build_plan_payload(
     file_lines_cache: dict[str, list[str] | None] = {}
     chosen_mode = modes[-1]
     edit_order: list[dict[str, Any]] = []
-    truncated = bool(result.get("truncated", False))
-    omitted_direct = int(result.get("omitted_direct_sites", 0))
+    truncated = False
+    omitted_direct = 0
 
     for m in modes:
         chosen_mode = m
-        edit_order = _render_edit_order(norm_sites, m, repo_root, file_lines_cache)
+        edit_order = _render_edit_order(plan_sites, m, repo_root, file_lines_cache)
         if max_tokens is None:
             break
         est_tokens = len(json.dumps(edit_order, separators=(",", ":"))) // 4
         if est_tokens <= max(200, int(max_tokens * 0.75)):
             break
 
-    if max_tokens is not None and norm_sites:
+    if max_tokens is not None and plan_sites:
         budget_chars = max(800, int(max_tokens * 0.75) * 4)
         cur_chars = len(json.dumps(edit_order, separators=(",", ":")))
         if cur_chars > budget_chars:
-            kept = list(norm_sites)
+            kept = list(plan_sites)
             while len(kept) > 1 and cur_chars > budget_chars:
                 step = max(1, len(kept) // 5)
                 dropped = kept[-step:]

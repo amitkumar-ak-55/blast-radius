@@ -14,8 +14,8 @@ from typing import TypeVar
 
 _T = TypeVar("_T")
 
-_SCHEMA_VERSION = "10"
-_PAYLOAD_FORMAT_VERSION = "10"
+_SCHEMA_VERSION = "11"
+_PAYLOAD_FORMAT_VERSION = "11"
 _KNOWN_LEGACY_FILES = (
     "facts.bin",
     "resolved.bin",

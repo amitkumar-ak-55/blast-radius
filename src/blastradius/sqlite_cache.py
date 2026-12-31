@@ -154,7 +154,9 @@ def load_sqlite_resolved(
             dec = lzma.decompress(raw_blob) if raw_blob.startswith(b"\xfd7zXZ\x00") else (
                 zlib.decompress(raw_blob)
             )
+            del raw_blob
             data = json.loads(dec.decode("utf-8"))
+            del dec
             if not isinstance(data, dict):
                 if raise_on_corrupt:
                     raise CacheCorruptionError(f"non-dict sqlite slot {slot}")

@@ -65,7 +65,8 @@ def build_target_index_rows(
 ) -> list[tuple[str, bytes]]:
     """Build ``(target_file, payload_zlib)`` rows for files with >= 1 confirmed caller."""
     edges = getattr(resolution, "edges", ())
-    if not edges:
+    resolved_routes = getattr(resolution, "resolved_routes", {}) or {}
+    if not edges and not resolved_routes:
         return []
 
     by_file: dict[str, dict[str, list[list[Any]]]] = {}
@@ -94,6 +95,49 @@ def build_target_index_rows(
             [sf, sline, sname, _CONF_CODE.get(conf, conf), _TYPE_CODE.get(etype, etype)]
         )
 
+    # Match non-test client/server HTTP contract endpoints (mounted routes + rewritten clients)
+    # when unambiguous, matching BlastGraph._populate_contracts.
+    if file_facts:
+        from blastradius.mounted_routes import mounted_server_endpoints
+
+        srv_by_path: dict[str, list[Any]] = {}
+        extra_cli = tuple(getattr(resolution, "extra_client_endpoints", ()) or ())
+        overridden_cli = {(ep.file, int(ep.line)) for ep in extra_cli}
+        cli_eps: list[tuple[str, Any]] = [(ep.file, ep) for ep in extra_cli]
+        for ep in mounted_server_endpoints(file_facts.values(), resolved_routes):
+            srv_by_path.setdefault(str(getattr(ep, "path", "")), []).append(ep)
+        for posix_file, facts in file_facts.items():
+            for ep in facts.contract_endpoints:
+                if ep.role == "server":
+                    srv_by_path.setdefault(ep.path, []).append(ep)
+                elif ep.role == "client" and (posix_file, int(ep.line)) not in overridden_cli:
+                    cli_eps.append((posix_file, ep))
+        for cli_file, cli_ep in cli_eps:
+            c_meth = cli_ep.method.upper()
+            cands = [
+                s for s in srv_by_path.get(cli_ep.path, [])
+                if s.method.upper() == c_meth or s.method.upper() == "ANY" or c_meth == "ANY"
+            ]
+            uniq_cands = list({(s.file, s.symbol, s.method.upper()): s for s in cands}.values())
+            if c_meth == "ANY" and len(uniq_cands) > 1:
+                get_cands = [s for s in uniq_cands if s.method.upper() == "GET"]
+                if len(get_cands) == 1:
+                    uniq_cands = get_cands
+            if len(uniq_cands) != 1:
+                continue
+            srv_ep = uniq_cands[0]
+            tf = srv_ep.file
+            tname = srv_ep.symbol or f"{srv_ep.method.upper()} {srv_ep.path}".strip()
+            if not tf or not tname:
+                continue
+            dedup_key = (tf, tname, cli_file, int(cli_ep.line), cli_ep.symbol)
+            if dedup_key in seen:
+                continue
+            seen[dedup_key] = None
+            by_file.setdefault(tf, {}).setdefault(tname, []).append(
+                [cli_file, int(cli_ep.line), cli_ep.symbol, "d", _TYPE_CODE["api_contract"]]
+            )
+
     out: list[tuple[str, bytes]] = []
     for tf in sorted(by_file):
         callers_map = by_file[tf]
@@ -114,11 +158,11 @@ def build_target_index_rows(
                     file_table.append(sf)
                 packed_items.append([idx, sline, c_code, t_code])
             sorted_callers[tname] = packed_items
-        facts = file_facts.get(tf)
+        tf_facts = file_facts.get(tf)
         payload = {
             "files": file_table,
-            "defs": _def_rows_for_file(facts),
-            "routes": _route_rows_for_file(facts),
+            "defs": _def_rows_for_file(tf_facts),
+            "routes": _route_rows_for_file(tf_facts),
             "callers": sorted_callers,
         }
         raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
