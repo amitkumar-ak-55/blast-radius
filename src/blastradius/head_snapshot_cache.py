@@ -30,12 +30,12 @@ _HEAD_META = "resolved.head.json"
 
 
 def _head_commit(repo_root: Path, git: str) -> str | None:
-    proc = subprocess.run(
-        [git, "-C", str(repo_root), "rev-parse", "HEAD"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True, check=False, timeout=10,
-    )
-    return proc.stdout.decode("ascii").strip() if proc.returncode == 0 else None
+    from blastradius.git_exec import run_git_safe
+
+    proc = run_git_safe(["-C", str(repo_root), "rev-parse", "HEAD"], timeout=10.0, text=False)
+    if proc is None or proc.returncode != 0:
+        return None
+    return str(proc.stdout.decode("ascii").strip())
 
 
 def preserve_head_resolved_snapshot(
@@ -92,15 +92,14 @@ def preserve_head_resolved_snapshot(
                 except (sqlite3.Error, OSError):
                     pass
             return True
-        status = subprocess.run(
-        [
-            git, "-C", str(repo_root), "status",
-            "--porcelain", "--untracked-files=all",
-        ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True, check=False, timeout=10,
+        from blastradius.git_exec import run_git_safe
+
+        status = run_git_safe(
+            ["-C", str(repo_root), "status", "--porcelain", "--untracked-files=all"],
+            timeout=10.0,
+            text=False,
         )
-        if status.returncode != 0 or status.stdout.strip(b"\r\n "):
+        if status is None or status.returncode != 0 or status.stdout.strip(b"\r\n "):
             return False
         db_path = contained_cache_path(repo_root, _SQLITE_FILE_NAME)
         if not db_path.is_file():

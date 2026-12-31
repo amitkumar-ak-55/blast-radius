@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import stat
-import subprocess
 import sys
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -360,34 +359,20 @@ def _iter_files_git(
     repo_root: Path, extensions: tuple[str, ...]
 ) -> list[Path] | None:
     """List non-ignored source files via ``git ls-files`` when in a git repository."""
+    from blastradius.git_exec import run_git_safe
+
     dot_git = repo_root / ".git"
     if not (dot_git.is_file() or (dot_git / "HEAD").is_file()):
         return None
-    git_bin = shutil.which("git")
-    if git_bin is None:
+    if shutil.which("git") is None:
         return None
-    try:
-        proc = subprocess.run(
-            [
-                git_bin,
-                "-C",
-                str(repo_root),
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(
-            f"[blastradius] warning: git ls-files failed; falling back to directory walk: {exc}",
-            file=sys.stderr,
-        )
+    proc = run_git_safe(
+        ["-C", str(repo_root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        timeout=15.0,
+        text=False,
+    )
+    if proc is None:
+        return None
         return None
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()

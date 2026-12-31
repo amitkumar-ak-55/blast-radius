@@ -40,15 +40,25 @@ def setup_codex_gps_workspace(run_dir: Path) -> str:
     )
 
 
-def codex_gps_flags(run_dir: Path, pilot_python: Path) -> list[str]:
+def codex_gps_flags(
+    run_dir: Path, pilot_python: Path, *, trace_path: Path | None = None
+) -> list[str]:
     """Return Codex ``-c`` flags wiring Core+Compact MCP and GPS developer instructions."""
     dev_inst = setup_codex_gps_workspace(run_dir)
     root_posix = str(run_dir).replace(chr(92), "/")
     py_posix = str(pilot_python).replace(chr(92), "/")
-    return [
+    flags = [
         "-c", f'mcp_servers.blastradius.command="{py_posix}"',
         "-c", 'mcp_servers.blastradius.args=["-m","blastradius","serve",'
         '"--profile","core","--output-profile","compact"]',
         "-c", f'mcp_servers.blastradius.env.BLASTRADIUS_REPO_ROOT="{root_posix}"',
+        "-c", "mcp_servers.blastradius.tool_timeout_sec=90",
         "-c", f"developer_instructions={json.dumps(dev_inst)}",
     ]
+    if trace_path is not None:
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        tr_posix = str(trace_path).replace(chr(92), "/")
+        flags.extend([
+            "-c", f'mcp_servers.blastradius.env.BLASTRADIUS_MCP_TRACE_PATH="{tr_posix}"',
+        ])
+    return flags

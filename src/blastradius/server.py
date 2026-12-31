@@ -306,12 +306,14 @@ def run_get_blast_radius(
                 )
                 if not target_res.get("ok"):
                     if target_res.get("ambiguous"):
-                        amb = {
+                        amb: dict[str, Any] = {
                             "ambiguous": True,
                             "candidates": target_res.get("candidates", []),
                             "symbol": target_res.get("symbol", ""),
                             "truncated": False,
                         }
+                        if target_res.get("hint"):
+                            amb["hint"] = target_res["hint"]
                         if output_profile == "compact":
                             return canonicalize_dict(
                                 project_blast_radius_compact(
@@ -382,11 +384,14 @@ def run_get_blast_radius(
             for entry in result.get("affected", [])
             if isinstance(entry, dict)
         }
-        co_change_files = get_cochange_suggestions(
-            repo_root,
-            rel_filepath,
-            exclude_files=static_affected_files,
-        )
+        if view == "plan" and output_profile == "compact":
+            co_change_files: list[dict[str, Any]] = []
+        else:
+            co_change_files = get_cochange_suggestions(
+                repo_root,
+                rel_filepath,
+                exclude_files=static_affected_files,
+            )
         result["calibrated"] = risk_res["calibrated"]
         result["co_change_files"] = co_change_files
         result["contracts"] = risk_res["hidden_contracts"]

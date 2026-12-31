@@ -1478,11 +1478,13 @@ def resolve_blast_target(
                 {k: v for k, v in c.items() if not k.startswith("_")}
                 for c in route_cands[:15]
             ]
+            first_kind = str(public_cands[0].get("kind", "")).removeprefix("route:")
             return {
                 "ok": False,
                 "ambiguous": True,
                 "symbol": sym_clean,
                 "candidates": public_cands,
+                "hint": f"Multiple routes match; pass an exact route such as {first_kind!r}.",
             }
         return {
             "ok": False,
@@ -1494,6 +1496,50 @@ def resolve_blast_target(
     defs = graph.find_definitions(sym_clean)
     if rel_filepath is not None:
         defs = [d for d in defs if d.file == rel_filepath]
+    if not defs and "." in sym_clean:
+        mod_prefix = sym_clean.rsplit(".", 1)[0]
+        mod_suffix = mod_prefix.replace(".", "/") + ".py"
+        mod_routes: list[dict[str, Any]] = []
+        seen_mod_r: set[tuple[str, int, str]] = set()
+        for _np, ep_items in sorted(graph._endpoints_by_norm_path.items()):
+            for ep, _ in ep_items:
+                if ep.role != "server" or ep.protocol != "http":
+                    continue
+                if not (ep.symbol.startswith(mod_prefix + ".") or ep.file.endswith(mod_suffix)):
+                    continue
+                rk = (ep.file, int(ep.line), ep.symbol)
+                if rk in seen_mod_r:
+                    continue
+                seen_mod_r.add(rk)
+                mod_routes.append({
+                    "file": ep.file,
+                    "line_start": int(ep.line),
+                    "line_end": int(ep.line),
+                    "qualified_name": ep.symbol or f"{ep.method.upper()} {ep.path}",
+                    "kind": f"route:{ep.method.upper()} {ep.path}",
+                    "_method": ep.method.upper(),
+                    "_path": ep.path,
+                })
+        if len(mod_routes) == 1:
+            hit = mod_routes[0]
+            return {
+                "ok": True,
+                "filepath": hit["file"],
+                "lines": [hit["line_start"]],
+                "resolved_symbol": hit["qualified_name"],
+                "resolved_route": {"method": hit["_method"], "path": hit["_path"]},
+            }
+        if len(mod_routes) > 1:
+            mod_routes.sort(key=lambda c: (c["file"], c["line_start"], c["qualified_name"]))
+            pub = [{k: v for k, v in c.items() if not k.startswith("_")} for c in mod_routes[:15]]
+            first_kind = str(pub[0].get("kind", "")).removeprefix("route:")
+            return {
+                "ok": False,
+                "ambiguous": True,
+                "symbol": sym_clean,
+                "candidates": pub,
+                "hint": f"Multiple routes on module; pass an exact route such as {first_kind!r}.",
+            }
     if not defs:
         return {
             "ok": False,

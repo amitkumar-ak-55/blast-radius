@@ -13,7 +13,7 @@ from .tasks_v14 import TASKS_V14, OracleSite, TaskSpec
 
 ONYX_SHA = "a1c75742d4ce848e56b1dd95e174aff2ba31cd1e"
 ONYX_REPO_URL = "https://github.com/onyx-dot-app/onyx.git"
-BLASTRADIUS_VERSION = "1.5.3"
+BLASTRADIUS_VERSION = "1.5.4"
 BLASTRADIUS_DIST_NAME = "blastradius-skill"
 MAX_BASE_CACHE_BYTES = 65_011_712
 MAX_WARM_HEAD_CHECK_S = 5.0

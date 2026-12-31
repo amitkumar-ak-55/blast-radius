@@ -91,28 +91,20 @@ _GIT_PREFIX_CACHE: dict[Path, str] = {}
 
 def _git_show_prefix(repo_root: Path) -> str:
     """Return cached ``git rev-parse --show-prefix`` for ``repo_root``."""
+    from blastradius.git_exec import run_git_safe
+
     resolved = repo_root.resolve()
     cached = _GIT_PREFIX_CACHE.get(resolved)
     if cached is not None:
         return cached
-    git_bin = shutil.which("git")
-    if git_bin is None:
-        return ""
-    try:
-        proc = subprocess.run(
-            [git_bin, "-C", str(resolved), "rev-parse", "--show-prefix"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            timeout=10,
-        )
-        prefix = (
-            proc.stdout.decode("utf-8", errors="replace").rstrip("\r\n")
-            if proc.returncode == 0
-            else ""
-        )
-    except (OSError, subprocess.SubprocessError):
-        prefix = ""
+    proc = run_git_safe(
+        ["-C", str(resolved), "rev-parse", "--show-prefix"], timeout=10.0, text=False
+    )
+    prefix = (
+        proc.stdout.decode("utf-8", errors="replace").rstrip("\r\n")
+        if (proc is not None and proc.returncode == 0)
+        else ""
+    )
     if len(_GIT_PREFIX_CACHE) > 32:
         _GIT_PREFIX_CACHE.clear()
     _GIT_PREFIX_CACHE[resolved] = prefix
@@ -121,25 +113,20 @@ def _git_show_prefix(repo_root: Path) -> str:
 
 def _load_git_head_sources(repo_root: Path, rel_files: list[str] | set[str]) -> dict[str, str]:
     """Read HEAD versions of ``rel_files`` in one ``git cat-file --batch`` invocation."""
+    from blastradius.git_exec import run_git_safe
+
     ordered = sorted(set(rel_files))
     if not ordered:
         return {}
-    git_bin = shutil.which("git")
-    if git_bin is None:
-        return {}
     prefix = _git_show_prefix(repo_root)
     query = "".join(f"HEAD:{prefix}{rel}\n" for rel in ordered).encode("utf-8")
-    try:
-        proc = subprocess.run(
-            [git_bin, "-C", str(repo_root), "cat-file", "--batch"],
-            input=query,
-            capture_output=True,
-            check=False,
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    if proc.returncode != 0:
+    proc = run_git_safe(
+        ["-C", str(repo_root), "cat-file", "--batch"],
+        timeout=15.0,
+        text=False,
+        input_bytes=query,
+    )
+    if proc is None or proc.returncode != 0:
         return {}
     out: dict[str, str] = {}
     buf = memoryview(proc.stdout)
@@ -348,22 +335,22 @@ def _collect_git_status_targets(
     persist_cache: bool = True,
 ) -> tuple[bool, set[str]]:
     """Return ``(ok, dirty_or_untracked_paths)`` ignoring ``.blastradius/``."""
+    from blastradius.git_exec import run_git_safe
+
     found: set[str] = set()
     loaded_cache = cached_hashes is not None
     lazy_hashes = cached_hashes
     try:
-        proc = subprocess.run(
+        proc = run_git_safe(
             [
-                git_bin, "-c", "core.quotepath=false",
+                "-c", "core.quotepath=false",
                 "--no-optional-locks", "-C", str(repo_root), "status", "--porcelain", "-z",
                 "--", ".",
             ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            timeout=10,
+            timeout=10.0,
+            text=False,
         )
-        if proc.returncode != 0:
+        if proc is None or proc.returncode != 0:
             return False, set()
         prefix = _git_show_prefix(repo_root)
         entries = iter(proc.stdout.decode("utf-8").split("\0"))
@@ -389,18 +376,16 @@ def _collect_git_status_targets(
                 if extra and extra != ".blastradius" and not extra.startswith(".blastradius/"):
                     found.add(extra)
         if untracked_dirs:
-            ls_proc = subprocess.run(
+            ls_proc = run_git_safe(
                 [
-                    git_bin, "-c", "core.quotepath=false",
+                    "-c", "core.quotepath=false",
                     "-C", str(repo_root), "ls-files", "-z", "--others",
                     "--exclude-standard", "--", *untracked_dirs,
                 ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=False,
-                timeout=10,
+                timeout=10.0,
+                text=False,
             )
-            if ls_proc.returncode == 0:
+            if ls_proc is not None and ls_proc.returncode == 0:
                 for u_path in ls_proc.stdout.decode("utf-8").split("\0"):
                     if not u_path:
                         continue
@@ -429,20 +414,17 @@ def _collect_git_status_targets(
 
 def _git_commit_exists(git_bin: str, repo_root: Path, rev: str = "HEAD") -> bool:
     """Return True only when ``rev`` resolves to a real commit object in ``repo_root``."""
-    try:
-        proc = subprocess.run(
-            [
-                git_bin, "--no-optional-locks", "-C",
-                str(repo_root), "rev-parse", "--verify", f"{rev}^{{commit}}",
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            timeout=10,
-        )
-        return proc.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+    from blastradius.git_exec import run_git_safe
+
+    proc = run_git_safe(
+        [
+            "--no-optional-locks", "-C", str(repo_root),
+            "rev-parse", "--verify", f"{rev}^{{commit}}",
+        ],
+        timeout=10.0,
+        text=False,
+    )
+    return proc is not None and proc.returncode == 0
 
 
 def run_repo_contract_checks(

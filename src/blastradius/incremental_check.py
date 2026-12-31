@@ -68,9 +68,6 @@ def prepare_graphless_check_state(
     status_verified: bool = False,
 ) -> GraphlessCheckState | None:
     """Build a graphless incremental check state from SQLite cache, or return None."""
-    import shutil
-    import subprocess
-
     if not persist_cache:
         return None
     repo_root = repo_root.resolve()
@@ -92,15 +89,10 @@ def prepare_graphless_check_state(
     }
     if len(sqlite_diff) > 50:
         return None
-    git_bin = shutil.which("git")
-    if git_bin is None:
-        return None
-    hc = subprocess.run(
-        [git_bin, "-C", str(repo_root), "rev-parse", "HEAD"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True, check=False, timeout=10,
-    )
-    if hc.returncode != 0 or (
+    from blastradius.git_exec import run_git_safe
+
+    hc = run_git_safe(["-C", str(repo_root), "rev-parse", "HEAD"], timeout=10.0, text=False)
+    if hc is None or hc.returncode != 0 or (
         hc.stdout.decode("ascii", errors="ignore").strip() != head_meta.get("commit")
     ):
         return None

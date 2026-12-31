@@ -157,10 +157,11 @@ def _extract_codex_thread_id(stdout_text: str) -> str | None:
 def _build_codex_exec_cmd(
     *, exe: str, arm: str, model: str, prompt: str, pilot_python: Path,
     run_dir: Path, provider: str = "default", reasoning_effort: str | None = None,
+    trace_path: Path | None = None,
 ) -> list[str]:
     mcp_flags: list[str] = []
     if arm == "gps":
-        mcp_flags = codex_gps_flags(run_dir, pilot_python)
+        mcp_flags = codex_gps_flags(run_dir, pilot_python, trace_path=trace_path)
     elif arm == "mcp":
         root_posix = str(run_dir).replace(chr(92), "/")
         py_posix = str(pilot_python).replace(chr(92), "/")
@@ -197,7 +198,7 @@ def _run_codex(
     *, run_dir: Path, run_id: str, arm: str, prompt: str, model: str,
     timeout_s: int, max_hook_retries: int, state_dir: Path,
     pilot_python: Path, provider: str = "default",
-    reasoning_effort: str | None = None,
+    reasoning_effort: str | None = None, trace_path: Path | None = None,
 ) -> tuple[int, str, str]:
     exe = shutil.which("codex")
     if not exe:
@@ -207,6 +208,7 @@ def _run_codex(
     cmd = _build_codex_exec_cmd(
         exe=exe, arm=arm, model=model, prompt=prompt, pilot_python=pilot_python,
         run_dir=run_dir, provider=provider, reasoning_effort=reasoning_effort,
+        trace_path=trace_path,
     )
     t_start = time.perf_counter()
     res = run_command_with_tree_kill(cmd, cwd=run_dir, env=env, timeout_s=timeout_s)
@@ -282,10 +284,12 @@ def execute_single_run(
                 max_turns=max_turns, timeout_s=timeout_s, mcp_config=mcp_cfg,
             )
         elif agent == "codex":
+            trace_p = (archive_dir / "mcp_trace.jsonl").resolve() if arm == "gps" else None
             exit_code, stdout_text, stderr_text = _run_codex(
                 run_dir=run_dir, run_id=run_id, arm=arm, prompt=spec.prompt, model=model,
                 timeout_s=timeout_s, max_hook_retries=max_hook_retries, state_dir=state_dir,
                 pilot_python=pilot_python, provider=provider, reasoning_effort=reasoning_effort,
+                trace_path=trace_p,
             )
         elif agent == "gemini":
             exit_code, stdout_text, stderr_text = run_gemini(

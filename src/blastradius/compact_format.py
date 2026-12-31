@@ -148,12 +148,15 @@ def project_blast_radius_compact(
 ) -> dict[str, Any]:
     """Project a full blast-radius response into a compact, weak-model-safe schema."""
     if full_res.get("ambiguous"):
-        return {
+        amb_out: dict[str, Any] = {
             "ambiguous": True,
             "candidates": full_res.get("candidates", []),
             "symbol": full_res.get("symbol", ""),
             "truncated": bool(full_res.get("truncated", False)),
         }
+        if full_res.get("hint"):
+            amb_out["hint"] = full_res["hint"]
+        return amb_out
     if "error" in full_res and not full_res.get("affected"):
         err: dict[str, Any] = {
             "error": full_res["error"],
