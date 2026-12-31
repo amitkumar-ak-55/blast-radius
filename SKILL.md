@@ -14,7 +14,7 @@ description: >-
 1. **Before running `rg` or `grep` on a shared symbol, schema, JSX prop, or HTTP route**, call:
    `get_blast_radius(symbol="<NameOrClass.method or METHOD /route/path>", view="plan")`
    - You do **not** need `filepath` or `modified_lines` upfront when passing `symbol`.
-   - For HTTP routes, prefer `METHOD /route/path` (e.g., `GET /manage/admin/discord-bot/config` or `GET /user/pats`; `/api/` prefixes are normalized automatically, and router-prefix routes aggregate prefix consumers).
+   - For HTTP routes, prefer `METHOD /route/path` (e.g., `GET /manage/admin/discord-bot/config` or `GET /user/pats`; `/api/` prefixes are normalized automatically, and router-prefix routes aggregate prefix consumers). If `ambiguous: true` is returned, re-call with one exact `METHOD /route/path` candidate.
    - Use `plan.edit_order` (`backend -> barrel_shared -> frontend -> tests`) as your edit checklist.
 2. **Trust `plan.scan_summary`:**
    - When `blind_spots == 0`, skip `rg` for indexed code callers (`.py/.ts/.tsx/.js/.jsx/.prisma`).

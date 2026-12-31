@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shutil
 import stat
-import subprocess
 import sys
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -77,21 +75,16 @@ def _iter_git_paths_fast(
     config_paths_out: list[Path] | None = None,
 ) -> list[tuple[str, Path]] | None:
     """List repo-contained source files via git ls-files without redundant per-file lstat."""
-    git = shutil.which("git")
-    if git is None or not (repo_root / ".git").exists():
+    from blastradius.git_exec import run_git_safe
+
+    if not (repo_root / ".git").exists():
         return None
-    try:
-        proc = subprocess.run(
-            [
-                git, "-C", str(repo_root),
-                "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True, check=False, timeout=10,
-        )
-        if proc.returncode != 0:
-            return None
-    except (OSError, subprocess.SubprocessError):
+    proc = run_git_safe(
+        ["-C", str(repo_root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        timeout=10.0,
+        text=False,
+    )
+    if proc is None or proc.returncode != 0:
         return None
 
     dir_cache: dict[str, bool] = {"": True}
@@ -329,21 +322,17 @@ def _is_config_rel(rel: str) -> bool:
 
 
 def _git_listed_config_files(repo_root: Path) -> list[Path] | None:
-    git = shutil.which("git")
-    if git is None or not (repo_root / ".git").exists():
+    from blastradius.git_exec import run_git_safe
+
+    if not (repo_root / ".git").exists():
         return None
     try:
-        proc = subprocess.run(
-            [
-                git, "-C", str(repo_root),
-                "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            timeout=10,
+        proc = run_git_safe(
+            ["-C", str(repo_root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            timeout=10.0,
+            text=False,
         )
-        if proc.returncode != 0:
+        if proc is None or proc.returncode != 0:
             return None
         out: list[Path] = []
         for raw in proc.stdout.split(b"\x00"):
@@ -353,7 +342,7 @@ def _git_listed_config_files(repo_root: Path) -> list[Path] | None:
             if _is_config_rel(rel):
                 out.append(repo_root / rel)
         return sorted(out)
-    except (OSError, subprocess.SubprocessError):
+    except OSError:
         return None
 
 

@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import importlib
-import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
@@ -159,34 +159,25 @@ def _git_dirty_targets_for_mem(
     repo_root: Path, expected_head: str | None
 ) -> tuple[bool, set[str], str | None]:
     """Return ``(ok, dirty_paths, head_sha)`` via git status, or ``(False, set(), None)``."""
-    git_bin = shutil.which("git")
-    if git_bin is None:
-        return False, set(), None
+    from blastradius.git_exec import run_git_safe
+
     try:
-        hc = subprocess.run(
-            [git_bin, "-C", str(repo_root), "rev-parse", "HEAD"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            timeout=5,
-        )
-        if hc.returncode != 0:
+        hc = run_git_safe(["-C", str(repo_root), "rev-parse", "HEAD"], timeout=5.0, text=False)
+        if hc is None or hc.returncode != 0:
             return False, set(), None
         head_sha = hc.stdout.decode("ascii", errors="ignore").strip()
         if not head_sha or (expected_head is not None and head_sha != expected_head):
             return False, set(), head_sha or None
-        st = subprocess.run(
+        st = run_git_safe(
             [
-                git_bin, "-c", "core.quotepath=false",
+                "-c", "core.quotepath=false",
                 "--no-optional-locks", "-C", str(repo_root),
                 "status", "--porcelain", "-z", "--", ".",
             ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            timeout=8,
+            timeout=8.0,
+            text=False,
         )
-        if st.returncode != 0:
+        if st is None or st.returncode != 0:
             return False, set(), head_sha
         dirty: set[str] = set()
         untracked_dirs: list[str] = []
@@ -204,18 +195,16 @@ def _git_dirty_targets_for_mem(
             else:
                 dirty.add(rel)
         if untracked_dirs:
-            ls_p = subprocess.run(
+            ls_p = run_git_safe(
                 [
-                    git_bin, "-c", "core.quotepath=false",
+                    "-c", "core.quotepath=false",
                     "-C", str(repo_root), "ls-files", "-z", "--others",
                     "--exclude-standard", "--", *untracked_dirs,
                 ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=False,
-                timeout=8,
+                timeout=8.0,
+                text=False,
             )
-            if ls_p.returncode != 0:
+            if ls_p is None or ls_p.returncode != 0:
                 return False, set(), head_sha
             for u_rel in ls_p.stdout.decode("utf-8", errors="replace").split("\0"):
                 if not u_rel or u_rel == ".blastradius" or u_rel.startswith(".blastradius/"):
@@ -362,6 +351,14 @@ def ensure_graph_state(
         ]
     contained_cache_path(repo_root)
     root_key = str(repo_root)
+    if threading.current_thread().name != "blastradius-prewarm":
+        with _CACHE_LOCK:
+            pw_fut = _PREWARM_FUTURES.get(root_key)
+        if pw_fut is not None and not pw_fut.done():
+            try:
+                pw_fut.result(timeout=30.0)
+            except Exception:
+                pass
     now_ns = time.time_ns()
     raw_sources: dict[str, bytes] = {}
     prior_resolution = None

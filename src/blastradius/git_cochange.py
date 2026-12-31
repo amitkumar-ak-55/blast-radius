@@ -6,8 +6,6 @@ import json
 import math
 import posixpath
 import re
-import shutil
-import subprocess
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
@@ -15,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from blastradius.cache import _atomic_write_text, _ensure_cache_dir
+from blastradius.git_exec import run_git_safe
 
 _COCHANGE_VERSION = 1
 _COCHANGE_CACHE_FILE = "git_cochange.json"
@@ -86,33 +85,13 @@ def _normalize_numstat_path(raw_path: str) -> str:
 
 
 def _run_git(repo_root: Path, args: list[str], *, timeout: float = 15.0) -> str | None:
-    """Run a read-only git subcommand cleanly without shell or throwing on failure."""
-    if shutil.which("git") is None:
-        return None
-    try:
-        proc = subprocess.run(
-            ["git", "-c", "core.quotepath=false", *args],
-            cwd=str(repo_root),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        print(
-            f"[blastradius] warning: git {args[0] if args else ''} timed out after "
-            f"{timeout:.0f}s; co-change hints omitted",
-            file=sys.stderr,
-        )
-        return None
-    except (OSError, subprocess.SubprocessError):
+    """Run a read-only git subcommand cleanly without Windows pipe deadlocks."""
+    proc = run_git_safe(["-c", "core.quotepath=false", *args], cwd=repo_root, timeout=timeout)
+    if proc is None:
         return None
     if proc.returncode != 0:
         return None
-    return proc.stdout
+    return str(proc.stdout)
 
 
 def _resolve_head_sha(repo_root: Path) -> str | None:
