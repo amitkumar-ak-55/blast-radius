@@ -13,16 +13,16 @@ from .tasks_v14 import TASKS_V14, OracleSite, TaskSpec
 
 ONYX_SHA = "a1c75742d4ce848e56b1dd95e174aff2ba31cd1e"
 ONYX_REPO_URL = "https://github.com/onyx-dot-app/onyx.git"
-BLASTRADIUS_VERSION = "1.4.0"
+BLASTRADIUS_VERSION = "1.5.0"
 BLASTRADIUS_DIST_NAME = "blastradius-skill"
-MAX_BASE_CACHE_BYTES = 60_817_408
+MAX_BASE_CACHE_BYTES = 65_011_712
 MAX_WARM_HEAD_CHECK_S = 5.0
 
 DEFAULT_MAX_TURNS = 25
 DEFAULT_TIMEOUT_S = 600
 DEFAULT_MAX_HOOK_RETRIES = 3
 
-VALID_ARMS = ("plain", "hook", "mcp")
+VALID_ARMS = ("plain", "hook", "mcp", "gps")
 VALID_TASKS = ("T1", "T2", "T3", "T4", "T5")
 
 

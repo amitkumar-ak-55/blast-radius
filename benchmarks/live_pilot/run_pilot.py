@@ -237,12 +237,13 @@ def _run_dry_run_impl(
 
 def _render_report(manifest: dict[str, Any], results: list[dict[str, Any]]) -> str:
     header = (
-        "| Run ID | Task | Arm | Pass@1 | Core Recall | Anti-Cheat | Collateral | Tokens "
-        "| Turns | Wall (s) | BR Overhead (s) | Hook Blocks | MCP Calls | MCP Before Edit |"
+        "| Run ID | Task | Arm | Pass@1 | Core Recall | Collateral | Grep/Read "
+        "| In/Cached/Out/Total Tokens | Turns | Wall (s) | BR Overhead (s) "
+        "| Hook Blocks | MCP Calls | MCP Before Edit |"
     )
     sep = (
-        "| :--- | :--- | :--- | :---: | :---: | :--- | :---: | :---: | :---: | "
-        ":---: | :---: | :---: | :---: | :---: |"
+        "| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | "
+        ":---: | :---: | :---: | :---: | :---: | :---: |"
     )
     lines = [
         "# BlastRadius Live Pilot Scorecard", "",
@@ -252,12 +253,15 @@ def _render_report(manifest: dict[str, Any], results: list[dict[str, Any]]) -> s
         header, sep,
     ]
     for r in results:
-        ac = ",".join(r["anti_cheat_violations"]) if r["anti_cheat_violations"] else "0"
+        tok_str = (
+            f"{r.get('input_tokens', 0)}/{r.get('cache_read_tokens', 0)}/"
+            f"{r.get('output_tokens', 0)}/{r['total_tokens']}"
+        )
         lines.append(
             f"| {r['run_id']} | {r['task_id']} | {r['arm']} | {r['pass_at_1']} | "
-            f"{r['core_fixed']}/{r['core_total']} ({r['core_recall']:.0%}) | {ac} | "
-            f"{r['collateral_count']} | {r['total_tokens']} | {r['turns']} | "
-            f"{r['total_wall_s']:.2f} | {r['blastradius_overhead_s']:.2f} | "
+            f"{r['core_fixed']}/{r['core_total']} ({r['core_recall']:.0%}) | "
+            f"{r['collateral_count']} | {r.get('grep_read_calls', 0)} | {tok_str} | "
+            f"{r['turns']} | {r['total_wall_s']:.2f} | {r['blastradius_overhead_s']:.2f} | "
             f"{r['hook_blocks']} | {r['mcp_calls']} | {r['mcp_called_before_first_edit']} |"
         )
     return "\n".join(lines) + "\n"

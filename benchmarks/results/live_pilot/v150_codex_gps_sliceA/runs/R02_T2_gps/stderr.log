@@ -1,0 +1,4 @@
+Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.
+Reading additional input from stdin. Close stdin to start the turn.
+2026-12-30T22:14:57.116686Z ERROR codex_core::session::session: failed to load skill C:\Users\bhagy\AppData\Local\Temp\br_pilot\runs\R02_T2_gps\.agents\skills\onyx-cli\SKILL.md: missing YAML frontmatter delimited by ---
+2026-12-30T22:14:58.156244Z  WARN codex_mcp_startup: MCP server unavailable server_name="stitch" reason="startup still pending; omitted from this turn"

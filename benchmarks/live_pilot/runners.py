@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .gemini_runner import run_gemini
+from .gps_setup import codex_gps_flags
 from .manifest import TASKS
 from .openrouter_guard import codex_openrouter_flags
 from .oracle import grade_run
@@ -158,7 +159,9 @@ def _build_codex_exec_cmd(
     run_dir: Path, provider: str = "default", reasoning_effort: str | None = None,
 ) -> list[str]:
     mcp_flags: list[str] = []
-    if arm == "mcp":
+    if arm == "gps":
+        mcp_flags = codex_gps_flags(run_dir, pilot_python)
+    elif arm == "mcp":
         root_posix = str(run_dir).replace(chr(92), "/")
         py_posix = str(pilot_python).replace(chr(92), "/")
         mcp_flags = [
@@ -209,7 +212,7 @@ def _run_codex(
     res = run_command_with_tree_kill(cmd, cwd=run_dir, env=env, timeout_s=timeout_s)
     all_stdout, all_stderr, last_rc = [res.stdout], [res.stderr], res.returncode
     thread_id = _extract_codex_thread_id(res.stdout)
-    if arm == "hook" and not res.timed_out:
+    if arm in ("hook", "gps") and not res.timed_out:
         for _ in range(max_hook_retries):
             remaining = max(30, int(timeout_s - (time.perf_counter() - t_start)))
             hook_rc, hook_msg, _ = evaluate_stop_hook(

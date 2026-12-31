@@ -48,6 +48,7 @@ def _cache_report(repo_root: Path) -> dict[str, Any]:
         "cache_bin_exists": (cache_dir / "cache.bin").is_file(),
         "cache_dir_exists": cache_dir.is_dir(),
         "cache_json_exists": (cache_dir / "cache.json").is_file(),
+        "cache_sqlite_exists": (cache_dir / "cache.sqlite").is_file(),
         "resolved_bin_exists": (cache_dir / "resolved.bin").is_file(),
         "cochange_json_exists": (cache_dir / "git_cochange.json").is_file(),
         "coverage_map_exists": (cache_dir / "coverage_map.json").is_file(),

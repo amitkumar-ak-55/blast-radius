@@ -11,7 +11,7 @@ from typing import Any
 
 _GET_SCHEMA = {
     "type": "object",
-    "required": ["filepath", "modified_lines"],
+    "required": [],
     "properties": {
         "filepath": {"type": "string"},
         "modified_lines": {
@@ -21,6 +21,7 @@ _GET_SCHEMA = {
                 {"type": "string"},
             ]
         },
+        "symbol": {"type": "string"},
         "repo_path": {"type": "string"},
         "cap": {"type": "integer", "minimum": 1},
         "change_type": {"type": "string"},
@@ -28,7 +29,7 @@ _GET_SCHEMA = {
         "max_tokens": {"type": "integer", "minimum": 1},
         "patch_budget": {"type": "integer", "minimum": 1},
         "calibrated": {"type": "boolean"},
-        "view": {"type": "string", "enum": ["summary", "evidence", "patch"]},
+        "view": {"type": "string", "enum": ["summary", "evidence", "patch", "plan"]},
     },
     "additionalProperties": False,
 }
@@ -56,8 +57,17 @@ def _load_server() -> Any:
         with _server_lock:
             if _server_module is None:
                 from blastradius import server
+                from blastradius.snapshot_service import schedule_prewarm
 
                 _server_module = server
+                try:
+                    repo_root = server.resolve_repo_root()
+                    schedule_prewarm(repo_root)
+                except (OSError, ValueError) as exc:
+                    print(
+                        f"[blastradius] warning: prewarm skipped: {exc}",
+                        file=sys.stderr,
+                    )
     return _server_module
 
 
@@ -65,7 +75,9 @@ def _tools() -> list[dict[str, Any]]:
     return [
         {
             "name": "get_blast_radius",
-            "description": "Impact and safety. Compact view: summary, evidence, patch.",
+            "description": (
+                "Pre-edit blast radius (symbol or filepath+lines; view=plan)."
+            ),
             "inputSchema": _GET_SCHEMA,
         },
         {
@@ -108,12 +120,14 @@ def run() -> None:
             method = request.get("method")
             request_id = request.get("id")
             if method == "initialize":
+                from blastradius import __version__
+
                 result = {
                     "protocolVersion": request.get("params", {}).get(
                         "protocolVersion", "2024-11-05"
                     ),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "BlastRadius", "version": "1.3.0"},
+                    "serverInfo": {"name": "BlastRadius", "version": __version__},
                 }
             elif method == "tools/list":
                 result = {"tools": _tools()}

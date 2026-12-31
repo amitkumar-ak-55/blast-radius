@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -459,6 +459,7 @@ def save_resolved_snapshot(
     ownership: OwnershipIndex,
     *,
     prebuilt_graph: dict[str, Any] | None = None,
+    file_facts: Mapping[str, FileFacts] | None = None,
 ) -> bool:
     """Atomically persist compact ``ResolutionResult`` + unified edge store to ``cache.sqlite``."""
     import lzma
@@ -573,6 +574,11 @@ def save_resolved_snapshot(
                 "utf-8"
             )
             edges_blob = lzma.compress(edges_raw, preset=2)
+        target_index_rows: list[tuple[str, bytes]] | None = None
+        if file_facts is not None:
+            from blastradius.sqlite_target_index import build_target_index_rows
+
+            target_index_rows = build_target_index_rows(resolution, file_facts)
         payload["edges_sha256"] = hashlib.sha256(edges_blob).hexdigest()
         raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         main_blob = zlib.compress(raw, level=6)
@@ -585,6 +591,7 @@ def save_resolved_snapshot(
                 ],
                 expected_facts_digest=facts_digest,
                 edge_shards=edge_shards,
+                target_index_rows=target_index_rows,
             )
     except (OSError, TypeError, ValueError) as exc:
         print(f"[blastradius] warning: cannot write resolved cache: {exc}", file=sys.stderr)

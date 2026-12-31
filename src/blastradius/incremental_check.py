@@ -229,7 +229,7 @@ def _prepare_graphless_with_facts(
     has_fastapi_const_risk = any(fl & FLAG_FASTAPI for fl in head_flags.values()) and any(
         curr_facts[f].assignments != base_facts[f].assignments
         for f in changed
-        if f in curr_facts and f in base_facts
+        if f.endswith(".py") and f in curr_facts and f in base_facts
     )
     skip_eligible = (
         not has_fastapi_const_risk
@@ -408,6 +408,7 @@ def _prepare_graphless_with_facts(
                 py_changed,
                 repo_root,
                 known_config_files=current_config_hashes,
+                allow_pydantic_env_unchanged=True,
             )
         if ts_changed:
             step_res = reconcile_ts_outgoing_only(
@@ -440,11 +441,20 @@ def _prepare_graphless_with_facts(
             return None
         curr_res, curr_ownership, _ = inc
 
-    base_sources: dict[str, str] = {}
-    for rel in sorted(targets | changed | deleted):
-        txt = load_head_source(repo_root, rel)
-        if txt is not None:
-            base_sources[rel] = txt
+    to_fetch = sorted(targets | changed | deleted)
+    if (
+        getattr(load_head_source, "__name__", "") == "_load_git_head_source"
+        and len(to_fetch) > 1
+    ):
+        from blastradius.repo_contract_checks import _load_git_head_sources
+
+        base_sources = _load_git_head_sources(repo_root, to_fetch)
+    else:
+        base_sources = {}
+        for rel in to_fetch:
+            txt = load_head_source(repo_root, rel)
+            if txt is not None:
+                base_sources[rel] = txt
     return GraphlessCheckState(
         curr_facts=curr_facts, curr_res=curr_res, curr_ownership=curr_ownership,
         base_facts=base_facts, base_res=base_res, base_ownership=base_ownership,

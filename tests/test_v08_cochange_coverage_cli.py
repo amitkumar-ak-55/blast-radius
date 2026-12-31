@@ -364,7 +364,10 @@ def test_cli_init_idempotency_and_doctor(
     claude_md = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8")
     assert "# Team Rules" in claude_md
     assert claude_md.count("<!-- blastradius:start -->") == 1
-    assert "Use BlastRadius when a change crosses a route" in claude_md
+    assert (
+        "Before rg or editing any function, class, method, prop, schema, or HTTP route"
+        in claude_md
+    )
 
     # Second run is a no-op
     rc2 = cli.main(
@@ -606,7 +609,9 @@ def test_cli_init_portable_hook_interpreter_selection(
 
     # Unrelated user hook was preserved throughout all transitions
     raw_entries = json.loads(settings_path.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
-    assert len(raw_entries) == 1
+    assert len(raw_entries) == 2
+    assert any(e.get("matcher") == "Bash" for e in raw_entries)
+    assert any(e.get("matcher") == "Edit|Write|MultiEdit" for e in raw_entries)
     assert any(
         h.get("command") == "echo keep-me"
         for entry in raw_entries
@@ -625,7 +630,22 @@ def test_claude_pre_edit_hook_behavior_and_speed(tmp_path: Path) -> None:
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module.split(".")[0])
-    assert imported <= {"__future__", "json", "re", "sys", "pathlib", "typing", "subprocess"}
+    assert imported <= {
+        "__future__",
+        "ast",
+        "contextlib",
+        "difflib",
+        "json",
+        "os",
+        "pathlib",
+        "re",
+        "sqlite3",
+        "subprocess",
+        "sys",
+        "tempfile",
+        "typing",
+        "zlib",
+    }
 
     (tmp_path / ".git").mkdir()
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")

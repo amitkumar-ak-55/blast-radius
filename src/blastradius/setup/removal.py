@@ -32,9 +32,13 @@ _CACHE_FILES = (
     ".blastradius/active_session.json",
     ".blastradius/cache.bin",
     ".blastradius/cache.json",
+    ".blastradius/cache.sqlite",
+    ".blastradius/cache.sqlite-wal",
+    ".blastradius/cache.sqlite-shm",
     ".blastradius/calibration.json",
     ".blastradius/coverage_map.json",
     ".blastradius/git_cochange.json",
+    ".blastradius/pre_edit_seen.json",
     ".blastradius/resolved.bin",
 )
 _CACHE_DIRS = (".blastradius/sessions",)

@@ -139,7 +139,7 @@ def project_blast_radius_compact(
     *,
     affected_objs: list[Any] | None = None,
     repo_root: Path | None = None,
-    view: Literal["summary", "evidence", "patch"] = "summary",
+    view: Literal["summary", "evidence", "patch", "plan"] = "summary",
     include_windows: bool = True,
     grouping: Literal["ungrouped", "grouped"] = "grouped",
     max_tokens: int = 3500,
@@ -147,6 +147,13 @@ def project_blast_radius_compact(
     profile: Literal["full", "core"] = "full",
 ) -> dict[str, Any]:
     """Project a full blast-radius response into a compact, weak-model-safe schema."""
+    if full_res.get("ambiguous"):
+        return {
+            "ambiguous": True,
+            "candidates": full_res.get("candidates", []),
+            "symbol": full_res.get("symbol", ""),
+            "truncated": bool(full_res.get("truncated", False)),
+        }
     if "error" in full_res and not full_res.get("affected"):
         err: dict[str, Any] = {
             "error": full_res["error"],
@@ -157,6 +164,41 @@ def project_blast_radius_compact(
             "risk_score": full_res.get("risk_score"),
         }
         return err
+
+    if view == "plan" and isinstance(full_res.get("plan"), dict):
+        source_defs = full_res.get("source_definitions") or []
+        plan_out: dict[str, Any] = {
+            "view": "plan",
+            "plan": full_res["plan"],
+            "total_affected": int(full_res.get("total_affected", 0)),
+            "truncated": bool(full_res.get("truncated", False)),
+        }
+        if isinstance(full_res.get("target"), dict):
+            plan_out["target"] = full_res["target"]
+        if source_defs:
+            plan_out["source"] = [
+                {"file": d.get("file"), "line": d.get("line_start"), "name": d.get("name")}
+                for d in source_defs
+                if isinstance(d, dict)
+            ]
+        for opt in (
+            "omitted_direct_sites",
+            "migration_advisory",
+            "recovery_hint",
+            "contracts",
+            "blind_spots",
+            "boundary_violations",
+            "test_files",
+            "warnings",
+            "stale_files",
+        ):
+            val = full_res.get(opt)
+            if val or opt in ("test_files", "blind_spots"):
+                plan_out[opt] = val
+        if full_res.get("risk_score") is not None:
+            plan_out["risk_level"] = full_res.get("risk_level")
+            plan_out["risk_score"] = full_res.get("risk_score")
+        return plan_out
 
     sites_by_file, has_cols = _collect_sites_by_file(
         full_res, affected_objs, summary_only=(view == "summary")

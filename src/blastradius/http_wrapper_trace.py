@@ -630,6 +630,7 @@ def trace_http_wrapper_calls(
     resolve_ts_file: object,
     repo_root: Path | None = None,
     source_overrides: dict[str, bytes] | None = None,
+    trace_files: set[str] | None = None,
 ) -> list[TracedHttpCall]:
     """Trace bounded 3-hop ``adapter -> transport -> fetch`` calls across TS/JS files."""
     from blastradius.ts_parser import parse_ts_tree
@@ -642,7 +643,32 @@ def trace_http_wrapper_calls(
     bound_adapter_calls: set[tuple[str, int]] = set()
     root_res = repo_root.resolve() if repo_root is not None else None
 
-    for rel_file in sorted(file_facts):
+    candidate_parse: set[str] | None = None
+    if trace_files is not None:
+        candidate_parse = set(trace_files) & set(file_facts)
+        frontier = list(candidate_parse)
+        if callable(resolve_ts_file):
+            for _ in range(6):
+                nxt_frontier: list[str] = []
+                for rf in frontier:
+                    ff = file_facts.get(rf)
+                    if ff is None:
+                        continue
+                    for imp_or_rx in (*ff.imports, *ff.reexports):
+                        tgt = resolve_ts_file(rf, imp_or_rx.module)
+                        if (
+                            isinstance(tgt, str)
+                            and tgt in file_facts
+                            and tgt not in candidate_parse
+                        ):
+                            candidate_parse.add(tgt)
+                            nxt_frontier.append(tgt)
+                if not nxt_frontier:
+                    break
+                frontier = nxt_frontier
+
+    iter_files = sorted(candidate_parse) if candidate_parse is not None else sorted(file_facts)
+    for rel_file in iter_files:
         if (
             rel_file.endswith(_TS_EXTS)
             and not rel_file.endswith(".d.ts")
@@ -799,6 +825,8 @@ def trace_http_wrapper_calls(
     called_transport_fetches: set[tuple[str, int]] = set()
     results: list[TracedHttpCall] = []
     for rel_file, (tree, src) in sorted(trees.items()):
+        if trace_files is not None and rel_file not in trace_files:
+            continue
         consts, mod_prefix = consts_by_file[rel_file], module_path_for_file(rel_file)
         swr_imports: dict[str, str] = {}
         if (ff_cur := file_facts.get(rel_file)) is not None:

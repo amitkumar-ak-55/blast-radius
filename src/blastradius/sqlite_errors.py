@@ -14,7 +14,7 @@ from typing import TypeVar
 
 _T = TypeVar("_T")
 
-_SCHEMA_VERSION = "9"
+_SCHEMA_VERSION = "10"
 _PAYLOAD_FORMAT_VERSION = "10"
 _KNOWN_LEGACY_FILES = (
     "facts.bin",
@@ -149,6 +149,7 @@ def init_sqlite_schema(conn: sqlite3.Connection, *, journal_mode: str = "WAL") -
                 "snapshot_slots",
                 "snapshot_blobs",
                 "clean_edge_shards",
+                "target_index",
             ):
                 conn.execute(f"DROP TABLE IF EXISTS {tbl}")
             conn.execute("DELETE FROM meta")

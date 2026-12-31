@@ -69,10 +69,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prepare.add_argument("--json", action="store_true")
 
     p_init = subparsers.add_parser("init", help="Configure repo-local agent clients.")
-    p_init.add_argument("--client", action="append", default=None, metavar="NAME")
+    p_init.add_argument(
+        "--client", "--agent", action="append", dest="client", default=None, metavar="NAME"
+    )
     p_init.add_argument("--repo", default=None)
     p_init.add_argument("--yes", action="store_true")
     p_init.add_argument("--dry-run", action="store_true")
+    p_init.add_argument(
+        "--prepare", action="store_true", help="Build warm SQLite index after init."
+    )
     p_init.add_argument("--absolute-path", action="store_true")
     p_init.add_argument("--json", action="store_true")
     p_init.add_argument("--profile", choices=("full", "core"), default="full")
@@ -198,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
         try:
-            return run_install(
+            rc = run_install(
                 repo_root,
                 clients or detect_clients(repo_root),
                 yes=yes or not is_interactive(),
@@ -209,6 +214,12 @@ def main(argv: list[str] | None = None) -> int:
                 profile=str(getattr(args, "profile", "full") or "full"),
                 output_profile=str(getattr(args, "output_profile", "full") or "full"),
             )
+            if rc == 0 and not dry_run and bool(getattr(args, "prepare", False)):
+                print("[blastradius] preparing warm SQLite index...", file=sys.stderr)
+                prep_rc = _prepare(repo_root, json_output=False)
+                if prep_rc != 0:
+                    return prep_rc
+            return rc
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2

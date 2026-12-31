@@ -77,6 +77,18 @@ def resolve_incremental(
     known_config_files: set[str] | None = None,
 ) -> tuple[ResolutionResult, OwnershipIndex, dict[str, Any] | None] | None:
     """Resolve only the dirty scope without materializing untouched FileFacts."""
+    from blastradius.file_hashing import _is_config_rel
+
+    changed = {
+        f for f in changed
+        if f.endswith(".py") or f.endswith(ALL_TS_EXTENSIONS) or f.endswith(".prisma")
+        or _is_config_rel(f)
+    }
+    deleted = {
+        f for f in deleted
+        if f.endswith(".py") or f.endswith(ALL_TS_EXTENSIONS) or f.endswith(".prisma")
+        or _is_config_rel(f)
+    }
     changed_set = changed | deleted
     if (
         not changed_set
