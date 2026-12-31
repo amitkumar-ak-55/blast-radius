@@ -278,7 +278,8 @@ def load_resolved_snapshot(
                     if ed is None:
                         raise CacheCorruptionError(f"missing sqlite edge slot {s}")
                     unpack_canonical_edges(ed, pb, cnt, build_res_edges=False)
-                    slot_ref.update(sha256=edges_sha256, data=ed)
+                    if len(ed.get("edge_rows", ())) <= 50_000:
+                        slot_ref.update(sha256=edges_sha256, data=ed)
                     return ed
 
                 prebuilt["_lazy_edges_loader"] = _load_edges

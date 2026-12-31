@@ -2,16 +2,121 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from array import array
+from collections.abc import Callable, Iterator, Mapping, Sequence
+import gc
+import sys
 from typing import Any
 
 from blastradius.sqlite_errors import CacheCorruptionError
 
 
+class ColumnarEdgeTable(Sequence[tuple[Any, ...]]):
+    """Memory-compact columnar store for ``edge_rows`` (4 bytes/int via array('I'))."""
+
+    def __init__(self, raw_edges: list[Any]) -> None:
+        n = len(raw_edges)
+        self._src = array("I")
+        self._dst = array("I")
+        self._etype_id = array("H")
+        self._conf_id = array("B")
+        self._line = array("i")
+        self._sf_is_str = array("B")
+        self._sf_idx = array("i")
+        self._tf_is_str = array("B")
+        self._tf_idx = array("i")
+        self._snip_idx = array("I") if n <= 50_000 else None
+        self._is_mock = array("B")
+        self._order = array("i")
+
+        etypes: list[str] = []
+        etype_map: dict[str, int] = {}
+        confs: list[str] = []
+        conf_map: dict[str, int] = {}
+        strs: list[str] = [""]
+        str_map: dict[str, int] = {"": 0}
+        snips: list[str] = [""]
+        snip_map: dict[str, int] = {"": 0}
+
+        def _intern_tbl(val: str, tbl: list[str], mp: dict[str, int]) -> int:
+            idx = mp.get(val)
+            if idx is None:
+                idx = len(tbl)
+                tbl.append(val)
+                mp[val] = idx
+            return idx
+
+        for erow in raw_edges:
+            if not isinstance(erow, (list, tuple)) or len(erow) < 10:
+                raise CacheCorruptionError("corrupt graph edge row")
+            self._src.append(int(erow[0]))
+            self._dst.append(int(erow[1]))
+            self._etype_id.append(_intern_tbl(sys.intern(str(erow[2])), etypes, etype_map))
+            self._conf_id.append(_intern_tbl(sys.intern(str(erow[3])), confs, conf_map))
+            self._line.append(int(erow[4]))
+            sf = erow[5]
+            if isinstance(sf, str):
+                self._sf_is_str.append(1)
+                self._sf_idx.append(_intern_tbl(sf, strs, str_map))
+            else:
+                self._sf_is_str.append(0)
+                self._sf_idx.append(int(sf))
+            tf = erow[6]
+            if isinstance(tf, str):
+                self._tf_is_str.append(1)
+                self._tf_idx.append(_intern_tbl(tf, strs, str_map))
+            else:
+                self._tf_is_str.append(0)
+                self._tf_idx.append(int(tf))
+            if self._snip_idx is not None:
+                sn = str(erow[7]) if erow[7] else ""
+                if len(sn) <= 80:
+                    self._snip_idx.append(_intern_tbl(sn, snips, snip_map))
+                else:
+                    idx = len(snips)
+                    snips.append(sn)
+                    self._snip_idx.append(idx)
+            self._is_mock.append(1 if erow[8] else 0)
+            self._order.append(int(erow[9]))
+
+        self._etypes = tuple(etypes)
+        self._confs = tuple(confs)
+        self._strs = tuple(strs)
+        self._snips = tuple(snips)
+        self._len = n
+
+    def __len__(self) -> int:
+        return self._len
+
+    def __getitem__(self, pos: int | slice) -> Any:  # type: ignore[override]
+        if isinstance(pos, slice):
+            return [self[i] for i in range(*pos.indices(self._len))]
+        sf: int | str = (
+            self._strs[self._sf_idx[pos]] if self._sf_is_str[pos] else self._sf_idx[pos]
+        )
+        tf: int | str = (
+            self._strs[self._tf_idx[pos]] if self._tf_is_str[pos] else self._tf_idx[pos]
+        )
+        return (
+            self._src[pos],
+            self._dst[pos],
+            self._etypes[self._etype_id[pos]],
+            self._confs[self._conf_id[pos]],
+            self._line[pos],
+            sf,
+            tf,
+            self._snips[self._snip_idx[pos]] if self._snip_idx is not None else "",
+            bool(self._is_mock[pos]),
+            self._order[pos],
+        )
+
+
 def ensure_snap_edges_loaded(snap: dict[str, Any]) -> None:
     """Hydrate canonical ``edge_rows`` and ``candidate_sources``, raising on corruption."""
     if "edge_rows" in snap:
-        if "candidate_sources" not in snap or not isinstance(snap["edge_rows"], list):
+        if "candidate_sources" not in snap or not isinstance(
+            snap["edge_rows"], (list, ColumnarEdgeTable)
+        ):
             raise CacheCorruptionError("corrupt in-memory graph edge payload")
         return
     loader = snap.get("_lazy_edges_loader")
@@ -24,10 +129,14 @@ def ensure_snap_edges_loaded(snap: dict[str, Any]) -> None:
         or not isinstance(ge_data.get("candidate_sources"), dict)
     ):
         raise CacheCorruptionError("missing or corrupt graph edge payload")
-    snap["file_table"] = ge_data.get("file_table", [])
-    snap["edge_rows"] = ge_data["edge_rows"]
+    snap["file_table"] = [sys.intern(str(f)) for f in ge_data.get("file_table", [])]
+    raw_edges = ge_data["edge_rows"]
+    snap["edge_rows"] = ColumnarEdgeTable(raw_edges)
+    raw_edges.clear()
     snap["candidate_sources"] = ge_data["candidate_sources"]
     snap.pop("_lazy_edges_loader", None)
+    del ge_data
+    gc.collect()
 
 
 def node_row_to_dict(nid: str, row: list[Any]) -> dict[str, Any]:
@@ -263,7 +372,7 @@ class IndexedSnapView:
         adj: dict[int, list[int]] = {}
         n_nodes = len(self.node_ids)
         for pos, erow in enumerate(self._snap["edge_rows"]):
-            if not isinstance(erow, list) or len(erow) < 10:
+            if not isinstance(erow, (list, tuple)) or len(erow) < 10:
                 raise CacheCorruptionError("corrupt edge row")
             s_idx, d_idx = int(erow[0]), int(erow[1])
             if not (0 <= s_idx < n_nodes and 0 <= d_idx < n_nodes):

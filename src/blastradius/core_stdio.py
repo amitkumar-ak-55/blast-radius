@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import faulthandler
 import json
+import os
 import sys
+import time
 from queue import Queue
 from threading import Lock, Thread
 from typing import Any
@@ -49,6 +52,19 @@ _VERIFY_SCHEMA = {
 
 _server_module: Any | None = None
 _server_lock = Lock()
+
+
+def _trace(event: str, **fields: Any) -> None:
+    """Append opt-in JSONL trace when ``BLASTRADIUS_MCP_TRACE_PATH`` is set."""
+    trace_path = os.environ.get("BLASTRADIUS_MCP_TRACE_PATH", "").strip()
+    if not trace_path:
+        return
+    try:
+        payload = {"ts": round(time.monotonic(), 6), "event": event, **fields}
+        with open(trace_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n")
+    except OSError:
+        return
 
 
 def _load_server() -> Any:
@@ -122,6 +138,8 @@ def _call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 
 def run() -> None:
     """Serve newline-delimited JSON-RPC for the core profile."""
+    if os.environ.get("BLASTRADIUS_MCP_TRACE_PATH", "").strip():
+        faulthandler.enable(all_threads=True)
     write_lock = Lock()
     prewarm_started = False
 
@@ -130,6 +148,7 @@ def run() -> None:
             method = request.get("method")
             request_id = request.get("id")
             if method == "initialize":
+                _trace("initialize", id=request_id)
                 from blastradius import __version__
 
                 result = {
@@ -140,11 +159,21 @@ def run() -> None:
                     "serverInfo": {"name": "BlastRadius", "version": __version__},
                 }
             elif method == "tools/list":
+                _trace("tools_list", id=request_id)
                 result = {"tools": _tools()}
             elif method == "tools/call":
                 params = request.get("params", {})
+                t_call0 = time.monotonic()
+                _trace("tools_call_start", id=request_id, name=params.get("name", ""))
                 result = _call(params.get("name", ""), params.get("arguments", {}))
+                _trace(
+                    "tools_call_end",
+                    id=request_id,
+                    name=params.get("name", ""),
+                    elapsed_s=round(time.monotonic() - t_call0, 4),
+                )
             elif method == "notifications/initialized":
+                _trace("notifications_initialized")
                 nonlocal prewarm_started
                 if not prewarm_started:
                     prewarm_started = True

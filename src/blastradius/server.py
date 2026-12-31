@@ -267,6 +267,7 @@ def run_get_blast_radius(
     from dataclasses import asdict
     from blastradius.blast import (
         _compute_blast_radius_full as _default_full_blast,
+        augment_route_consumers,
         canonicalize_dict,
         compute_blast_radius,
         resolve_blast_target,
@@ -334,6 +335,14 @@ def run_get_blast_radius(
                 prediction = _compute_full(
                     rel_filepath, parsed_lines, graph, repo_root, change_type, mutation_kind
                 )
+                if target_res.get("resolved_route") is not None:
+                    augment_route_consumers(
+                        graph,
+                        rel_filepath,
+                        target_res["resolved_route"],
+                        repo_root,
+                        prediction[3],
+                    )
                 result = compute_blast_radius(
                     rel_filepath,
                     parsed_lines,

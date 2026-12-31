@@ -494,6 +494,128 @@ def _enrich_occurrence_spans(
             entry.sites = merge_call_sites(expanded)
 
 
+_APIR_PREFIX_RE = re.compile(r"""APIRouter\([^)]*prefix\s*=\s*["']([^"']+)["']""")
+_OTHER_HTTP_VERB_RE = re.compile(
+    r"""\.(?:post|put|patch|delete)\s*\(|method\s*[:=]\s*["'](?:POST|PUT|PATCH|DELETE)["']""",
+    re.IGNORECASE,
+)
+
+
+def _is_router_prefix_route(repo_root: Path | None, posix_file: str, norm_route: str) -> bool:
+    if repo_root is None:
+        return False
+    target = repo_root / posix_file
+    if not target.is_file():
+        return False
+    try:
+        src = target.read_text(encoding="utf-8-sig", errors="ignore")
+    except OSError:
+        return False
+    for m in _APIR_PREFIX_RE.finditer(src):
+        if _norm_route_for_lookup(m.group(1)) == norm_route:
+            return True
+    return False
+
+
+def augment_route_consumers(
+    graph: BlastGraph,
+    posix_file: str,
+    resolved_route: Mapping[str, str] | None,
+    repo_root: Path | None,
+    sites: list[AffectedInfo],
+) -> None:
+    """Ensure route queries surface router-prefix and static URL/SWR-key consumers."""
+    if not resolved_route:
+        return
+    req_method = str(resolved_route.get("method", "")).upper()
+    raw_path = str(resolved_route.get("path", ""))
+    norm_route = _norm_route_for_lookup(raw_path)
+    if not norm_route or norm_route == "/":
+        return
+
+    is_prefix = _is_router_prefix_route(repo_root, posix_file, norm_route)
+    seen: set[tuple[str, int]] = {(s.file, int(s.line)) for s in sites}
+
+    def _add_site(file: str, line: int, symbol: str, snippet: str) -> None:
+        if (file, line) in seen:
+            return
+        seen.add((file, line))
+        sites.append(
+            AffectedInfo(
+                file=file,
+                function=symbol,
+                line=line,
+                confidence="direct",
+                depth=1,
+                qualified_name=symbol,
+                key=symbol,
+                edge_type="api_contract",
+                sites=[
+                    CallSiteRecord(
+                        confidence="direct",
+                        depth=1,
+                        edge_type="api_contract",
+                        file=file,
+                        line=line,
+                    )
+                ],
+            )
+        )
+
+    api_norm = f"/api{norm_route}" if not norm_route.startswith("/api/") else norm_route
+    for ep_norm, ep_items in sorted(graph._endpoints_by_norm_path.items()):
+        matches_path = ep_norm == norm_route or ep_norm == api_norm
+        if is_prefix and not matches_path:
+            matches_path = (
+                ep_norm.startswith(norm_route + "/") or ep_norm.startswith(api_norm + "/")
+            )
+        if not matches_path:
+            continue
+        for ep, _ in ep_items:
+            if ep.role != "client" or ep.protocol != "http":
+                continue
+            if not is_prefix and req_method and ep.method.upper() != req_method:
+                continue
+            _add_site(
+                ep.file,
+                int(ep.line),
+                ep.symbol or f"{ep.method.upper()} {ep.path}",
+                f"{ep.method.upper()} {ep.path}",
+            )
+
+    if repo_root is not None:
+        needles = (
+            f'"{norm_route}',
+            f"'{norm_route}",
+            f"`{norm_route}",
+            f'"{api_norm}',
+            f"'{api_norm}",
+            f"`{api_norm}",
+        )
+        for rel_file in sorted(graph._file_facts):
+            if not rel_file.endswith((".ts", ".tsx", ".js", ".jsx")):
+                continue
+            p = repo_root / rel_file
+            try:
+                text = p.read_text(encoding="utf-8-sig", errors="ignore")
+            except OSError:
+                continue
+            if norm_route not in text:
+                continue
+            for ln, line_txt in enumerate(text.splitlines(), 1):
+                if norm_route not in line_txt:
+                    continue
+                if not any(nd in line_txt for nd in needles):
+                    continue
+                if not is_prefix and _OTHER_HTTP_VERB_RE.search(line_txt):
+                    continue
+                _add_site(rel_file, ln, f"{rel_file}:{ln}", line_txt.strip())
+
+    sites.sort(
+        key=lambda a: (CONFIDENCE_ORDER.get(a.confidence, 99), a.file, a.line, a.function or "")
+    )
+
+
 def _compute_blast_radius_full(
     file_path: str,
     modified_lines: int | list[int] | str,
@@ -1209,7 +1331,7 @@ def get_symbol_context_result(
 
 
 _HTTP_ROUTE_PREFIX_RE = re.compile(
-    r"^(?:(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+)?(/.*)$",
+    r"^(?:HTTP\s+)?(?:(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+)?(/.*)$",
     re.IGNORECASE,
 )
 
@@ -1219,6 +1341,76 @@ def _norm_route_for_lookup(path: str) -> str:
     clean = re.sub(r"\{[^}]+\}", "{param}", clean)
     clean = re.sub(r":([A-Za-z_][A-Za-z0-9_]*)", "{param}", clean)
     return clean.rstrip("/") or "/"
+
+
+def _is_segment_subsequence(needle: str, haystack: str) -> bool:
+    """Return True if all non-empty path segments of ``needle`` appear in order in ``haystack``."""
+    n_segs = [s for s in needle.strip("/").split("/") if s]
+    h_segs = [s for s in haystack.strip("/").split("/") if s]
+    if len(n_segs) < 2 or len(n_segs) > len(h_segs):
+        return False
+    it = iter(h_segs)
+    return all(any(h == n for h in it) for n in n_segs)
+
+
+def _collect_route_candidates(
+    graph: BlastGraph,
+    req_method: str | None,
+    req_path: str,
+    rel_filepath: str | None,
+) -> list[dict[str, Any]]:
+    """Collect matching server HTTP routes with exact, suffix, /api/, and segment fallback."""
+    paths_to_try = [req_path]
+    if req_path.startswith("/api/"):
+        paths_to_try.append(req_path[4:] or "/")
+
+    for idx, probe in enumerate(paths_to_try):
+        seen_routes: set[tuple[str, int, str]] = set()
+        exact_matches: list[dict[str, Any]] = []
+        suffix_matches: list[dict[str, Any]] = []
+        subseq_matches: list[dict[str, Any]] = []
+        for norm_path, ep_items in sorted(graph._endpoints_by_norm_path.items()):
+            for ep, _is_param in ep_items:
+                if ep.role != "server" or ep.protocol != "http":
+                    continue
+                if rel_filepath is not None and ep.file != rel_filepath:
+                    continue
+                if req_method is not None and ep.method.upper() != req_method:
+                    continue
+                ep_norm = _norm_route_for_lookup(ep.path)
+                is_exact = ep_norm == probe or norm_path == probe
+                is_suffix = (
+                    ep_norm.endswith(probe)
+                    or probe.endswith(ep_norm)
+                    or norm_path.endswith(probe)
+                )
+                is_subseq = idx > 0 and _is_segment_subsequence(probe, ep_norm)
+                if not is_exact and not is_suffix and not is_subseq:
+                    continue
+                key = (ep.file, int(ep.line), ep.symbol)
+                if key in seen_routes:
+                    continue
+                seen_routes.add(key)
+                cand = {
+                    "file": ep.file,
+                    "line_start": int(ep.line),
+                    "line_end": int(ep.line),
+                    "qualified_name": ep.symbol or f"{ep.method.upper()} {ep.path}",
+                    "kind": f"route:{ep.method.upper()} {ep.path}",
+                    "_method": ep.method.upper(),
+                    "_path": ep.path,
+                }
+                if is_exact:
+                    exact_matches.append(cand)
+                elif is_suffix:
+                    suffix_matches.append(cand)
+                else:
+                    subseq_matches.append(cand)
+        cands = exact_matches or suffix_matches or subseq_matches
+        if cands:
+            cands.sort(key=lambda c: (c["file"], c["line_start"], c["qualified_name"]))
+            return cands
+    return []
 
 
 def resolve_blast_target(
@@ -1271,43 +1463,7 @@ def resolve_blast_target(
     if route_m is not None:
         req_method = route_m.group(1).upper() if route_m.group(1) else None
         req_path = _norm_route_for_lookup(route_m.group(2))
-        seen_routes: set[tuple[str, int, str]] = set()
-        exact_matches: list[dict[str, Any]] = []
-        suffix_matches: list[dict[str, Any]] = []
-        for norm_path, ep_items in sorted(graph._endpoints_by_norm_path.items()):
-            for ep, _is_param in ep_items:
-                if ep.role != "server" or ep.protocol != "http":
-                    continue
-                if rel_filepath is not None and ep.file != rel_filepath:
-                    continue
-                if req_method is not None and ep.method.upper() != req_method:
-                    continue
-                ep_norm = _norm_route_for_lookup(ep.path)
-                is_exact = ep_norm == req_path or norm_path == req_path
-                is_suffix = (
-                    ep_norm.endswith(req_path)
-                    or req_path.endswith(ep_norm)
-                    or norm_path.endswith(req_path)
-                )
-                if not is_exact and not is_suffix:
-                    continue
-                key = (ep.file, int(ep.line), ep.symbol)
-                if key in seen_routes:
-                    continue
-                seen_routes.add(key)
-                cand = {
-                    "file": ep.file,
-                    "line_start": int(ep.line),
-                    "line_end": int(ep.line),
-                    "qualified_name": ep.symbol or f"{ep.method.upper()} {ep.path}",
-                    "kind": f"route:{ep.method.upper()} {ep.path}",
-                }
-                if is_exact:
-                    exact_matches.append(cand)
-                else:
-                    suffix_matches.append(cand)
-        route_cands = exact_matches if exact_matches else suffix_matches
-        route_cands.sort(key=lambda c: (c["file"], c["line_start"], c["qualified_name"]))
+        route_cands = _collect_route_candidates(graph, req_method, req_path, rel_filepath)
         if len(route_cands) == 1:
             hit = route_cands[0]
             return {
@@ -1315,13 +1471,18 @@ def resolve_blast_target(
                 "filepath": hit["file"],
                 "lines": [hit["line_start"]],
                 "resolved_symbol": hit["qualified_name"],
+                "resolved_route": {"method": hit["_method"], "path": hit["_path"]},
             }
         if len(route_cands) > 1:
+            public_cands = [
+                {k: v for k, v in c.items() if not k.startswith("_")}
+                for c in route_cands[:15]
+            ]
             return {
                 "ok": False,
                 "ambiguous": True,
                 "symbol": sym_clean,
-                "candidates": route_cands[:15],
+                "candidates": public_cands,
             }
         return {
             "ok": False,

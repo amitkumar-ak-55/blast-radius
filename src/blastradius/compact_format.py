@@ -208,6 +208,8 @@ def project_blast_radius_compact(
                         capped_contracts.append(c)
                 if capped_contracts:
                     plan_out["contracts"] = capped_contracts
+            elif opt == "test_files" and isinstance(val, list):
+                plan_out["test_files"] = val[:8]
             elif val or opt in ("test_files", "blind_spots"):
                 plan_out[opt] = val
         if full_res.get("risk_score") is not None:

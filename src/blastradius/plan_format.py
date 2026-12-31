@@ -154,6 +154,31 @@ def _render_edit_order(
     return edit_order
 
 
+def _round_robin_sites(sites: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order sites fairly per-file within each confidence tier to prevent starvation."""
+    ordered: list[dict[str, Any]] = []
+    for conf in ("direct", "via-import", "name-match-only"):
+        by_file: dict[str, list[dict[str, Any]]] = {}
+        for s in sites:
+            if s["confidence"] == conf:
+                by_file.setdefault(s["file"], []).append(s)
+        if not by_file:
+            continue
+        file_keys = sorted(by_file)
+        idx = 0
+        while True:
+            added = False
+            for f in file_keys:
+                bucket = by_file[f]
+                if idx < len(bucket):
+                    ordered.append(bucket[idx])
+                    added = True
+            if not added:
+                break
+            idx += 1
+    return ordered
+
+
 def build_plan_payload(
     result: dict[str, Any],
     repo_root: Path | None,
@@ -164,8 +189,19 @@ def build_plan_payload(
 ) -> tuple[dict[str, Any], bool, int]:
     """Build adaptive ``plan`` payload plus ``(truncated, omitted_direct_sites)``."""
     raw_sites = affected_objs if affected_objs is not None else result.get("affected", [])
-    norm_sites = [_site_to_dict(s) for s in raw_sites if s is not None]
-    norm_sites.sort(key=lambda s: (_conf_rank(s["confidence"]), s["file"], s["line"], s["symbol"]))
+    dedup: dict[tuple[str, int], dict[str, Any]] = {}
+    for s in raw_sites:
+        if s is None:
+            continue
+        d = _site_to_dict(s)
+        key = (d["file"], d["line"])
+        prev = dedup.get(key)
+        if prev is None or _conf_rank(d["confidence"]) < _conf_rank(prev["confidence"]):
+            dedup[key] = d
+    norm_sites = sorted(
+        dedup.values(),
+        key=lambda s: (_conf_rank(s["confidence"]), s["file"], s["line"], s["symbol"]),
+    )
 
     direct_cnt = sum(1 for s in norm_sites if s["confidence"] == "direct")
     via_cnt = sum(1 for s in norm_sites if s["confidence"] == "via-import")
@@ -203,7 +239,7 @@ def build_plan_payload(
         budget_chars = max(800, int(max_tokens * 0.75) * 4)
         cur_chars = len(json.dumps(edit_order, separators=(",", ":")))
         if cur_chars > budget_chars:
-            kept = list(plan_sites)
+            kept = _round_robin_sites(plan_sites)
             while len(kept) > 1 and cur_chars > budget_chars:
                 step = max(1, len(kept) // 5)
                 dropped = kept[-step:]

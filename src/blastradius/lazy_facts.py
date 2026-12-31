@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import threading
 import zlib
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -119,7 +120,10 @@ class LazyFileFactsMap(Mapping[str, FileFacts]):
         self._hashes = hashes
         self._warnings = warnings_by_file
         self._db_path = db_path
-        self._loaded: dict[str, FileFacts] = dict(preloaded) if preloaded else {}
+        self._loaded: OrderedDict[str, FileFacts] = (
+            OrderedDict(preloaded) if preloaded else OrderedDict()
+        )
+        self._max_loaded: int = 512
         self._contract_files: set[str] | None = contract_files
         self._file_flags: dict[str, int] = file_flags if file_flags is not None else {}
         self._repo_root: Path | None = repo_root
@@ -213,8 +217,16 @@ class LazyFileFactsMap(Mapping[str, FileFacts]):
         except OSError:
             return None
 
+    def _store_loaded(self, key: str, facts: FileFacts) -> FileFacts:
+        self._loaded[key] = facts
+        self._loaded.move_to_end(key)
+        while len(self._loaded) > self._max_loaded:
+            self._loaded.popitem(last=False)
+        return facts
+
     def __getitem__(self, key: str) -> FileFacts:
         if key in self._loaded:
+            self._loaded.move_to_end(key)
             return self._loaded[key]
         if key not in self._hashes or self._db_path is None or not self._db_path.is_file():
             raise KeyError(key)
@@ -244,15 +256,13 @@ class LazyFileFactsMap(Mapping[str, FileFacts]):
                 self._corrupt_detected = True
             rep = self._reparse_file(key, require_hash=True)
             if rep is not None:
-                self._loaded[key] = rep
-                return rep
+                return self._store_loaded(key, rep)
             raise KeyError(key) from exc
         if row is None or str(row[1]) != expected_sha:
             self._gen_stale = True
             rep = self._reparse_file(key, require_hash=True)
             if rep is not None:
-                self._loaded[key] = rep
-                return rep
+                return self._store_loaded(key, rep)
             raise KeyError(key)
         try:
             facts = self._decode(bytes(row[0]))

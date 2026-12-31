@@ -148,7 +148,6 @@ def _run_dry_run_impl(
     pilot_python = Path(wheel_info["venv_python"])
     base_clean = ensure_base_clean(pilot_root)
     warm_info = ensure_base_warm(pilot_root, pilot_python, base_clean)
-
     oracle_rows: list[dict[str, Any]] = []
     for task_id in ("T1", "T2", "T3"):
         clean_res = grade_run(base_clean, task_id)
@@ -249,28 +248,27 @@ def _render_report(manifest: dict[str, Any], results: list[dict[str, Any]]) -> s
         "# BlastRadius Live Pilot Scorecard", "",
         f"- **Onyx SHA:** `{manifest['onyx_sha']}`",
         f"- **BlastRadius Wheel:** `{manifest['blastradius_version']}`",
-        f"- **Manifest SHA-256:** `{manifest['manifest_sha256']}`", "",
-        header, sep,
+        f"- **Manifest SHA-256:** `{manifest['manifest_sha256']}`", "", header, sep,
     ]
     for r in results:
-        tok_str = (
-            f"{r.get('input_tokens', 0)}/{r.get('cache_read_tokens', 0)}/"
-            f"{r.get('output_tokens', 0)}/{r['total_tokens']}"
+        in_t, ca_t = r.get("input_tokens", 0), r.get("cache_read_tokens", 0)
+        tok_str = f"{in_t}/{ca_t}/{r.get('output_tokens', 0)}/{r['total_tokens']}"
+        ext = f"{r['core_fixed']}/{r['core_total']}+{r['bonus_fixed']}/{r['bonus_total']}"
+        recall_str = (
+            f"{ext} ({r['extended_recall']:.0%})" if r.get("bonus_total", 0) > 0
+            else f"{r['core_fixed']}/{r['core_total']} ({r['core_recall']:.0%})"
         )
         lines.append(
-            f"| {r['run_id']} | {r['task_id']} | {r['arm']} | {r['pass_at_1']} | "
-            f"{r['core_fixed']}/{r['core_total']} ({r['core_recall']:.0%}) | "
-            f"{r['collateral_count']} | {r.get('grep_read_calls', 0)} | {tok_str} | "
-            f"{r['turns']} | {r['total_wall_s']:.2f} | {r['blastradius_overhead_s']:.2f} | "
-            f"{r['hook_blocks']} | {r['mcp_calls']} | {r['mcp_called_before_first_edit']} |"
+            f"| {r['run_id']} | {r['task_id']} | {r['arm']} | {r['pass_at_1']} | {recall_str} |"
+            f" {r['collateral_count']} | {r.get('grep_read_calls', 0)} | {tok_str} |"
+            f" {r['turns']} | {r['total_wall_s']:.2f} | {r['blastradius_overhead_s']:.2f} |"
+            f" {r['hook_blocks']} | {r['mcp_calls']} | {r['mcp_called_before_first_edit']} |"
         )
     return "\n".join(lines) + "\n"
 
 
 def _parse_csv(value: str | None) -> list[str] | None:
     return [item.strip() for item in value.split(",") if item.strip()] if value else None
-
-
 def main(argv: list[str] | None = None) -> int:
     """Run the sequential pilot or --dry-run self-test."""
     parser = argparse.ArgumentParser(description="BlastRadius Live Pilot Harness")
@@ -297,12 +295,11 @@ def main(argv: list[str] | None = None) -> int:
     local_wheel = Path(args.local_wheel) if args.local_wheel else None
 
     if args.dry_run:
-        summary = run_dry_run(
+        res = run_dry_run(
             pilot_root=pilot_root, venv_dir=venv_dir,
-            cleanup=bool(args.cleanup_all and not args.keep_base_cache),
-            local_wheel=local_wheel,
+            cleanup=bool(args.cleanup_all and not args.keep_base_cache), local_wheel=local_wheel,
         )
-        print(json.dumps(summary, indent=2, sort_keys=True))
+        print(json.dumps(res, indent=2, sort_keys=True))
         return 0
     default_models = {
         "claude": "claude-sonnet-4-20250514", "codex": "gpt-6-luna", "gemini": "gemini-2.5-pro",
@@ -332,22 +329,20 @@ def main(argv: list[str] | None = None) -> int:
     for idx, (task_id, arm) in enumerate(runs, 1):
         if idx > 1 and args.provider == "openrouter":
             time.sleep(15)
-        rec = execute_single_run(
+        results.append(execute_single_run(
             pilot_root=pilot_root, pilot_python=pilot_python, out_dir=out_dir,
             run_id=f"R{idx:02d}_{task_id}_{arm}", task_id=task_id, arm=arm,
             agent=args.agent, model=model, max_turns=args.max_turns,
             timeout_s=args.timeout_s, max_hook_retries=args.max_hook_retries,
             provider=args.provider, reasoning_effort=args.reasoning_effort,
-        )
-        results.append(rec)
-    res_obj = {"manifest_sha256": manifest["manifest_sha256"], "runs": results}
-    res_str = json.dumps(res_obj, indent=2) + "\n"
-    (out_dir / "pilot_results.json").write_text(res_str, encoding="utf-8")
+        ))
+    res_payload = json.dumps(
+        {"manifest_sha256": manifest["manifest_sha256"], "runs": results}, indent=2
+    )
+    (out_dir / "pilot_results.json").write_text(res_payload + "\n", encoding="utf-8")
     (out_dir / "pilot_report.md").write_text(_render_report(manifest, results), encoding="utf-8")
     if args.cleanup_all and not args.keep_base_cache:
         cleanup_all(pilot_root)
     return 0
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

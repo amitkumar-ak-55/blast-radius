@@ -72,17 +72,29 @@ def _extract_error_snippet(err: Any) -> str:
     return " ".join(str(msg).split())[:120]
 
 
-def _codex_mcp_outcome(item: dict[str, Any]) -> tuple[bool, int, str | None]:
-    """Return ``(completed, payload_chars, error_snippet)`` for a Codex mcp_tool_call."""
+def _codex_mcp_outcome(item: dict[str, Any]) -> tuple[bool, bool, int, str | None]:
+    """Return ``(completed, is_err_or_ambig, payload_chars, err_snippet)`` for Codex MCP."""
     status = str(item.get("status", "")).lower()
     err = item.get("error")
     res = item.get("result")
     if status == "failed" or err is not None:
-        return False, 0, _extract_error_snippet(err or "failed")
+        return False, False, 0, _extract_error_snippet(err or "failed")
     payload_chars = len(json.dumps(res, separators=(",", ":"))) if res is not None else 0
     if (status == "completed" or not status) and res is not None and payload_chars > 0:
-        return True, payload_chars, None
-    return False, 0, None
+        is_err_or_ambig = False
+        if isinstance(res, dict):
+            for c in res.get("content", []) or []:
+                if isinstance(c, dict) and isinstance(c.get("text"), str):
+                    try:
+                        parsed = json.loads(c["text"])
+                        if isinstance(parsed, dict) and (
+                            "error" in parsed or parsed.get("ambiguous")
+                        ):
+                            is_err_or_ambig = True
+                    except json.JSONDecodeError:
+                        pass
+        return True, is_err_or_ambig, payload_chars, None
+    return False, False, 0, None
 
 
 def parse_transcript(
@@ -99,9 +111,13 @@ def parse_transcript(
     turns = 0
     grep_read_calls = 0
     mcp_completed_calls = 0
+    mcp_plan_delivered_calls = 0
+    mcp_error_or_ambiguous_calls = 0
     mcp_failed_calls = 0
+    mcp_timed_out_calls = 0
     mcp_payload_chars = 0
     mcp_error_messages: list[str] = []
+    pending_mcp: dict[str, int] = {}
     first_edit_idx: int | None = None
     first_mcp_idx: int | None = None
     tool_seq = 0
@@ -198,17 +214,29 @@ def parse_transcript(
                 cache_read_tokens += int(usage.get("cached_input_tokens", 0) or 0)
         elif ev_type in ("item.completed", "item.started"):
             item = event.get("item", {})
-            if isinstance(item, dict) and ev_type == "item.completed":
+            if isinstance(item, dict) and ev_type == "item.started":
+                if str(item.get("type", "")) == "mcp_tool_call":
+                    iid = str(item.get("id", "") or f"seq_{tool_seq}")
+                    pending_mcp[iid] = tool_seq
+            elif isinstance(item, dict) and ev_type == "item.completed":
                 itype = str(item.get("type", ""))
                 if itype == "mcp_tool_call":
-                    ok, pchars, err_msg = _codex_mcp_outcome(item)
+                    iid = str(item.get("id", ""))
+                    pending_mcp.pop(iid, None)
+                    ok, is_err_amb, pchars, err_msg = _codex_mcp_outcome(item)
                     if ok:
                         mcp_completed_calls += 1
                         mcp_payload_chars += pchars
-                        if first_mcp_idx is None:
-                            first_mcp_idx = tool_seq
+                        if is_err_amb:
+                            mcp_error_or_ambiguous_calls += 1
+                        else:
+                            mcp_plan_delivered_calls += 1
+                            if first_mcp_idx is None:
+                                first_mcp_idx = tool_seq
                     else:
                         mcp_failed_calls += 1
+                        if err_msg and "timed out" in err_msg.lower():
+                            mcp_timed_out_calls += 1
                         if err_msg and err_msg not in mcp_error_messages:
                             mcp_error_messages.append(err_msg)
                     tool_seq += 1
@@ -224,6 +252,12 @@ def parse_transcript(
                     if first_edit_idx is None:
                         first_edit_idx = tool_seq
                     tool_seq += 1
+
+    if pending_mcp:
+        mcp_timed_out_calls += len(pending_mcp)
+        mcp_failed_calls += len(pending_mcp)
+        if "unclosed_mcp_tool_call_timeout" not in mcp_error_messages:
+            mcp_error_messages.append("unclosed_mcp_tool_call_timeout")
 
     hook_invocations = 0
     hook_blocks = 0
@@ -260,7 +294,10 @@ def parse_transcript(
         "grep_read_calls": grep_read_calls,
         "mcp_calls": mcp_completed_calls,
         "mcp_completed_calls": mcp_completed_calls,
+        "mcp_plan_delivered_calls": mcp_plan_delivered_calls,
+        "mcp_error_or_ambiguous_calls": mcp_error_or_ambiguous_calls,
         "mcp_failed_calls": mcp_failed_calls,
+        "mcp_timed_out_calls": mcp_timed_out_calls,
         "mcp_payload_chars": mcp_payload_chars,
         "mcp_error_messages": mcp_error_messages,
         "mcp_called_before_first_edit": mcp_before_edit,

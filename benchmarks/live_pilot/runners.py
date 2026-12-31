@@ -307,14 +307,14 @@ def execute_single_run(
         aux_diag = _run_aux_diagnostic(pilot_python, run_dir)
         parsed = parse_transcript(
             stdout_text,
-            hook_state_path=hook_state if arm == "hook" else None,
+            hook_state_path=hook_state if arm in ("hook", "gps") else None,
             total_wall_s=total_wall_s,
         )
         safe_rmtree(run_dir)
 
     hook_mech = (
         ("native_stop_hook" if agent == "claude" else "resume_loop")
-        if arm == "hook"
+        if arm in ("hook", "gps")
         else "none"
     )
     record: dict[str, Any] = {

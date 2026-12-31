@@ -427,7 +427,7 @@ def _collect_file_defs(
     return consts, transports, adapters, default_exp, bound_adapter_calls
 
 
-_SWR_NAMES: frozenset[str] = frozenset({"useSWR", "useSWRImmutable", "useSWRMutation"})
+_SWR_NAMES: frozenset[str] = frozenset({"useSWR", "useSWRImmutable", "useSWRMutation", "preload"})
 
 
 def _swr_hook_kind(
