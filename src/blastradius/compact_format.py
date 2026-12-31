@@ -193,7 +193,22 @@ def project_blast_radius_compact(
             "stale_files",
         ):
             val = full_res.get(opt)
-            if val or opt in ("test_files", "blind_spots"):
+            if opt == "contracts" and isinstance(val, list):
+                capped_contracts: list[dict[str, Any]] = []
+                for c in val:
+                    if not isinstance(c, dict):
+                        continue
+                    sites_val = c.get("sites")
+                    if isinstance(sites_val, list) and len(sites_val) > 5:
+                        c_copy = dict(c)
+                        c_copy["total_sites"] = len(sites_val)
+                        c_copy["sites"] = sites_val[:5]
+                        capped_contracts.append(c_copy)
+                    else:
+                        capped_contracts.append(c)
+                if capped_contracts:
+                    plan_out["contracts"] = capped_contracts
+            elif val or opt in ("test_files", "blind_spots"):
                 plan_out[opt] = val
         if full_res.get("risk_score") is not None:
             plan_out["risk_level"] = full_res.get("risk_level")

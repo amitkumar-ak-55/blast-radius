@@ -257,14 +257,28 @@ def _has_valid_warm_cache(repo_root: Path) -> bool:
 
 def prewarm_cached_graph(repo_root: Path) -> bool:
     """Load an existing valid SQLite snapshot into ``_graph_cache``; never cold-index."""
+    import gc
+
     resolved = repo_root.resolve()
     root_key = str(resolved)
     if not _has_valid_warm_cache(resolved):
         return False
     with _CACHE_LOCK:
-        if root_key in _graph_cache:
-            return True
-    ensure_graph_state(resolved)
+        already = root_key in _graph_cache
+    if not already:
+        graph, _warnings, _stale = ensure_graph_state(resolved)
+    else:
+        with _CACHE_LOCK:
+            graph = _graph_cache[root_key][0]
+    if (snap_view := getattr(graph, "_snap_view", None)) is not None:
+        snap_view.incoming_context()
+    graph._ensure_symbol_indexes()
+    graph._ensure_pm_loaded()
+    import blastradius.compact_format  # noqa: F401
+    import blastradius.plan_format  # noqa: F401
+    import blastradius.risk  # noqa: F401
+
+    gc.collect()
     with _CACHE_LOCK:
         return root_key in _graph_cache
 

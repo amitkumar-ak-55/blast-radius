@@ -101,6 +101,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--baseline", default=None)
     p_chk.add_argument("--json", action="store_true")
     p_chk.add_argument("--strict", action="store_true")
+    p_chk.add_argument(
+        "--include-indeterminate",
+        action="store_true",
+        help="Include all indeterminate findings in JSON output.",
+    )
     return parser
 
 
@@ -264,7 +269,31 @@ def main(argv: list[str] | None = None) -> int:
         base_dir = Path(base_arg).resolve() if base_arg else None
         summary = run_repo_contract_checks(repo_root, baseline_dir=base_dir)
         if json_output:
-            print(json.dumps(summary, indent=2, sort_keys=True))
+            all_findings = list(summary.get("findings", []))
+            indeterminate_count = sum(
+                1 for item in all_findings if item.get("status") == "indeterminate"
+            )
+            compatible_count = sum(
+                1
+                for item in all_findings
+                if item.get("status") in ("compatible", "not_applicable")
+            )
+            include_indet = bool(getattr(args, "include_indeterminate", False))
+            payload = dict(summary)
+            payload["indeterminate_count"] = indeterminate_count
+            payload["compatible_count"] = compatible_count
+            if include_indet:
+                payload["omitted_indeterminate_count"] = 0
+                payload["omitted_compatible_count"] = 0
+            else:
+                payload["findings"] = [
+                    item
+                    for item in all_findings
+                    if item.get("status") not in ("indeterminate", "compatible", "not_applicable")
+                ]
+                payload["omitted_indeterminate_count"] = indeterminate_count
+                payload["omitted_compatible_count"] = compatible_count
+            print(json.dumps(payload, indent=2, sort_keys=True))
         elif summary["overall_status"] == "compatible":
             print("Supported checks passed")
         elif summary["overall_status"] == "not_applicable":

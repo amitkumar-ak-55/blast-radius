@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 _EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit"})
-_SCHEMA_VERSION = "10"
+_SCHEMA_VERSION = "11"
 
 
 def _resolve_root(payload: dict[str, Any], cwd: Path | None, file_path: str | None) -> Path | None:

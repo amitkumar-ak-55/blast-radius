@@ -12,6 +12,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
+from blastradius import __version__
+
 try:
     from mcp.server.mcpserver import Context, MCPServer
     from mcp.types import ClientCapabilities, RootsCapability, ToolAnnotations
@@ -483,10 +485,8 @@ def run_get_blast_radius(
             affected_objs=prediction_objs,
         )
         result["plan"] = plan_obj
-        result["truncated"] = bool(result.get("truncated", False) or plan_trunc)
-        result["omitted_direct_sites"] = max(
-            int(result.get("omitted_direct_sites", 0)), plan_omitted
-        )
+        result["truncated"] = bool(plan_trunc)
+        result["omitted_direct_sites"] = int(plan_omitted)
         result["target"] = {
             "file": rel_filepath,
             "lines": parsed_lines,
@@ -938,7 +938,10 @@ def create_mcp_server(
 ) -> MCPServer:
     """Construct an MCPServer with the requested tool profile and output serialization."""
     _READ_ONLY_TOOL, _CALIBRATION_WRITE_TOOL = _get_tool_annotations()
-    server_obj = MCPServer("BlastRadius")
+    try:
+        server_obj = MCPServer("BlastRadius", version=__version__)
+    except TypeError:  # pragma: no cover — mcp v1.x fallback
+        server_obj = MCPServer("BlastRadius")
     use_compact = output_profile == "compact"
     has_struct_flag = _supports_structured_output_kwarg(server_obj)
 

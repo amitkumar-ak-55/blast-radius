@@ -57,7 +57,10 @@ def _run_cli_check(repo: Path) -> tuple[int, dict[str, Any]]:
     src_dir = Path(__file__).resolve().parents[1] / "src"
     env = dict(os.environ, PYTHONPATH=str(src_dir))
     proc = subprocess.run(
-        [sys.executable, "-m", "blastradius.cli", "check", "--repo", str(repo), "--json"],
+        [
+            sys.executable, "-m", "blastradius.cli", "check",
+            "--repo", str(repo), "--json", "--include-indeterminate",
+        ],
         capture_output=True,
         text=True,
         env=env,
