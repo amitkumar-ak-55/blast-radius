@@ -71,6 +71,14 @@ def _load_server() -> Any:
     return _server_module
 
 
+_READ_ONLY_ANNOTATIONS: dict[str, bool] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+
+
 def _tools() -> list[dict[str, Any]]:
     return [
         {
@@ -79,6 +87,7 @@ def _tools() -> list[dict[str, Any]]:
                 "Pre-edit blast radius (symbol or filepath+lines; view=plan)."
             ),
             "inputSchema": _GET_SCHEMA,
+            "annotations": dict(_READ_ONLY_ANNOTATIONS),
         },
         {
             "name": "verify_edit_impact",
@@ -86,6 +95,7 @@ def _tools() -> list[dict[str, Any]]:
                 "Verify diff containment, AST change type, typecheck diagnostics, and test impact."
             ),
             "inputSchema": _VERIFY_SCHEMA,
+            "annotations": dict(_READ_ONLY_ANNOTATIONS),
         },
     ]
 
