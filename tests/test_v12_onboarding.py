@@ -63,10 +63,13 @@ def test_packaged_skill_resources_and_exact_marker_rule() -> None:
     rule = resources.ROUTING_RULE
     assert rule == (
         "<!-- blastradius:start --> Before rg or editing any function, class, method, prop, "
-        "schema, or HTTP route, call get_blast_radius(symbol=..., view=\"plan\") first. Skip rg "
-        "for indexed code callers when blind_spots is 0, and skip verify_edit_impact when "
-        "BlastRadius's Stop hook is active. Use native search/editing for purely local "
-        "single-function or styling edits. <!-- blastradius:end -->"
+        "schema, or HTTP route, call get_blast_radius(symbol=..., view=\"plan\") first. When "
+        "view=\"plan\" returns direct_callers_complete: true, trust the listed direct caller "
+        "files and jump straight to inspecting/editing them—do NOT run repo-wide rg to "
+        "rediscover direct callers (only use targeted search for non-code strings, configs, or "
+        "docs if needed). Skip verify_edit_impact when BlastRadius's Stop hook is active. Use "
+        "native search/editing for purely local single-function or styling edits. "
+        "<!-- blastradius:end -->"
     )
     assert rule.startswith(resources.MARKER_START)
     assert rule.endswith(resources.MARKER_END)
