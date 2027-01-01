@@ -133,7 +133,7 @@ def _call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     else:
         raise ValueError(f"unknown core tool: {name}")
     text = json.dumps(value, sort_keys=True, separators=(",", ":"))
-    return {"content": [{"type": "text", "text": text}], "structuredContent": value}
+    return {"content": [{"type": "text", "text": text}], "isError": False}
 
 
 def run() -> None:

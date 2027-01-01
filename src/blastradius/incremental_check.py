@@ -218,15 +218,50 @@ def _prepare_graphless_with_facts(
     curr_facts = _OverlayFactsMap(sqlite_facts, curr_overrides, curr_deleted)
 
     facts_digest = digest_pairs(base_hashes.items())
-    has_fastapi_const_risk = any(fl & FLAG_FASTAPI for fl in head_flags.values()) and any(
-        curr_facts[f].assignments != base_facts[f].assignments
+    ts_exts = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+    code_changed = {
+        f
         for f in changed
-        if f.endswith(".py") and f in curr_facts and f in base_facts
+        if f.endswith(".py")
+        or f.endswith(ts_exts)
+        or f.endswith(".prisma")
+        or f in current_config_hashes
+        or is_special_file(f)
+    }
+    code_deleted = {
+        f
+        for f in deleted
+        if f.endswith(".py")
+        or f.endswith(ts_exts)
+        or f.endswith(".prisma")
+        or f in current_config_hashes
+        or is_special_file(f)
+    }
+    def _is_test_py(rel: str) -> bool:
+        name = rel.rsplit("/", 1)[-1]
+        return (
+            "/tests/" in rel
+            or rel.startswith("tests/")
+            or name.startswith("test_")
+            or name == "conftest.py"
+        )
+
+    def _non_router_assignments(facts_obj: FileFacts) -> list[tuple[str, str]]:
+        return [
+            (a.name, a.value_source)
+            for a in facts_obj.assignments
+            if not (a.value_source or "").lstrip().startswith(("APIRouter(", "FastAPI("))
+        ]
+
+    has_fastapi_const_risk = any(fl & FLAG_FASTAPI for fl in head_flags.values()) and any(
+        _non_router_assignments(curr_facts[f]) != _non_router_assignments(base_facts[f])
+        for f in code_changed
+        if f.endswith(".py") and not _is_test_py(f) and f in curr_facts and f in base_facts
     )
     skip_eligible = (
         not has_fastapi_const_risk
         and can_skip_reverse_consumers(
-            changed, deleted, prior_config_matches, head_flags, curr_facts, base_facts
+            code_changed, code_deleted, prior_config_matches, head_flags, curr_facts, base_facts
         )
         and all(
             [(ep.protocol, ep.role, ep.method, ep.path) for ep in curr_facts[f].contract_endpoints]
@@ -234,20 +269,22 @@ def _prepare_graphless_with_facts(
                 (ep.protocol, ep.role, ep.method, ep.path)
                 for ep in base_facts[f].contract_endpoints
             ]
-            for f in changed
+            for f in code_changed
         )
     )
-    all_py = all(f.endswith(".py") for f in (changed | deleted))
+    all_py = bool(code_changed | code_deleted) and all(
+        f.endswith(".py") for f in (code_changed | code_deleted)
+    )
     no_special_py = (
         all_py
         and prior_config_matches
-        and not deleted
-        and len(changed) <= 50
-        and all(f in base_facts and not is_special_file(f) for f in changed)
+        and not code_deleted
+        and len(code_changed) <= 50
+        and all(f in base_facts and not is_special_file(f) for f in code_changed)
         and not any(
             (head_flags.get(f, 0) | compute_facts_flags(f, curr_facts[f]))
             & (FLAG_SYS_PATH | FLAG_REEXPORT)
-            for f in changed
+            for f in code_changed
         )
     )
     fastapi_only = (
@@ -259,51 +296,53 @@ def _prepare_graphless_with_facts(
                 ((head_flags.get(f, 0) | compute_facts_flags(f, curr_facts[f])) & FLAG_ENV)
                 and curr_facts[f].env_refs != base_facts[f].env_refs
             )
-            for f in changed
+            for f in code_changed
         )
     )
     sig_only_py = (
         no_special_py
         and not fastapi_only
         and not has_fastapi_const_risk
-        and all(py_consumer_bindings_compatible(curr_facts[f], base_facts[f]) for f in changed)
+        and all(
+            py_consumer_bindings_compatible(curr_facts[f], base_facts[f]) for f in code_changed
+        )
     )
-    ts_exts = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
     no_special_ts = (
         not all_py
-        and all(f.endswith(ts_exts) for f in (changed | deleted))
+        and bool(code_changed | code_deleted)
+        and all(f.endswith(ts_exts) for f in (code_changed | code_deleted))
         and prior_config_matches
-        and not deleted
-        and len(changed) <= 50
-        and all(f in base_facts and not is_special_file(f) for f in changed)
+        and not code_deleted
+        and len(code_changed) <= 50
+        and all(f in base_facts and not is_special_file(f) for f in code_changed)
         and not any(
             (head_flags.get(f, 0) | compute_facts_flags(f, curr_facts[f]))
             & (FLAG_SYS_PATH | FLAG_REEXPORT)
-            for f in changed
+            for f in code_changed
         )
     )
     ts_only_props = (
         no_special_ts
-        and all(ts_graph_surface_unchanged(curr_facts[f], base_facts[f]) for f in changed)
+        and all(ts_graph_surface_unchanged(curr_facts[f], base_facts[f]) for f in code_changed)
     )
     ts_outgoing = (
         no_special_ts
         and not ts_only_props
-        and all(ts_outgoing_surface_only(curr_facts[f], base_facts[f]) for f in changed)
+        and all(ts_outgoing_surface_only(curr_facts[f], base_facts[f]) for f in code_changed)
     )
 
     mixed_http_only = (
         prior_config_matches
-        and not deleted
-        and len(changed) <= 50
-        and any(f.endswith(".py") for f in changed)
-        and any(f.endswith(ts_exts) for f in changed)
-        and all(f.endswith(".py") or f.endswith(ts_exts) for f in changed)
-        and all(f in base_facts and not is_special_file(f) for f in changed)
+        and not code_deleted
+        and len(code_changed) <= 50
+        and any(f.endswith(".py") for f in code_changed)
+        and any(f.endswith(ts_exts) for f in code_changed)
+        and all(f.endswith(".py") or f.endswith(ts_exts) for f in code_changed)
+        and all(f in base_facts and not is_special_file(f) for f in code_changed)
         and not any(
             (head_flags.get(f, 0) | compute_facts_flags(f, curr_facts[f]))
             & (FLAG_SYS_PATH | FLAG_REEXPORT)
-            for f in changed
+            for f in code_changed
         )
         and not has_fastapi_const_risk
         and all(
@@ -320,7 +359,7 @@ def _prepare_graphless_with_facts(
                 ts_graph_surface_unchanged(curr_facts[f], base_facts[f])
                 or ts_outgoing_surface_only(curr_facts[f], base_facts[f])
             )
-            for f in changed
+            for f in code_changed
         )
     )
 
@@ -360,37 +399,45 @@ def _prepare_graphless_with_facts(
     if skip_eligible:
         if all(
             f in base_facts and has_unchanged_outgoing_surface(curr_facts[f], base_facts[f])
-            for f in changed
+            for f in code_changed
         ):
             curr_res = base_res
         else:
-            curr_res = update_outgoing_state_for_changed(curr_facts, base_res, changed, repo_root)
-    elif fastapi_only and not has_newly_resolved_import(base_res, changed, curr_facts, base_facts):
+            curr_res = update_outgoing_state_for_changed(
+                curr_facts, base_res, code_changed, repo_root
+            )
+    elif fastapi_only and not has_newly_resolved_import(
+        base_res, code_changed, curr_facts, base_facts
+    ):
         curr_res = reconcile_fastapi_only(
             curr_facts,
             base_res,
             head_flags,
-            changed,
+            code_changed,
             repo_root,
             known_config_files=current_config_hashes,
         )
-    elif sig_only_py and not has_newly_resolved_import(base_res, changed, curr_facts, base_facts):
+    elif sig_only_py and not has_newly_resolved_import(
+        base_res, code_changed, curr_facts, base_facts
+    ):
         curr_res = base_res
     elif ts_only_props:
         curr_res = base_res
-    elif ts_outgoing and not has_newly_resolved_import(base_res, changed, curr_facts, base_facts):
+    elif ts_outgoing and not has_newly_resolved_import(
+        base_res, code_changed, curr_facts, base_facts
+    ):
         curr_res = reconcile_ts_outgoing_only(
             curr_facts,
             base_res,
-            changed,
+            code_changed,
             repo_root,
             known_config_files=current_config_hashes,
         )
     elif mixed_http_only and not has_newly_resolved_import(
-        base_res, changed, curr_facts, base_facts
+        base_res, code_changed, curr_facts, base_facts
     ):
-        py_changed = {f for f in changed if f.endswith(".py")}
-        ts_changed = {f for f in changed if f.endswith(ts_exts)}
+        py_changed = {f for f in code_changed if f.endswith(".py")}
+        ts_changed = {f for f in code_changed if f.endswith(ts_exts)}
         step_res = base_res
         if any(not fastapi_surface_unchanged(curr_facts[f], base_facts[f]) for f in py_changed):
             step_res = reconcile_fastapi_only(

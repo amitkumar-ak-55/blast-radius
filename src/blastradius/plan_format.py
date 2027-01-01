@@ -223,8 +223,10 @@ def build_plan_payload(
     file_lines_cache: dict[str, list[str] | None] = {}
     chosen_mode = modes[-1]
     edit_order: list[dict[str, Any]] = []
-    truncated = False
     omitted_direct = 0
+    omitted_overflow = (
+        name_cnt if (direct_cnt + via_cnt > 0) else max(0, name_cnt - len(plan_sites))
+    )
 
     for m in modes:
         chosen_mode = m
@@ -237,17 +239,35 @@ def build_plan_payload(
 
     if max_tokens is not None and plan_sites:
         budget_chars = max(800, int(max_tokens * 0.75) * 4)
+        direct_budget_chars = max(budget_chars, max_tokens * 4)
         cur_chars = len(json.dumps(edit_order, separators=(",", ":")))
         if cur_chars > budget_chars:
-            kept = _round_robin_sites(plan_sites)
-            while len(kept) > 1 and cur_chars > budget_chars:
-                step = max(1, len(kept) // 5)
-                dropped = kept[-step:]
-                kept = kept[:-step]
-                omitted_direct += sum(1 for d in dropped if d["confidence"] == "direct")
-                truncated = True
+            direct_only = [s for s in plan_sites if s["confidence"] == "direct"]
+            non_direct = [s for s in plan_sites if s["confidence"] != "direct"]
+            kept_non_direct = _round_robin_sites(non_direct)
+            kept = direct_only + kept_non_direct
+            # Phase 1: trim non-direct overflow first to fit budget_chars.
+            while kept_non_direct and cur_chars > budget_chars:
+                step = max(1, len(kept_non_direct) // 5)
+                dropped = kept_non_direct[-step:]
+                kept_non_direct = kept_non_direct[:-step]
+                omitted_overflow += len(dropped)
+                kept = direct_only + kept_non_direct
                 edit_order = _render_edit_order(kept, "location", repo_root, file_lines_cache)
                 cur_chars = len(json.dumps(edit_order, separators=(",", ":")))
+            # Phase 2: only trim direct sites if direct-only exceeds direct_budget_chars.
+            if not kept_non_direct and cur_chars > direct_budget_chars and len(direct_only) > 1:
+                kept = _round_robin_sites(direct_only)
+                while len(kept) > 1 and cur_chars > direct_budget_chars:
+                    step = max(1, len(kept) // 5)
+                    dropped = kept[-step:]
+                    kept = kept[:-step]
+                    omitted_direct += len(dropped)
+                    edit_order = _render_edit_order(kept, "location", repo_root, file_lines_cache)
+                    cur_chars = len(json.dumps(edit_order, separators=(",", ":")))
+
+    direct_callers_complete = omitted_direct == 0
+    truncated = not direct_callers_complete
 
     scan_summary = {
         "indexed_files": indexed_files,
@@ -257,6 +277,8 @@ def build_plan_payload(
         "test_files": len(result.get("test_files", [])),
         "blind_spots": len(result.get("blind_spots", [])),
         "snippet_mode": chosen_mode,
+        "direct_callers_complete": direct_callers_complete,
+        "overflow_omitted_count": omitted_overflow,
         "coverage_note": (
             f"Static AST/import/contract scan across {indexed_files} indexed code files "
             "(.py/.ts/.tsx/.js/.jsx/.prisma); non-code files (.json/.yaml/.md) and "

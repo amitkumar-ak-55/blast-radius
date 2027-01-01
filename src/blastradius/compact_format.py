@@ -170,10 +170,25 @@ def project_blast_radius_compact(
 
     if view == "plan" and isinstance(full_res.get("plan"), dict):
         source_defs = full_res.get("source_definitions") or []
+        scan_sum = full_res["plan"].get("scan_summary") or {}
+        direct_complete = bool(
+            full_res.get(
+                "direct_callers_complete",
+                scan_sum.get(
+                    "direct_callers_complete",
+                    not bool(full_res.get("truncated", False)),
+                ),
+            )
+        )
+        overflow_omitted = int(
+            full_res.get("overflow_omitted_count", scan_sum.get("overflow_omitted_count", 0))
+        )
         plan_out: dict[str, Any] = {
             "view": "plan",
             "plan": full_res["plan"],
             "total_affected": int(full_res.get("total_affected", 0)),
+            "direct_callers_complete": direct_complete,
+            "overflow_omitted_count": overflow_omitted,
             "truncated": bool(full_res.get("truncated", False)),
         }
         if isinstance(full_res.get("target"), dict):

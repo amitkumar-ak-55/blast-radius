@@ -498,9 +498,14 @@ def run_get_blast_radius(
             max_tokens=max_tokens if max_tokens >= 1 else None,
             affected_objs=prediction_objs,
         )
+        scan_sum = plan_obj.get("scan_summary") or {}
         result["plan"] = plan_obj
         result["truncated"] = bool(plan_trunc)
         result["omitted_direct_sites"] = int(plan_omitted)
+        result["direct_callers_complete"] = bool(
+            scan_sum.get("direct_callers_complete", not bool(plan_trunc))
+        )
+        result["overflow_omitted_count"] = int(scan_sum.get("overflow_omitted_count", 0))
         result["target"] = {
             "file": rel_filepath,
             "lines": parsed_lines,

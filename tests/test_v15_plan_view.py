@@ -143,5 +143,7 @@ def test_core_stdio_supports_plan_and_version(tmp_path: Path) -> None:
     assert len(json.dumps(tools, sort_keys=True, separators=(",", ":"))) < 2600
 
     out = _call("get_blast_radius", {"symbol": "helper", "view": "plan", "repo_path": str(repo)})
-    assert out["structuredContent"]["view"] == "plan"
+    assert "structuredContent" not in out
+    payload = json.loads(out["content"][0]["text"])
+    assert payload["view"] == "plan"
     assert isinstance(__version__, str) and __version__

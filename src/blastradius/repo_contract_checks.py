@@ -927,7 +927,20 @@ def _run_contract_checks_body(**kw: Any) -> dict[str, Any]:
             and base_facts is not curr_facts
             and hasattr(base_facts, "prefetch")
         ):
-            base_facts.prefetch(sorted(candidate_files & set(base_facts)))
+            if (
+                not deleted_files
+                and base_res is not None
+                and (
+                    base_res is curr_res
+                    or (
+                        curr_res.core_edge_end == base_res.core_edge_end
+                        and curr_res.reexport_aliases == base_res.reexport_aliases
+                    )
+                )
+            ):
+                base_facts.prefetch(sorted(targets & set(base_facts)))
+            else:
+                base_facts.prefetch(sorted(candidate_files & set(base_facts)))
         from blastradius.contract_module_aliases import (
             build_py_module_lookup,
             build_scoped_mod_to_file,
@@ -1026,8 +1039,35 @@ def _run_contract_checks_body(**kw: Any) -> dict[str, Any]:
             for r in (set(base_sources) | targets)
             if r.endswith(_ts_fn_exts) and not r.endswith(".d.ts")
         }
-        if base_ts_targets:
-            reach_ts = set(base_ts_targets)
+        from blastradius.contract_fingerprints import ts_graph_surface_unchanged
+
+        def _has_ts_type_or_surface_change(rel_path: str) -> bool:
+            if (
+                rel_path not in curr_facts
+                or base_facts is None
+                or rel_path not in base_facts
+                or not ts_graph_surface_unchanged(curr_facts[rel_path], base_facts[rel_path])
+            ):
+                return True
+            old_t = base_sources.get(rel_path)
+            if old_t is None:
+                return False
+            try:
+                new_t = (repo_root / rel_path).read_text(encoding="utf-8-sig")
+            except OSError:
+                return True
+            import re
+
+            type_pat = re.compile(r"^\s*(?:export\s+)?(?:interface|type)\s+", re.M)
+            return old_t != new_t and bool(type_pat.search(old_t) or type_pat.search(new_t))
+
+        surface_changed_ts = (
+            {f for f in base_ts_targets if _has_ts_type_or_surface_change(f)}
+            if base_ts_targets
+            else set()
+        )
+        if surface_changed_ts:
+            reach_ts = set(surface_changed_ts)
             for _ in range(5):
                 added_ts: set[str] = set()
                 for prod in sorted(candidate_files & curr_file_keys):
@@ -1046,13 +1086,29 @@ def _run_contract_checks_body(**kw: Any) -> dict[str, Any]:
                         )
                         is not None
                         and tgt in reach_ts
-                        for imp in (*cfacts.imports, *cfacts.reexports)
+                        for imp in cfacts.reexports
                     ):
                         added_ts.add(prod)
                         if prod not in changed_ts_fn:
                             extra_ts_fn_producers.add(prod)
                         if prod.endswith((".tsx", ".jsx")) and prod not in changed_jsx:
                             extra_jsx_producers.add(prod)
+                    elif (
+                        prod.endswith((".tsx", ".jsx"))
+                        and prod not in changed_jsx
+                        and any(
+                            (
+                                tgt := _resolve_ts_module_file(
+                                    prod, imp.module, curr_facts, ts_configs
+                                )
+                            )
+                            is not None
+                            and tgt in reach_ts
+                            for imp in cfacts.imports
+                        )
+                    ):
+                        added_ts.add(prod)
+                        extra_jsx_producers.add(prod)
                 if not added_ts:
                     break
                 reach_ts.update(added_ts)
